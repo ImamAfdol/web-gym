@@ -1,0 +1,1199 @@
+import React, { useState, useEffect, useCallback } from "react";
+
+const DEFAULT_WORKOUT_IMAGE =
+  "https://images.unsplash.com/photo-1534438327276-14e5300c3a48?q=80&w=1000&auto=format&fit=crop";
+
+const STREAK_DAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+const FULL_SCHEDULE_DAYS = [
+  "Senin",
+  "Selasa",
+  "Rabu",
+  "Kamis",
+  "Jumat",
+  "Sabtu",
+];
+
+const EMPTY_SCHEDULES = [];
+
+const EMPTY_STREAK = {
+  Sen: false,
+  Sel: false,
+  Rab: false,
+  Kam: false,
+  Jum: false,
+  Sab: false,
+};
+
+// 7 Tingkat Warna Api Mejikuhibiniu (Merah, Jingga, Kuning, Hijau, Biru, Nila, Ungu)
+const MEJIKUHIBINIU_LEVELS = [
+  {
+    name: "Merah",
+    color: "#EF4444",
+    bg: "#FEF2F2",
+    border: "#FCA5A5",
+    text: "#B91C1C",
+  },
+  {
+    name: "Jingga",
+    color: "#F97316",
+    bg: "#FFF7ED",
+    border: "#FDBA74",
+    text: "#C2410C",
+  },
+  {
+    name: "Kuning",
+    color: "#EAB308",
+    bg: "#FEFCE8",
+    border: "#FDE047",
+    text: "#A16207",
+  },
+  {
+    name: "Hijau",
+    color: "#10B981",
+    bg: "#ECFDF5",
+    border: "#6EE7B7",
+    text: "#047857",
+  },
+  {
+    name: "Biru",
+    color: "#3B82F6",
+    bg: "#EFF6FF",
+    border: "#93C5FD",
+    text: "#1D4ED8",
+  },
+  {
+    name: "Nila",
+    color: "#4F46E5",
+    bg: "#EEF2FF",
+    border: "#A5B4FC",
+    text: "#3730A3",
+  },
+  {
+    name: "Ungu",
+    color: "#9333EA",
+    bg: "#FAF5FF",
+    border: "#D8B4FE",
+    text: "#6B21A8",
+  },
+];
+
+const createEmptyScheduleMap = () => ({
+  Senin: [],
+  Selasa: [],
+  Rabu: [],
+  Kamis: [],
+  Jumat: [],
+  Sabtu: [],
+});
+
+// ==================== HELPER TANGGAL & STREAK API ====================
+function toLocalDateStr(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function parseLocalDateStr(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+// Mengambil tanggal hari Senin ("YYYY-MM-DD") sebagai penanda minggu aktif (Senin - Minggu)
+function getMondayWeekId(date = new Date()) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const day = d.getDay(); // 0 = Minggu, 1 = Senin ... 6 = Sabtu
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  d.setDate(d.getDate() + diffToMonday);
+  return toLocalDateStr(d);
+}
+
+// Mengambil tanggal "YYYY-MM-DD" untuk masing-masing kotak hari ("Sen".."Sab") pada minggu berjalan
+function getDateStrForWeekDay(dayKey, refDate = new Date()) {
+  const idx = STREAK_DAYS.indexOf(dayKey);
+  if (idx === -1) return toLocalDateStr(refDate);
+  const monday = parseLocalDateStr(getMondayWeekId(refDate));
+  monday.setDate(monday.getDate() + idx);
+  return toLocalDateStr(monday);
+}
+
+// Menghitung jumlah hari aktif penuh (Senin-Sabtu, tidak termasuk Minggu) di antara 2 tanggal
+function countMissedActiveDaysBetween(earlierDate, laterDate) {
+  let missed = 0;
+  const cursor = new Date(
+    earlierDate.getFullYear(),
+    earlierDate.getMonth(),
+    earlierDate.getDate() + 1,
+  );
+  const end = new Date(
+    laterDate.getFullYear(),
+    laterDate.getMonth(),
+    laterDate.getDate(),
+  );
+
+  while (cursor < end) {
+    if (cursor.getDay() !== 0) {
+      missed++;
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return missed;
+}
+
+// Hitung skor api beruntun; hanya reset ke 0 jika tidak latihan >= 3 hari aktif berturut-turut
+function calculateFireStreak(workoutDates, todayDate = new Date()) {
+  if (!Array.isArray(workoutDates) || workoutDates.length === 0) return 0;
+
+  const uniqueSorted = Array.from(new Set(workoutDates)).sort();
+  const latestDate = parseLocalDateStr(uniqueSorted[uniqueSorted.length - 1]);
+
+  // Cek apakah sudah bolos 3 hari aktif penuh berturut-turut sejak latihan terakhir
+  const missedSinceLast = countMissedActiveDaysBetween(latestDate, todayDate);
+  if (missedSinceLast >= 3) {
+    return 0;
+  }
+
+  // Hitung mundur rangkaian hari latihan selama tidak ada jeda >= 3 hari aktif berturut-turut
+  let streak = 1;
+  for (let i = uniqueSorted.length - 1; i > 0; i--) {
+    const curr = parseLocalDateStr(uniqueSorted[i]);
+    const prev = parseLocalDateStr(uniqueSorted[i - 1]);
+    const gap = countMissedActiveDaysBetween(prev, curr);
+    if (gap < 3) {
+      streak++;
+    } else {
+      break;
+    }
+  }
+
+  return streak;
+}
+
+export default function Home({
+  isVip = false,
+  userName = "User",
+  accountKey = "guest",
+  nutritionData,
+  onRestrictedClick,
+  setActiveMenu,
+  todayWorkout,
+  workoutSchedules = EMPTY_SCHEDULES,
+}) {
+  // ==================== WAKTU & UCAPAN SALAM ====================
+  const daysMap = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+  const fullDaysMap = [
+    "Minggu",
+    "Senin",
+    "Selasa",
+    "Rabu",
+    "Kamis",
+    "Jumat",
+    "Sabtu",
+  ];
+  const todayDateObj = new Date();
+  const todayIndex = todayDateObj.getDay(); // 0 = Minggu, 1 = Senin ... 6 = Sabtu
+  const todayKey = daysMap[todayIndex];
+  const todayFullName = fullDaysMap[todayIndex];
+  const isWorkoutDayOfWeek = STREAK_DAYS.includes(todayKey);
+
+  const getGreeting = () => {
+    const hour = todayDateObj.getHours();
+    if (hour < 11) return "Selamat Pagi";
+    if (hour < 15) return "Selamat Siang";
+    if (hour < 18) return "Selamat Sore";
+    return "Selamat Malam";
+  };
+
+  // ==================== 1. STATE HIDRASI, STREAK & VIP API MEJIKUHIBINIU ====================
+  const [waterIntake, setWaterIntake] = useState(0);
+  const [targetWater, setTargetWater] = useState(2500);
+  const [weekStreak, setWeekStreak] = useState(EMPTY_STREAK);
+  const [workoutDates, setWorkoutDates] = useState([]);
+
+  const [inputWaterMl, setInputWaterMl] = useState(250);
+  const [showWaterModal, setShowWaterModal] = useState(false);
+  const [tempWaterTarget, setTempWaterTarget] = useState(2500);
+  const [streakCount, setStreakCount] = useState(0);
+
+  // Konsistensi pembelian member VIP untuk warna api Mejikuhibiniu
+  const [vipConsistencyCount, setVipConsistencyCount] = useState(0);
+
+  // Jadwal latihan yang tersinkron dengan halaman Training.jsx
+  const [scheduleByDay, setScheduleByDay] = useState(createEmptyScheduleMap);
+
+  const parsedInputMl = Math.max(0, parseInt(inputWaterMl, 10) || 0);
+
+  // Muat kotak mingguan (reset otomatis HANYA saat hari Minggu selesai & berganti ke Senin baru)
+  // serta muat riwayat tanggal latihan untuk api beruntun (tidak ikut ter-reset saat Senin)
+  const loadStreakFromStorage = useCallback(() => {
+    const now = new Date();
+    const currentWeekId = getMondayWeekId(now);
+    const savedWeekId = localStorage.getItem(
+      `gym_week_streak_id_${accountKey}`,
+    );
+    const savedStreakRaw = localStorage.getItem(
+      `gym_week_streak_${accountKey}`,
+    );
+
+    let parsedWeekStreak = { ...EMPTY_STREAK };
+    if (savedStreakRaw) {
+      try {
+        const parsed = JSON.parse(savedStreakRaw);
+        parsedWeekStreak = {
+          Sen: Boolean(parsed.Sen),
+          Sel: Boolean(parsed.Sel),
+          Rab: Boolean(parsed.Rab),
+          Kam: Boolean(parsed.Kam),
+          Jum: Boolean(parsed.Jum),
+          Sab: Boolean(parsed.Sab),
+        };
+      } catch {
+        parsedWeekStreak = { ...EMPTY_STREAK };
+      }
+    }
+
+    // Muat daftar tanggal latihan permanen (untuk api beruntun)
+    let savedDates = [];
+    const savedDatesRaw = localStorage.getItem(
+      `gym_workout_dates_${accountKey}`,
+    );
+    if (savedDatesRaw) {
+      try {
+        const parsedDates = JSON.parse(savedDatesRaw);
+        if (Array.isArray(parsedDates)) {
+          savedDates = parsedDates;
+        }
+      } catch {
+        savedDates = [];
+      }
+    } else {
+      // Migrasi data centang minggu berjalan ke riwayat tanggal latihan jika baru pertama kali dimuat
+      STREAK_DAYS.forEach((dayKey) => {
+        if (parsedWeekStreak[dayKey]) {
+          savedDates.push(getDateStrForWeekDay(dayKey, now));
+        }
+      });
+      if (savedDates.length > 0) {
+        localStorage.setItem(
+          `gym_workout_dates_${accountKey}`,
+          JSON.stringify(Array.from(new Set(savedDates))),
+        );
+      }
+    }
+
+    // Cek pergantian minggu:
+    // Selama masih Senin s.d. Minggu pada minggu yang sama, kotak TIDAK direset.
+    // Begitu Minggu berakhir dan masuk hari Senin minggu berikutnya, kotak otomatis direset.
+    if (savedWeekId && savedWeekId !== currentWeekId) {
+      parsedWeekStreak = { ...EMPTY_STREAK };
+      localStorage.setItem(
+        `gym_week_streak_${accountKey}`,
+        JSON.stringify(parsedWeekStreak),
+      );
+      localStorage.setItem(`gym_week_streak_id_${accountKey}`, currentWeekId);
+    } else if (!savedWeekId) {
+      localStorage.setItem(`gym_week_streak_id_${accountKey}`, currentWeekId);
+    }
+
+    setWeekStreak(parsedWeekStreak);
+    setWorkoutDates(Array.from(new Set(savedDates)));
+  }, [accountKey]);
+
+  const loadScheduleFromStorage = useCallback(() => {
+    const map = createEmptyScheduleMap();
+    const possibleKeys = [
+      `gym_user_schedule_${accountKey}`,
+      `gym_workout_schedules_${accountKey}`,
+      ...(accountKey === "guest"
+        ? ["gym_user_schedule", "gym_workout_schedules"]
+        : []),
+    ];
+
+    let foundRaw = null;
+    for (const key of possibleKeys) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          foundRaw = JSON.parse(raw);
+          break;
+        }
+      } catch {
+        // abaikan jika JSON tidak valid
+      }
+    }
+
+    if (foundRaw && typeof foundRaw === "object" && !Array.isArray(foundRaw)) {
+      FULL_SCHEDULE_DAYS.forEach((day) => {
+        map[day] = Array.isArray(foundRaw[day]) ? foundRaw[day] : [];
+      });
+    } else if (Array.isArray(foundRaw) && foundRaw.length > 0) {
+      foundRaw.forEach((item) => {
+        const matchedDay = FULL_SCHEDULE_DAYS.find(
+          (d) =>
+            d.toLowerCase() === (item?.day || "").toLowerCase() ||
+            d.slice(0, 3).toLowerCase() === (item?.day || "").toLowerCase(),
+        );
+        if (matchedDay) {
+          map[matchedDay].push(item);
+        } else {
+          map.Senin.push(item);
+        }
+      });
+    } else if (Array.isArray(workoutSchedules) && workoutSchedules.length > 0) {
+      workoutSchedules.forEach((item) => {
+        if (item?.title === "Lower Body & Core" && !item?.isUserCreated) return;
+        const matchedDay = FULL_SCHEDULE_DAYS.find(
+          (d) => d.toLowerCase() === (item?.day || "").toLowerCase(),
+        );
+        if (matchedDay) {
+          map[matchedDay].push(item);
+        }
+      });
+    }
+
+    setScheduleByDay(map);
+  }, [accountKey, workoutSchedules]);
+
+  // Muat hidrasi & status VIP HANYA saat akun atau status VIP berubah
+  useEffect(() => {
+    const savedWater = Number(
+      localStorage.getItem(`gym_water_intake_${accountKey}`),
+    );
+    setWaterIntake(
+      Number.isFinite(savedWater) && savedWater >= 0 ? savedWater : 0,
+    );
+
+    const savedTarget = Number(
+      localStorage.getItem(`gym_target_water_${accountKey}`),
+    );
+    setTargetWater(
+      Number.isFinite(savedTarget) && savedTarget > 0 ? savedTarget : 2500,
+    );
+
+    // Muat skor konsistensi pembelian VIP (Mejikuhibiniu)
+    const savedVipCount = Number(
+      localStorage.getItem(`gym_vip_streak_${accountKey}`) || 0,
+    );
+    const prevVipStatus =
+      localStorage.getItem(`gym_vip_prev_status_${accountKey}`) === "true";
+
+    let nextVipCount = savedVipCount;
+    if (isVip && !prevVipStatus) {
+      nextVipCount = savedVipCount + 1;
+      localStorage.setItem(
+        `gym_vip_streak_${accountKey}`,
+        nextVipCount.toString(),
+      );
+    } else if (isVip && savedVipCount === 0) {
+      nextVipCount = 1;
+      localStorage.setItem(`gym_vip_streak_${accountKey}`, "1");
+    }
+    localStorage.setItem(
+      `gym_vip_prev_status_${accountKey}`,
+      isVip ? "true" : "false",
+    );
+    setVipConsistencyCount(nextVipCount);
+  }, [accountKey, isVip]);
+
+  // Muat streak & jadwal latihan secara terpisah agar tidak memicu reset hidrasi
+  useEffect(() => {
+    loadStreakFromStorage();
+    loadScheduleFromStorage();
+  }, [loadStreakFromStorage, loadScheduleFromStorage]);
+
+  // Dengarkan perubahan storage / fokus tab / pergantian hari menuju Senin
+  useEffect(() => {
+    const handleSync = () => {
+      loadScheduleFromStorage();
+      loadStreakFromStorage();
+    };
+    window.addEventListener("storage", handleSync);
+    window.addEventListener("focus", handleSync);
+    const midnightWatcher = setInterval(loadStreakFromStorage, 60000);
+
+    return () => {
+      window.removeEventListener("storage", handleSync);
+      window.removeEventListener("focus", handleSync);
+      clearInterval(midnightWatcher);
+    };
+  }, [loadScheduleFromStorage, loadStreakFromStorage]);
+
+  const handleAddWater = (amount) => {
+    const validAmount = Number(amount);
+    if (!Number.isFinite(validAmount) || validAmount <= 0) return;
+    setWaterIntake((prev) => {
+      const next = Math.min(targetWater, prev + validAmount);
+      localStorage.setItem(`gym_water_intake_${accountKey}`, next.toString());
+      return next;
+    });
+  };
+
+  const handleReduceWater = (amount) => {
+    const validAmount = Number(amount);
+    if (!Number.isFinite(validAmount) || validAmount <= 0) return;
+    setWaterIntake((prev) => {
+      const next = Math.max(0, prev - validAmount);
+      localStorage.setItem(`gym_water_intake_${accountKey}`, next.toString());
+      return next;
+    });
+  };
+
+  const handleSaveWaterTarget = (e) => {
+    e.preventDefault();
+    const newTarget = Math.max(100, parseInt(tempWaterTarget, 10) || 2500);
+    setTargetWater(newTarget);
+    localStorage.setItem(
+      `gym_target_water_${accountKey}`,
+      newTarget.toString(),
+    );
+    setShowWaterModal(false);
+  };
+
+  // Sinkronisasi otomatis saat latihan hari ini selesai dari halaman Latihan
+  useEffect(() => {
+    if (todayWorkout?.completed && isWorkoutDayOfWeek) {
+      const todayStr = toLocalDateStr(new Date());
+
+      setWeekStreak((prev) => {
+        if (prev[todayKey]) return prev;
+        const updated = { ...prev, [todayKey]: true };
+        localStorage.setItem(
+          `gym_week_streak_${accountKey}`,
+          JSON.stringify(updated),
+        );
+        localStorage.setItem(
+          `gym_week_streak_id_${accountKey}`,
+          getMondayWeekId(new Date()),
+        );
+        return updated;
+      });
+
+      setWorkoutDates((prev) => {
+        if (prev.includes(todayStr)) return prev;
+        const updatedDates = [...prev, todayStr];
+        localStorage.setItem(
+          `gym_workout_dates_${accountKey}`,
+          JSON.stringify(updatedDates),
+        );
+        return updatedDates;
+      });
+    }
+  }, [todayWorkout, todayKey, isWorkoutDayOfWeek, accountKey]);
+
+  // Hitung skor api beruntun (hanya reset jika tidak latihan 3 hari aktif berturut-turut)
+  useEffect(() => {
+    const activeFireCount = calculateFireStreak(workoutDates, new Date());
+    setStreakCount(activeFireCount);
+  }, [workoutDates]);
+
+  // Simpan langsung ke localStorage saat pengguna mengklik kotak hari Senin - Sabtu
+  const toggleDayStreak = (dayKey) => {
+    if (!STREAK_DAYS.includes(dayKey)) return;
+    const now = new Date();
+    const targetDateStr = getDateStrForWeekDay(dayKey, now);
+    const willBeCompleted = !weekStreak[dayKey];
+
+    setWeekStreak((prev) => {
+      const updated = {
+        ...prev,
+        [dayKey]: willBeCompleted,
+      };
+      localStorage.setItem(
+        `gym_week_streak_${accountKey}`,
+        JSON.stringify(updated),
+      );
+      localStorage.setItem(
+        `gym_week_streak_id_${accountKey}`,
+        getMondayWeekId(now),
+      );
+      return updated;
+    });
+
+    setWorkoutDates((prev) => {
+      const nextDates = willBeCompleted
+        ? Array.from(new Set([...prev, targetDateStr]))
+        : prev.filter((d) => d !== targetDateStr);
+      localStorage.setItem(
+        `gym_workout_dates_${accountKey}`,
+        JSON.stringify(nextDates),
+      );
+      return nextDates;
+    });
+  };
+
+  // Warna api: menyala jika streakCount > 0 (Mejikuhibiniu untuk VIP, hijau emerald untuk non-VIP)
+  const isFireLit = streakCount > 0;
+  const activeFireTier =
+    isFireLit && vipConsistencyCount > 0
+      ? MEJIKUHIBINIU_LEVELS[
+          Math.min(vipConsistencyCount - 1, MEJIKUHIBINIU_LEVELS.length - 1)
+        ]
+      : null;
+
+  // ==================== 2. DATA NUTRISI GLOBAL (KOSONG JIKA BELUM DIISI USER) ====================
+  const targetCalories = Number(nutritionData?.targetCalories) || 0;
+  const targetProtein = Number(nutritionData?.targetProtein) || 0;
+  const foodLogs = nutritionData?.foodLogs || [];
+
+  const totalCalories = foodLogs.reduce(
+    (acc, item) => acc + (Number(item.cal) || 0),
+    0,
+  );
+  const totalProtein = foodLogs.reduce(
+    (acc, item) => acc + (Number(item.protein) || 0),
+    0,
+  );
+  const remainingCalories =
+    targetCalories > 0 ? Math.max(0, targetCalories - totalCalories) : 0;
+  const caloriePercentage =
+    targetCalories > 0
+      ? Math.min(100, Math.round((totalCalories / targetCalories) * 100))
+      : 0;
+  const proteinPercentage =
+    targetProtein > 0
+      ? Math.min(100, Math.round((totalProtein / targetProtein) * 100))
+      : 0;
+
+  // ==================== 3. PROGRAM HARI INI & JADWAL LATIHAN HARI INI ====================
+  const todayScheduledWorkouts = FULL_SCHEDULE_DAYS.includes(todayFullName)
+    ? scheduleByDay[todayFullName] || []
+    : [];
+
+  const validTodayWorkoutProp =
+    todayWorkout &&
+    (todayWorkout.title !== "Upper Body Strength." ||
+      todayWorkout.isUserCreated)
+      ? todayWorkout
+      : null;
+
+  const userTodayProgram =
+    todayScheduledWorkouts.length > 0
+      ? {
+          title:
+            todayScheduledWorkouts.length === 1
+              ? todayScheduledWorkouts[0].title
+              : `${todayScheduledWorkouts[0].title} (+${todayScheduledWorkouts.length - 1} lainnya)`,
+          movementCount: todayScheduledWorkouts.length,
+          durationMinutes: todayScheduledWorkouts[0].duration || null,
+          targetMuscles: Array.from(
+            new Set(
+              todayScheduledWorkouts
+                .map((w) => w.target || w.category)
+                .filter(Boolean),
+            ),
+          ),
+        }
+      : validTodayWorkoutProp
+        ? {
+            title: validTodayWorkoutProp.title,
+            movementCount:
+              validTodayWorkoutProp.movementCount ||
+              validTodayWorkoutProp.exercises?.length ||
+              1,
+            durationMinutes:
+              validTodayWorkoutProp.durationMinutes ||
+              validTodayWorkoutProp.duration ||
+              null,
+            targetMuscles:
+              validTodayWorkoutProp.targetMuscles ||
+              (validTodayWorkoutProp.target
+                ? [validTodayWorkoutProp.target]
+                : null),
+          }
+        : null;
+
+  const allScheduledEntries = FULL_SCHEDULE_DAYS.flatMap((day) =>
+    (scheduleByDay[day] || []).map((workout) => ({
+      day,
+      workout,
+    })),
+  );
+
+  return (
+    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
+      {/* ==================== 1. HEADER UTAMA ==================== */}
+      <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+            <h1 className="text-3xl font-serif font-medium text-stone-900 tracking-tight">
+              {getGreeting()},{" "}
+              <span className="italic font-serif text-emerald-800">
+                {userName}
+              </span>
+              .
+            </h1>
+          </div>
+          <div className="flex items-center space-x-3 text-xs text-stone-500 font-medium">
+            <span>
+              {todayDateObj.toLocaleDateString("id-ID", {
+                weekday: "long",
+                day: "numeric",
+                month: "long",
+                year: "numeric",
+              })}
+            </span>
+            <span>•</span>
+            {isVip ? (
+              <span className="text-emerald-700 font-bold">VIP Member</span>
+            ) : (
+              <button
+                onClick={onRestrictedClick}
+                className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 font-bold px-3 py-1 rounded-full border border-amber-500/30 transition-all cursor-pointer inline-flex items-center space-x-1"
+              >
+                <span>Member Gratis</span>
+                <span className="text-[10px] uppercase font-black text-amber-900">
+                  · Upgrade VIP
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div>
+          <button
+            onClick={() => setActiveMenu && setActiveMenu("Attendance")}
+            className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3.5 rounded-2xl shadow-sm transition-all flex items-center space-x-2 cursor-pointer"
+          >
+            <span className="text-sm">📷</span>
+            <span>Scan QR absensi gym</span>
+          </button>
+        </div>
+      </div>
+
+      {/* ==================== 2. GRID UTAMA ATAS ==================== */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* BANNER PROGRAM HARI INI (SESUAI JADWAL USER) */}
+        <div className="lg:col-span-2 relative rounded-3xl overflow-hidden bg-[#112217] text-white p-8 flex flex-col justify-between min-h-[340px] shadow-lg">
+          <div
+            className="absolute inset-0 bg-cover bg-center opacity-30 mix-blend-luminosity scale-105"
+            style={{ backgroundImage: `url("${DEFAULT_WORKOUT_IMAGE}")` }}
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#112217] via-[#112217]/70 to-transparent" />
+
+          <div className="relative z-10 flex items-center justify-between">
+            <span className="bg-emerald-800/60 backdrop-blur-md text-emerald-200 border border-emerald-600/30 text-[10px] font-bold uppercase tracking-widest px-3.5 py-1.5 rounded-full">
+              PROGRAM HARI INI · {todayFullName.toUpperCase()}
+            </span>
+            {isWorkoutDayOfWeek && weekStreak[todayKey] === true && (
+              <span className="bg-emerald-400 text-stone-950 text-xs font-black px-3 py-1 rounded-full">
+                ✓ SELESAI
+              </span>
+            )}
+          </div>
+
+          {userTodayProgram ? (
+            <div className="relative z-10 space-y-4 my-6">
+              <h2 className="text-3xl sm:text-5xl font-serif font-bold tracking-tight text-white leading-tight">
+                {userTodayProgram.title}
+              </h2>
+              <div className="flex flex-wrap items-center gap-3 text-xs font-medium text-emerald-100/90">
+                {userTodayProgram.movementCount && (
+                  <span className="bg-emerald-950/60 border border-emerald-800/50 px-3 py-1.5 rounded-xl">
+                    {userTodayProgram.movementCount} gerakan terjadwal
+                  </span>
+                )}
+                {userTodayProgram.durationMinutes && (
+                  <span className="bg-emerald-950/60 border border-emerald-800/50 px-3 py-1.5 rounded-xl">
+                    {typeof userTodayProgram.durationMinutes === "number"
+                      ? `${userTodayProgram.durationMinutes} menit`
+                      : userTodayProgram.durationMinutes}
+                  </span>
+                )}
+              </div>
+              {userTodayProgram.targetMuscles &&
+                userTodayProgram.targetMuscles.length > 0 && (
+                  <div className="text-xs text-stone-300">
+                    <span className="text-stone-400">Otot target:</span>{" "}
+                    <span className="font-semibold text-emerald-200">
+                      {userTodayProgram.targetMuscles.join(" · ")}
+                    </span>
+                  </div>
+                )}
+            </div>
+          ) : (
+            <div className="relative z-10 space-y-3 my-6">
+              <h2 className="text-3xl sm:text-5xl font-serif font-bold tracking-tight text-white leading-tight">
+                {isWorkoutDayOfWeek
+                  ? "Hari ini tidak ada program latihan."
+                  : "Hari Minggu tutup."}
+              </h2>
+              <p className="text-xs sm:text-sm text-stone-300 max-w-md leading-relaxed">
+                {!isWorkoutDayOfWeek
+                  ? "Gunakan hari Minggu untuk pemulihan otot (rest day). Jadwal latihan aktif kembali mulai hari Senin."
+                  : allScheduledEntries.length > 0
+                    ? `Tidak ada jadwal latihan yang dipasang untuk hari ${todayFullName}. Kamu bisa beristirahat atau menambahkan jadwal di halaman Latihan.`
+                    : "Buat jadwal latihanmu sendiri di halaman Latihan agar otomatis tampil sebagai program hari ini."}
+              </p>
+            </div>
+          )}
+
+          <div className="relative z-10 pt-2 flex flex-wrap items-center gap-3">
+            <button
+              onClick={() => setActiveMenu && setActiveMenu("Training")}
+              className="bg-white hover:bg-stone-100 text-stone-900 font-bold text-xs px-6 py-3.5 rounded-2xl shadow-md transition-all flex items-center space-x-2 cursor-pointer"
+            >
+              <span>
+                {userTodayProgram ? "Mulai latihan" : "Buat jadwal latihan"}
+              </span>
+              <span>➔</span>
+            </button>
+          </div>
+        </div>
+
+        {/* TARGET HARIAN NUTRISI */}
+        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col justify-between space-y-4">
+          <div>
+            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+              TARGET HARIAN
+            </span>
+            <h3 className="text-xl font-serif font-bold text-stone-900">
+              Nutrisi
+            </h3>
+          </div>
+
+          <div className="flex flex-col items-center justify-center relative my-2">
+            <div className="relative w-36 h-36 flex items-center justify-center">
+              <svg
+                className="w-full h-full transform -rotate-90"
+                viewBox="0 0 36 36"
+              >
+                <path
+                  className="text-stone-100"
+                  strokeWidth="3.5"
+                  stroke="currentColor"
+                  fill="none"
+                  d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                />
+                {caloriePercentage > 0 && (
+                  <path
+                    className="text-emerald-700 transition-all duration-1000 ease-out"
+                    strokeDasharray={`${caloriePercentage}, 100`}
+                    strokeWidth="3.5"
+                    strokeLinecap="round"
+                    stroke="currentColor"
+                    fill="none"
+                    d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                  />
+                )}
+              </svg>
+              <div className="absolute text-center flex flex-col items-center">
+                <span className="text-2xl font-black text-stone-900 tracking-tight">
+                  {totalCalories.toLocaleString("id-ID")}
+                </span>
+                <span className="text-[10px] text-stone-400 font-medium">
+                  /{" "}
+                  {targetCalories > 0
+                    ? `${targetCalories.toLocaleString("id-ID")} kkal`
+                    : "— kkal"}
+                </span>
+              </div>
+            </div>
+            <p className="text-xs text-stone-500 mt-2 text-center">
+              {targetCalories > 0 ? (
+                <>
+                  Tersisa{" "}
+                  <span className="text-emerald-700 font-bold">
+                    {remainingCalories.toLocaleString("id-ID")} kkal
+                  </span>{" "}
+                  hari ini
+                </>
+              ) : (
+                "Belum ada target kalori harian"
+              )}
+            </p>
+          </div>
+
+          <div className="space-y-3 pt-3 border-t border-stone-100">
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs font-bold">
+                <span className="text-stone-700 font-medium">Protein</span>
+                <span className="text-stone-900">
+                  {Math.round(totalProtein)}g
+                  {targetProtein > 0 ? ` · ${proteinPercentage}%` : " / — g"}
+                </span>
+              </div>
+              <div className="w-full bg-stone-100 h-2 rounded-full overflow-hidden">
+                <div
+                  className="bg-emerald-700 h-full rounded-full transition-all duration-700"
+                  style={{ width: `${proteinPercentage}%` }}
+                />
+              </div>
+            </div>
+
+            <button
+              onClick={() => setActiveMenu && setActiveMenu("Nutrition")}
+              className="w-full bg-[#112217] hover:bg-black text-white p-3.5 rounded-2xl flex items-center justify-between text-xs font-bold transition-all shadow-sm group cursor-pointer"
+            >
+              <span>Buka jurnal nutrisi lengkap</span>
+              <span className="group-hover:translate-x-1 transition-transform">
+                ➔
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ==================== 3. BARIS TENGAH (HIDRASI & JADWAL LATIHAN HARI INI) ==================== */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {/* HIDRASI AIR MINUM */}
+        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col justify-between space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                HIDRASI HARIAN
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                {waterIntake.toLocaleString("id-ID")} /{" "}
+                {targetWater.toLocaleString("id-ID")} ml
+              </h3>
+            </div>
+            <button
+              onClick={() => {
+                setTempWaterTarget(targetWater);
+                setShowWaterModal(true);
+              }}
+              className="text-xs text-stone-400 hover:text-emerald-700 font-medium cursor-pointer"
+            >
+              Ubah target
+            </button>
+          </div>
+
+          <div className="w-full bg-stone-100 h-2.5 rounded-full overflow-hidden">
+            <div
+              className="bg-cyan-500 h-full rounded-full transition-[width] duration-200"
+              style={{
+                width: `${
+                  targetWater > 0 && waterIntake > 0
+                    ? Math.min(100, (waterIntake / targetWater) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+
+          <div>
+            <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+              Jumlah Air (ml)
+            </label>
+            <input
+              type="number"
+              min="50"
+              max="5000"
+              step="50"
+              value={inputWaterMl}
+              onChange={(e) => setInputWaterMl(e.target.value)}
+              onBlur={() => {
+                const valid = Math.max(1, parseInt(inputWaterMl, 10) || 250);
+                setInputWaterMl(valid);
+              }}
+              className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2.5 text-xs text-stone-900 font-bold focus:outline-none focus:border-cyan-600"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleReduceWater(parsedInputMl)}
+              disabled={waterIntake === 0 || parsedInputMl <= 0}
+              className={`font-bold text-xs py-3 rounded-2xl border flex items-center justify-center ${
+                waterIntake === 0 || parsedInputMl <= 0
+                  ? "bg-stone-50 text-stone-300 border-stone-200/60 cursor-not-allowed"
+                  : "bg-red-50 hover:bg-red-100 text-red-700 border-red-200/60 cursor-pointer"
+              }`}
+            >
+              - {parsedInputMl} ml
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAddWater(parsedInputMl)}
+              disabled={parsedInputMl <= 0}
+              className={`font-bold text-xs py-3 rounded-2xl shadow-xs transition-colors flex items-center justify-center ${
+                parsedInputMl <= 0
+                  ? "bg-stone-200 text-stone-400 cursor-not-allowed"
+                  : "bg-cyan-600 hover:bg-cyan-700 text-white cursor-pointer"
+              }`}
+            >
+              + {parsedInputMl} ml
+            </button>
+          </div>
+        </div>
+
+        {/* JADWAL LATIHAN HARI INI (SESUAI HARI BERJALAN) */}
+        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col justify-between space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                HARI INI · {todayFullName.toUpperCase()}
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                Jadwal latihan
+              </h3>
+            </div>
+            {todayScheduledWorkouts.length > 0 && (
+              <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-2.5 py-1 rounded-full">
+                {todayScheduledWorkouts.length} terjadwal
+              </span>
+            )}
+          </div>
+
+          {todayScheduledWorkouts.length > 0 ? (
+            <div className="space-y-2 max-h-36 overflow-y-auto pr-1">
+              {todayScheduledWorkouts.map((workout, idx) => (
+                <div
+                  key={`${todayFullName}_${workout.id || idx}_${idx}`}
+                  className="rounded-2xl p-3 flex items-center justify-between gap-3 border bg-emerald-50/70 border-emerald-200"
+                >
+                  <div className="flex items-center space-x-3 min-w-0">
+                    <span className="font-bold text-[11px] px-2.5 py-1.5 rounded-xl shrink-0 bg-[#0e4d35] text-white">
+                      {todayFullName}
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-bold text-stone-900 truncate">
+                        {workout.title || workout.name}
+                      </h4>
+                      <p className="text-[11px] text-stone-500 font-medium truncate">
+                        {[workout.category, workout.sets || workout.duration]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="bg-stone-50 rounded-2xl p-5 border border-dashed border-stone-200 text-center space-y-1">
+              <p className="text-xs font-bold text-stone-700">
+                {isWorkoutDayOfWeek
+                  ? "Hari ini tidak ada program latihan."
+                  : "Hari Minggu tutup."}
+              </p>
+              <p className="text-[11px] text-stone-400">
+                {isWorkoutDayOfWeek
+                  ? `Tidak ada jadwal latihan yang dipasang untuk hari ${todayFullName}.`
+                  : "Jadwal latihan aktif kembali mulai hari Senin."}
+              </p>
+            </div>
+          )}
+
+          <button
+            onClick={() => setActiveMenu && setActiveMenu("Training")}
+            className="w-full bg-stone-100 hover:bg-stone-200 text-stone-900 font-bold text-xs py-3.5 rounded-2xl transition-colors flex items-center justify-center space-x-2 cursor-pointer"
+          >
+            <span>
+              {todayScheduledWorkouts.length > 0
+                ? "Kelola semua jadwal"
+                : "Buat jadwal latihan"}
+            </span>
+            <span>➔</span>
+          </button>
+        </div>
+      </div>
+
+      {/* ==================== 4. BARIS BAWAH ==================== */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* KONSISTENSI LATIHAN (KOTAK RESET TIAP SENIN, API RESET JIKA BOLOS 3 HARI BERTURUT) */}
+        <div className="lg:col-span-2 bg-[#E6F0EC]/70 rounded-3xl p-6 border border-emerald-200/60 flex flex-col justify-between space-y-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
+                KONSISTENSI LATIHAN
+              </span>
+              <h3 className="text-2xl font-serif font-bold text-stone-900 mt-0.5">
+                {streakCount} hari beruntun
+              </h3>
+              <p className="text-xs text-stone-600 mt-1">
+                {streakCount > 0
+                  ? "Pertahankan ritmemu! Api hanya padam jika tidak latihan 3 hari berturut-turut."
+                  : "Mulai hari ini dan bangun ritmemu dari Senin sampai Sabtu."}
+              </p>
+            </div>
+
+            {/* BADGE API BERUNTUN (MEJIKUHIBINIU UNTUK VIP) */}
+            <div
+              title={
+                !isFireLit
+                  ? "Api padam (0). Latihan hari ini untuk menyalakan kembali apimu!"
+                  : activeFireTier
+                    ? `Api VIP ${activeFireTier.name} (${streakCount} hari beruntun)`
+                    : `Api aktif (${streakCount} hari beruntun)`
+              }
+              style={{
+                backgroundColor: activeFireTier
+                  ? activeFireTier.bg
+                  : isFireLit
+                    ? "#ECFDF5"
+                    : "rgba(255, 255, 255, 0.85)",
+                borderColor: activeFireTier
+                  ? activeFireTier.border
+                  : isFireLit
+                    ? "#6EE7B7"
+                    : "#A7F3D0",
+                color: activeFireTier
+                  ? activeFireTier.text
+                  : isFireLit
+                    ? "#047857"
+                    : "#6B7280",
+              }}
+              className="border px-3.5 py-1.5 rounded-2xl font-bold text-xs flex items-center space-x-1.5 shadow-2xs transition-all shrink-0"
+            >
+              <svg
+                className="w-4 h-4 shrink-0 transition-colors duration-500"
+                viewBox="0 0 24 24"
+                fill={
+                  activeFireTier
+                    ? activeFireTier.color
+                    : isFireLit
+                      ? "#0e4d35"
+                      : "#9CA3AF"
+                }
+              >
+                <path d="M12.95 2.13c-.36-.23-.82-.21-1.16.05-.34.26-.49.7-.37 1.11.49 1.72.18 3.24-.91 4.49-.38.43-.84.8-1.35 1.11-.19-1.15-.69-2.2-1.48-3.03-.31-.33-.78-.44-1.2-.28-.42.16-.71.55-.74 1-.16 2.38-.97 4.21-2.18 5.83C2.56 13.78 2 15.27 2 16.85 2 20.8 5.58 24 10 24c1.38 0 2.68-.31 3.82-.86C17.46 21.65 20 18.23 20 14.2c0-4.43-2.61-8.89-7.05-12.07zM11.5 20.5c-1.93 0-3.5-1.52-3.5-3.4 0-1.28.72-2.43 1.85-3.06.35-.19.78-.12 1.05.17.27.29.32.72.13 1.07-.18.33-.28.7-.28 1.09 0 1.16.96 2.1 2.15 2.1.62 0 1.2-.26 1.6-.71.26-.3.68-.41 1.05-.27.37.14.62.49.62.88 0 1.18-1.48 2.13-4.67 2.13z" />
+              </svg>
+              <span>{streakCount}</span>
+              {activeFireTier && (
+                <span className="text-[10px] font-extrabold uppercase tracking-wide pl-0.5">
+                  · {activeFireTier.name}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 6 KOLOM HARI BERURUTAN: SENIN - SABTU (DAPAT DIKLIK LANGSUNG) */}
+          <div className="grid grid-cols-6 gap-2 text-center">
+            {STREAK_DAYS.map((day) => {
+              const isToday = day === todayKey;
+              const isCompleted = weekStreak[day] === true;
+
+              return (
+                <button
+                  key={day}
+                  type="button"
+                  onClick={() => toggleDayStreak(day)}
+                  title={`Klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ${day}`}
+                  className="flex flex-col items-center space-y-2 cursor-pointer group"
+                >
+                  <div
+                    className={`w-full py-4 rounded-2xl flex items-center justify-center font-bold text-xs transition-all ${
+                      isCompleted
+                        ? "bg-emerald-800 group-hover:bg-emerald-900 text-white shadow-sm"
+                        : isToday
+                          ? "bg-emerald-700 group-hover:bg-emerald-800 text-white ring-2 ring-emerald-400 font-black"
+                          : "bg-emerald-950/5 group-hover:bg-emerald-950/10 border border-emerald-900/10 text-stone-400"
+                    }`}
+                  >
+                    {isCompleted ? (
+                      "✓"
+                    ) : isToday ? (
+                      <span className="text-[10px] font-black uppercase">
+                        Hari Ini
+                      </span>
+                    ) : (
+                      "✕"
+                    )}
+                  </div>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      isToday ? "text-emerald-900" : "text-stone-500"
+                    }`}
+                  >
+                    {day}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between pt-2 border-t border-emerald-950/10 gap-2">
+            {isWorkoutDayOfWeek ? (
+              <span className="text-xs text-stone-600 font-medium">
+                {weekStreak[todayKey]
+                  ? "🎉 Latihan hari ini sudah ditandai selesai!"
+                  : `Belum latihan untuk hari ${todayFullName}? Selesaikan sesi latihanmu di halaman Latihan.`}
+              </span>
+            ) : (
+              <div className="flex items-center justify-between w-full gap-2">
+                <span className="text-xs text-stone-600 font-medium">
+                  Hari Minggu tutup (libur). Centang minggu ini tetap tersimpan
+                  hingga Senin.
+                </span>
+                <span className="bg-stone-200/80 text-stone-700 text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full shrink-0">
+                  Tutup
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* PROMO / BANNER GYM VIP */}
+        <div className="bg-[#112217] text-white rounded-3xl p-6 border border-emerald-950 flex flex-col justify-between shadow-lg">
+          <div className="space-y-3">
+            <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest block">
+              GYM. VIP
+            </span>
+            <h3 className="text-2xl font-serif font-bold text-white tracking-tight leading-snug">
+              Latihan lebih terarah dengan pelatih AI.
+            </h3>
+            <p className="text-xs text-stone-300 leading-relaxed">
+              Rencana makan, modifikasi gerakan, dan laporan progres untuk
+              member VIP.
+            </p>
+          </div>
+
+          <div className="pt-6">
+            <button
+              onClick={onRestrictedClick}
+              className="w-full bg-[#D4AF37] hover:bg-[#c29f30] text-stone-950 font-bold text-xs py-3.5 rounded-2xl transition-all shadow-md cursor-pointer text-center"
+            >
+              Upgrade ke VIP
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* ==================== MODAL EDIT TARGET AIR MINUM ==================== */}
+      {showWaterModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-5 shadow-2xl border border-stone-100">
+            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+              <h3 className="text-base font-bold text-stone-900">
+                Atur Target Air Harian
+              </h3>
+              <button
+                onClick={() => setShowWaterModal(false)}
+                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveWaterTarget} className="space-y-4">
+              <div>
+                <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  Target Minum Harian (ml)
+                </label>
+                <input
+                  type="number"
+                  required
+                  min="500"
+                  max="6000"
+                  step="100"
+                  value={tempWaterTarget}
+                  onChange={(e) => setTempWaterTarget(e.target.value)}
+                  className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2.5 text-xs text-stone-900 font-bold focus:outline-none focus:border-emerald-700"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full bg-[#112217] hover:bg-black text-white font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer"
+              >
+                Simpan Target Air
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

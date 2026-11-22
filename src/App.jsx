@@ -1,0 +1,757 @@
+import { useState, useEffect, useRef } from "react";
+import { supabase } from "./lib/supabaseClient";
+import LandingPage from "./pages/LandingPage";
+import Login from "./pages/Login";
+import Home from "./pages/Home";
+import Training from "./pages/Training";
+import Nutrition from "./pages/Nutrition";
+import Attendance from "./pages/Attendance";
+import AttendanceHistory from "./pages/AttendanceHistory";
+import AICoach from "./pages/AICoach";
+import Contact from "./pages/Contact";
+import UpgradeModal from "./components/UpgradeModal";
+import SettingsModal from "./components/SettingsModal";
+import Progress from "./pages/Progress";
+import Membership from "./pages/Membership";
+import Facilities from "./pages/Facilities";
+import Rules from "./pages/Rules";
+
+const EMPTY_NUTRITION_DATA = {
+  targetCalories: 0,
+  targetProtein: 0,
+  targetCarbs: 0,
+  targetFat: 0,
+  foodLogs: [],
+  profile: null,
+};
+
+const MORE_MENU_ITEMS = [
+  {
+    id: "Attendance",
+    label: "Absensi & QR Gym",
+    desc: "Scan QR check-in di lokasi gym",
+  },
+  {
+    id: "AttendanceHistory",
+    label: "Riwayat Hadir",
+    desc: "Kalender kehadiran harian & bulanan",
+  },
+  {
+    id: "Progress",
+    label: "Progres & Statistik",
+    desc: "Grafik beban angkatan & durasi latihan",
+  },
+  {
+    id: "Membership",
+    label: "Membership VIP & Harga",
+    desc: "Paket VIP, benefit & status member",
+  },
+  {
+    id: "Facilities",
+    label: "Info Fasilitas",
+    desc: "Area alat, loker, jam buka & kontak",
+  },
+  {
+    id: "Rules",
+    label: "Panduan & Tata Tertib",
+    desc: "Etika gym & aturan keselamatan alat",
+  },
+];
+
+export default function App() {
+  // ==================== 📍 LETAK WEBHOOK URL N8N CHATBOT (GLOBAL) ====================
+  const N8N_WEBHOOK_URL =
+    "https://webgym-n8n.onrender.com/webhook/dd739d25-420f-4f13-9d31-6f3cd31ccf98/chat";
+
+  const [currentView, setCurrentView] = useState("landing");
+  const [user, setUser] = useState({ id: "", email: "", fullName: "User" });
+  const [loading, setLoading] = useState(true);
+  const [isVip, setIsVip] = useState(false);
+  const [showModal, setShowModal] = useState(false);
+  const [activeMenu, setActiveMenu] = useState("Home");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+
+  // State Dropdown "Lainnya" di Navbar
+  const [isMoreDropdownOpen, setIsMoreDropdownOpen] = useState(false);
+  const moreDropdownRef = useRef(null);
+
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (
+        moreDropdownRef.current &&
+        !moreDropdownRef.current.contains(event.target)
+      ) {
+        setIsMoreDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  // Kunci unik per akun agar data tidak tercampur & tidak hilang saat logout
+  const accountKey = (
+    user.id ||
+    user.email ||
+    user.fullName ||
+    "guest"
+  ).toLowerCase();
+
+  // Live Clock untuk Navbar Atas
+  const [currentTime, setCurrentTime] = useState("");
+
+  useEffect(() => {
+    const updateTime = () => {
+      const now = new Date();
+      setCurrentTime(
+        now.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }),
+      );
+    };
+    updateTime();
+    const timer = setInterval(updateTime, 10000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // ==================== STATE AI CHATBOT MELAYANG ====================
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([
+    {
+      sender: "ai",
+      text: "Halo! Saya GYM AI Coach. Ada yang bisa saya bantu terkait jadwal latihan, teknik gerakan, atau tips kebugaran umum?",
+    },
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  const globalChatEndRef = useRef(null);
+
+  useEffect(() => {
+    if (isChatOpen) {
+      globalChatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [chatMessages, isChatLoading, isChatOpen]);
+
+  const handleSendGlobalChatMessage = async (e) => {
+    e.preventDefault();
+    if (!chatInput.trim() || isChatLoading) return;
+
+    const userText = chatInput.trim();
+    setChatInput("");
+    setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
+    setIsChatLoading(true);
+
+    try {
+      const response = await fetch(N8N_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chatInput: userText,
+          sessionId: `gym_chat_${accountKey}`,
+        }),
+      });
+
+      const data = await response.json();
+      const aiReply =
+        data.output ||
+        data.text ||
+        data[0]?.output ||
+        "Maaf, tidak dapat memproses jawaban saat ini.";
+
+      setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
+    } catch (error) {
+      console.error("Global Chatbot Error:", error);
+      setChatMessages((prev) => [
+        ...prev,
+        { sender: "ai", text: "Maaf, terjadi kendala koneksi ke server AI." },
+      ]);
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  // ==================== STATE NUTRISI & VIP TERSIMPAN PER AKUN ====================
+  const [nutritionData, setNutritionData] = useState(EMPTY_NUTRITION_DATA);
+  const [loadedAccountKey, setLoadedAccountKey] = useState("");
+
+  useEffect(() => {
+    try {
+      const savedNutrition = localStorage.getItem(
+        `gym_nutrition_${accountKey}`,
+      );
+      if (savedNutrition) {
+        setNutritionData({
+          ...EMPTY_NUTRITION_DATA,
+          ...JSON.parse(savedNutrition),
+        });
+      } else {
+        setNutritionData(EMPTY_NUTRITION_DATA);
+      }
+
+      const savedVip = localStorage.getItem(`gym_vip_${accountKey}`);
+      setIsVip(savedVip === "true");
+    } catch (e) {
+      console.error("Gagal memuat data akun:", e);
+      setNutritionData(EMPTY_NUTRITION_DATA);
+    }
+    setLoadedAccountKey(accountKey);
+  }, [accountKey]);
+
+  useEffect(() => {
+    if (loadedAccountKey === accountKey && accountKey !== "guest") {
+      localStorage.setItem(
+        `gym_nutrition_${accountKey}`,
+        JSON.stringify(nutritionData),
+      );
+    }
+  }, [nutritionData, accountKey, loadedAccountKey]);
+
+  useEffect(() => {
+    if (loadedAccountKey === accountKey && accountKey !== "guest") {
+      localStorage.setItem(`gym_vip_${accountKey}`, isVip ? "true" : "false");
+    }
+  }, [isVip, accountKey, loadedAccountKey]);
+
+  // ==================== PENGECEKAN SESSION SUPABASE ====================
+  useEffect(() => {
+    const extractUserFromSession = (sessionUser) => ({
+      id: sessionUser.id || "",
+      email: sessionUser.email || "",
+      fullName:
+        sessionUser.user_metadata?.full_name ||
+        sessionUser.email?.split("@")[0] ||
+        "User",
+    });
+
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      const isJustRegistered = sessionStorage.getItem("just_registered");
+      if (session?.user && !isJustRegistered) {
+        setUser(extractUserFromSession(session.user));
+        setCurrentView("app");
+      }
+      setLoading(false);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      const isJustRegistered = sessionStorage.getItem("just_registered");
+
+      if (session?.user && !isJustRegistered) {
+        setUser(extractUserFromSession(session.user));
+        setCurrentView("app");
+      } else if (!session) {
+        if (isJustRegistered) {
+          sessionStorage.removeItem("just_registered");
+          setCurrentView("login");
+        } else {
+          setCurrentView("landing");
+        }
+      }
+      setLoading(false);
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  const handleRestrictedClick = () => {
+    if (!isVip) {
+      setShowModal(true);
+    }
+  };
+
+  const handleLogout = async () => {
+    await supabase.auth.signOut();
+    setActiveMenu("Home");
+    setCurrentView("landing");
+  };
+
+  if (loading) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-[#F9F8F3] text-stone-700 font-sans">
+        <div className="flex items-center space-x-3">
+          <div className="w-5 h-5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
+          <span className="text-xs font-bold">Memuat aplikasi...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (currentView === "landing") {
+    return (
+      <LandingPage
+        onGoToLogin={() => setCurrentView("login")}
+        onGoToRegister={() => setCurrentView("login")}
+      />
+    );
+  }
+
+  if (currentView === "login") {
+    return (
+      <Login
+        onGoToHome={() => setCurrentView("landing")}
+        onLoginSuccess={(userData) => {
+          if (userData) {
+            setUser((prev) => ({
+              ...prev,
+              ...userData,
+            }));
+          }
+          setCurrentView("app");
+        }}
+      />
+    );
+  }
+
+  const primaryMenuItems = [
+    { id: "Home", label: "Home" },
+    { id: "Training", label: "Latihan" },
+    { id: "Nutrition", label: "Nutrisi" },
+  ];
+
+  const isMoreMenuActive = MORE_MENU_ITEMS.some(
+    (item) => item.id === activeMenu,
+  );
+  const activeMoreItem = MORE_MENU_ITEMS.find((item) => item.id === activeMenu);
+
+  const handleSelectMenu = (id) => {
+    setActiveMenu(id);
+    setIsMoreDropdownOpen(false);
+  };
+
+  const renderMiddleContent = () => {
+    switch (activeMenu) {
+      case "Home":
+        return (
+          <Home
+            isVip={isVip}
+            userName={user.fullName}
+            accountKey={accountKey}
+            nutritionData={nutritionData}
+            setNutritionData={setNutritionData}
+            onRestrictedClick={handleRestrictedClick}
+            setActiveMenu={setActiveMenu}
+            onUpdateUser={(updatedData) =>
+              setUser((prev) => ({ ...prev, ...updatedData }))
+            }
+          />
+        );
+      case "Nutrition":
+        return (
+          <Nutrition
+            isVip={isVip}
+            accountKey={accountKey}
+            nutritionData={nutritionData}
+            setNutritionData={setNutritionData}
+            onRestrictedClick={handleRestrictedClick}
+            setActiveMenu={setActiveMenu}
+          />
+        );
+      case "Training":
+        return (
+          <Training
+            isVip={isVip}
+            accountKey={accountKey}
+            onRestrictedClick={handleRestrictedClick}
+            setActiveMenu={setActiveMenu}
+          />
+        );
+      case "Attendance":
+        return (
+          <Attendance
+            isVip={isVip}
+            userName={user.fullName}
+            accountKey={accountKey}
+            setActiveMenu={setActiveMenu}
+          />
+        );
+      case "AttendanceHistory":
+        return (
+          <AttendanceHistory
+            accountKey={accountKey}
+            setActiveMenu={setActiveMenu}
+          />
+        );
+      case "AICoach":
+        return (
+          <AICoach
+            isVip={isVip}
+            accountKey={accountKey}
+            onRestrictedClick={handleRestrictedClick}
+          />
+        );
+      case "Contact":
+        return <Contact />;
+      case "Progress":
+        return (
+          <Progress accountKey={accountKey} setActiveMenu={setActiveMenu} />
+        );
+      case "Membership":
+        return (
+          <Membership
+            isVip={isVip}
+            setIsVip={setIsVip}
+            accountKey={accountKey}
+          />
+        );
+      case "Facilities":
+        return <Facilities accountKey={accountKey} />;
+      case "Rules":
+        return <Rules accountKey={accountKey} />;
+      default:
+        return (
+          <Home
+            isVip={isVip}
+            userName={user.fullName}
+            accountKey={accountKey}
+            nutritionData={nutritionData}
+            setNutritionData={setNutritionData}
+            onRestrictedClick={handleRestrictedClick}
+            setActiveMenu={setActiveMenu}
+            onUpdateUser={(updatedData) =>
+              setUser((prev) => ({ ...prev, ...updatedData }))
+            }
+          />
+        );
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-[#F9F8F3] text-[#0A0A0A] font-sans flex flex-col relative selection:bg-emerald-500 selection:text-white">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300..800;1,300..800&display=swap');
+        .font-sans-clean { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
+      `}</style>
+
+      {/* ==================== TOP NAVBAR ATAS ==================== */}
+      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-stone-200/80 px-6 sm:px-8 py-3.5 flex items-center justify-between shadow-xs gap-4 font-sans-clean">
+        <div className="flex items-center space-x-6 lg:space-x-8">
+          <div
+            className="flex items-center space-x-2.5 cursor-pointer shrink-0"
+            onClick={() => handleSelectMenu("Home")}
+          >
+            <div className="w-8 h-8 rounded-xl bg-[#047857] text-white flex items-center justify-center font-black text-sm shadow-xs">
+              ⚡
+            </div>
+            <span className="text-xl font-black tracking-tight text-stone-900">
+              GYM<span className="text-emerald-500">.</span>
+            </span>
+          </div>
+
+          <nav className="hidden md:flex items-center space-x-1.5">
+            {primaryMenuItems.map((item) => {
+              const isActive = activeMenu === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => handleSelectMenu(item.id)}
+                  className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all flex items-center cursor-pointer ${
+                    isActive
+                      ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
+                      : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+
+            {/* DROPDOWN MENU "LAINNYA" */}
+            <div ref={moreDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setIsMoreDropdownOpen((prev) => !prev)}
+                className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer ${
+                  isMoreMenuActive || isMoreDropdownOpen
+                    ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
+                    : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
+                }`}
+              >
+                <span>{activeMoreItem ? activeMoreItem.label : "Lainnya"}</span>
+                <svg
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    isMoreDropdownOpen ? "rotate-180" : ""
+                  }`}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </button>
+
+              {isMoreDropdownOpen && (
+                <div className="absolute left-0 mt-2 w-60 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
+                  {MORE_MENU_ITEMS.map((subItem) => {
+                    const isSubActive = activeMenu === subItem.id;
+                    return (
+                      <button
+                        key={subItem.id}
+                        type="button"
+                        onClick={() => handleSelectMenu(subItem.id)}
+                        className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
+                          isSubActive
+                            ? "bg-[#E3F2ED] text-[#047857] hover:bg-[#047857] hover:text-white"
+                            : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                        }`}
+                      >
+                        <span className="text-xs font-bold block truncate">
+                          {subItem.label}
+                        </span>
+                        {isSubActive && (
+                          <span className="text-[11px] font-black shrink-0 ml-2">
+                            ✓
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </nav>
+        </div>
+
+        <div className="flex items-center space-x-3.5 sm:space-x-5">
+          <div className="relative hidden lg:block w-52 xl:w-64">
+            <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 text-xs">
+              🔍
+            </span>
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari apa saja..."
+              className="w-full bg-stone-50 border border-stone-200/90 rounded-full pl-9 pr-3.5 py-2 text-xs text-stone-700 focus:outline-none focus:border-emerald-500 focus:bg-white transition-all font-medium placeholder-stone-400 shadow-2xs"
+            />
+          </div>
+
+          <div className="hidden sm:flex items-center space-x-1.5 text-xs font-bold text-stone-700 bg-emerald-50 border border-emerald-200/60 px-3 py-1.5 rounded-full">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            <span className="text-[10px] font-black text-emerald-700 uppercase">
+              LIVE
+            </span>
+            <span className="text-stone-800 ml-1">
+              {currentTime || "22.00"}
+            </span>
+          </div>
+
+          <button className="w-9 h-9 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-center text-stone-600 hover:bg-stone-100 transition-colors relative cursor-pointer">
+            🔔
+            <span className="w-2 h-2 rounded-full bg-red-500 absolute top-2 right-2 border border-white"></span>
+          </button>
+
+          <div
+            onClick={() => setShowSettingsModal(true)}
+            className="flex items-center space-x-2.5 bg-stone-50 hover:bg-stone-100 border border-stone-200/80 rounded-full pl-1.5 pr-3 py-1 cursor-pointer transition-all shadow-2xs group"
+            title="Pengaturan Akun & Logout"
+          >
+            <div className="w-7 h-7 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-xs">
+              {user.fullName
+                ? user.fullName.substring(0, 2).toUpperCase()
+                : "US"}
+            </div>
+            <div className="text-left hidden sm:block">
+              <h4 className="text-xs font-bold text-stone-900 group-hover:text-emerald-700 transition-colors leading-tight">
+                {user.fullName}
+              </h4>
+              <p className="text-[9px] text-stone-500 font-medium">
+                {isVip ? "Anggota Pro" : "Member"}
+              </p>
+            </div>
+            <span className="text-stone-400 text-xs font-bold group-hover:translate-x-0.5 transition-transform">
+              ›
+            </span>
+          </div>
+        </div>
+      </header>
+
+      {/* MOBILE BOTTOM NAV BAR + POPUP MENU LAINNYA */}
+      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-stone-200 py-2.5 px-4 flex items-center justify-around shadow-lg">
+        {primaryMenuItems.map((item) => {
+          const isActive = activeMenu === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => handleSelectMenu(item.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                isActive
+                  ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
+                  : "text-stone-500 hover:text-stone-900"
+              }`}
+            >
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={() => setIsMoreDropdownOpen((prev) => !prev)}
+          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors cursor-pointer ${
+            isMoreMenuActive || isMoreDropdownOpen
+              ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
+              : "text-stone-500 hover:text-stone-900"
+          }`}
+        >
+          <span>Lainnya</span>
+          <svg
+            className={`w-3 h-3 transition-transform duration-200 ${
+              isMoreDropdownOpen ? "rotate-180" : ""
+            }`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M19 9l-7 7-7-7"
+            />
+          </svg>
+        </button>
+
+        {isMoreDropdownOpen && (
+          <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
+            {MORE_MENU_ITEMS.map((subItem) => {
+              const isSubActive = activeMenu === subItem.id;
+              return (
+                <button
+                  key={subItem.id}
+                  type="button"
+                  onClick={() => handleSelectMenu(subItem.id)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold transition-colors cursor-pointer ${
+                    isSubActive
+                      ? "bg-[#E3F2ED] text-[#047857]"
+                      : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                  }`}
+                >
+                  <span>{subItem.label}</span>
+                  {isSubActive && <span>✓</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ==================== KONTEN UTAMA DASHBOARD ==================== */}
+      <main className="flex-1 p-6 sm:p-8 max-w-7xl mx-auto w-full font-sans-clean mb-12 md:mb-0">
+        {renderMiddleContent()}
+      </main>
+
+      {/* ==================== WIDGET CHATBOT MELAYANG GLOBAL (N8N) ==================== */}
+      <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
+        {!isChatOpen && (
+          <button
+            onClick={() => setIsChatOpen(true)}
+            className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
+            title="Tanya GYM AI Coach"
+          >
+            🤖
+          </button>
+        )}
+
+        {isChatOpen && (
+          <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
+            <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
+                  🤖
+                </div>
+                <div>
+                  <h4 className="text-xs font-black tracking-wide">
+                    GYM AI COACH
+                  </h4>
+                  <p className="text-[10px] text-emerald-100 font-medium">
+                    Online • Siap membantu
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsChatOpen(false)}
+                className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
+              {chatMessages.map((msg, index) => (
+                <div
+                  key={index}
+                  className={`flex ${
+                    msg.sender === "user" ? "justify-end" : "justify-start"
+                  }`}
+                >
+                  <div
+                    className={`max-w-[85%] p-3 rounded-2xl ${
+                      msg.sender === "user"
+                        ? "bg-[#047857] text-white rounded-br-none font-medium"
+                        : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
+                    }`}
+                  >
+                    {msg.text}
+                  </div>
+                </div>
+              ))}
+
+              {isChatLoading && (
+                <div className="flex justify-start">
+                  <div className="bg-white border border-stone-200 text-stone-400 p-2.5 rounded-2xl text-xs animate-pulse">
+                    AI sedang mengetik...
+                  </div>
+                </div>
+              )}
+              <div ref={globalChatEndRef} />
+            </div>
+
+            <form
+              onSubmit={handleSendGlobalChatMessage}
+              className="p-3 bg-white border-t border-stone-100 flex gap-2"
+            >
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Tanyakan jadwal gym, gerakan..."
+                className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
+              />
+              <button
+                type="submit"
+                disabled={isChatLoading || !chatInput.trim()}
+                className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+              >
+                ➔
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+
+      <UpgradeModal
+        isOpen={showModal}
+        onClose={() => setShowModal(false)}
+        onUpgrade={() => {
+          setIsVip(true);
+          setShowModal(false);
+        }}
+      />
+
+      <SettingsModal
+        isOpen={showSettingsModal}
+        onClose={() => setShowSettingsModal(false)}
+        userName={user.fullName}
+        isVip={isVip}
+        onLogout={handleLogout}
+        onUpdateUser={(updatedData) =>
+          setUser((prev) => ({ ...prev, ...updatedData }))
+        }
+      />
+    </div>
+  );
+}
