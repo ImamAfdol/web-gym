@@ -395,7 +395,7 @@ export default function App() {
       case "Facilities":
         return <Facilities accountKey={accountKey} />;
       case "Rules":
-        return <Rules accountKey={accountKey} />;
+        return <Rules setActiveMenu={setActiveMenu} />;
       default:
         return (
           <Home
