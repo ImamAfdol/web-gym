@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "./lib/supabaseClient";
 import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
@@ -23,6 +23,63 @@ const EMPTY_NUTRITION_DATA = {
   targetFat: 0,
   foodLogs: [],
   profile: null,
+};
+
+const EMPTY_WEEK_STREAK = {
+  Sen: false,
+  Sel: false,
+  Rab: false,
+  Kam: false,
+  Jum: false,
+  Sab: false,
+};
+
+const EMPTY_SCHEDULE_MAP = {
+  Senin: [],
+  Selasa: [],
+  Rabu: [],
+  Kamis: [],
+  Jumat: [],
+  Sabtu: [],
+};
+
+const getTodayDateString = () => {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const safeJsonParse = (raw, fallback) => {
+  try {
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const readCachedNutrition = (key) => {
+  try {
+    const raw = localStorage.getItem(`gym_nutrition_${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const todayStr = getTodayDateString();
+    return {
+      targetCalories: Number(parsed.targetCalories) || 0,
+      targetProtein: Number(parsed.targetProtein) || 0,
+      targetCarbs: Number(parsed.targetCarbs) || 0,
+      targetFat: Number(parsed.targetFat) || 0,
+      profile: parsed.profile || null,
+      foodLogs:
+        parsed.date === todayStr && Array.isArray(parsed.foodLogs)
+          ? parsed.foodLogs
+          : [],
+      date: todayStr,
+    };
+  } catch {
+    return null;
+  }
 };
 
 const MORE_MENU_ITEMS = [
@@ -58,6 +115,20 @@ const MORE_MENU_ITEMS = [
   },
 ];
 
+const VALID_MENUS = [
+  "Home",
+  "Training",
+  "Nutrition",
+  "Attendance",
+  "AttendanceHistory",
+  "AICoach",
+  "Contact",
+  "Progress",
+  "Membership",
+  "Facilities",
+  "Rules",
+];
+
 export default function App() {
   // ==================== 📍 LETAK WEBHOOK URL N8N CHATBOT (GLOBAL) ====================
   const N8N_WEBHOOK_URL =
@@ -68,7 +139,17 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [isVip, setIsVip] = useState(false);
   const [showModal, setShowModal] = useState(false);
-  const [activeMenu, setActiveMenu] = useState("Home");
+
+  // Simpan menu aktif di sessionStorage agar halaman tetap stay saat di-refresh
+  const [activeMenu, setActiveMenu] = useState(() => {
+    const savedMenu = sessionStorage.getItem("gym_active_menu");
+    return VALID_MENUS.includes(savedMenu) ? savedMenu : "Home";
+  });
+
+  useEffect(() => {
+    sessionStorage.setItem("gym_active_menu", activeMenu);
+  }, [activeMenu]);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
@@ -89,7 +170,7 @@ export default function App() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  // Kunci unik per akun agar data tidak tercampur & tidak hilang saat logout
+  // Kunci unik per akun agar data tidak tercampur & tidak hilang saat refresh/logout
   const accountKey = (
     user.id ||
     user.email ||
@@ -168,47 +249,349 @@ export default function App() {
     }
   };
 
-  // ==================== STATE NUTRISI & VIP TERSIMPAN PER AKUN ====================
+  // ==================== SINKRONISASI HOME & VIP LINTAS DEVICE (SUPABASE + CACHE) ====================
   const [nutritionData, setNutritionData] = useState(EMPTY_NUTRITION_DATA);
   const [loadedAccountKey, setLoadedAccountKey] = useState("");
+  const homeHydratedRef = useRef(false);
+  const pushTimeoutRef = useRef(null);
 
+  const pushHomeStateToCloud = useCallback(async (userId, key) => {
+    if (!userId || !key || key === "guest") return;
+
+    const rawWeekStreak = safeJsonParse(
+      localStorage.getItem(`gym_week_streak_${key}`),
+      EMPTY_WEEK_STREAK,
+    );
+    const normalizedWeekStreak = {
+      Sen: Boolean(rawWeekStreak?.Sen),
+      Sel: Boolean(rawWeekStreak?.Sel),
+      Rab: Boolean(rawWeekStreak?.Rab),
+      Kam: Boolean(rawWeekStreak?.Kam),
+      Jum: Boolean(rawWeekStreak?.Jum),
+      Sab: Boolean(rawWeekStreak?.Sab),
+    };
+
+    const rawWorkoutDates = safeJsonParse(
+      localStorage.getItem(`gym_workout_dates_${key}`),
+      [],
+    );
+    const normalizedWorkoutDates = Array.isArray(rawWorkoutDates)
+      ? Array.from(new Set(rawWorkoutDates.filter(Boolean)))
+      : [];
+
+    const rawSchedule = safeJsonParse(
+      localStorage.getItem(`gym_user_schedule_${key}`),
+      EMPTY_SCHEDULE_MAP,
+    );
+    const normalizedSchedule =
+      rawSchedule &&
+      typeof rawSchedule === "object" &&
+      !Array.isArray(rawSchedule)
+        ? {
+            Senin: Array.isArray(rawSchedule.Senin) ? rawSchedule.Senin : [],
+            Selasa: Array.isArray(rawSchedule.Selasa) ? rawSchedule.Selasa : [],
+            Rabu: Array.isArray(rawSchedule.Rabu) ? rawSchedule.Rabu : [],
+            Kamis: Array.isArray(rawSchedule.Kamis) ? rawSchedule.Kamis : [],
+            Jumat: Array.isArray(rawSchedule.Jumat) ? rawSchedule.Jumat : [],
+            Sabtu: Array.isArray(rawSchedule.Sabtu) ? rawSchedule.Sabtu : [],
+          }
+        : EMPTY_SCHEDULE_MAP;
+
+    const payload = {
+      user_id: userId,
+      water_intake: Math.max(
+        0,
+        Number(localStorage.getItem(`gym_water_intake_${key}`) || 0),
+      ),
+      target_water: Math.max(
+        100,
+        Number(localStorage.getItem(`gym_target_water_${key}`) || 2500),
+      ),
+      week_streak: normalizedWeekStreak,
+      week_streak_id: localStorage.getItem(`gym_week_streak_id_${key}`) || null,
+      workout_dates: normalizedWorkoutDates,
+      user_schedule: normalizedSchedule,
+      is_vip: localStorage.getItem(`gym_vip_${key}`) === "true",
+      vip_streak: Math.max(
+        0,
+        Number(localStorage.getItem(`gym_vip_streak_${key}`) || 0),
+      ),
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error } = await supabase
+      .from("user_home_states")
+      .upsert(payload, { onConflict: "user_id" });
+
+    if (error) {
+      console.error("Gagal menyimpan state Home ke Supabase:", error.message);
+    }
+  }, []);
+
+  const schedulePushHomeToCloud = useCallback(
+    (delayMs = 400) => {
+      if (!user.id || accountKey === "guest" || !homeHydratedRef.current) {
+        return;
+      }
+      if (pushTimeoutRef.current) {
+        clearTimeout(pushTimeoutRef.current);
+      }
+      pushTimeoutRef.current = setTimeout(() => {
+        pushHomeStateToCloud(user.id, accountKey);
+      }, delayMs);
+    },
+    [user.id, accountKey, pushHomeStateToCloud],
+  );
+
+  // ==================== STATE NUTRISI & HOME TERSIMPAN PER AKUN ====================
   useEffect(() => {
-    try {
-      const savedNutrition = localStorage.getItem(
-        `gym_nutrition_${accountKey}`,
-      );
-      if (savedNutrition) {
-        setNutritionData({
-          ...EMPTY_NUTRITION_DATA,
-          ...JSON.parse(savedNutrition),
-        });
-      } else {
+    let isMounted = true;
+    homeHydratedRef.current = false;
+
+    const loadUserDataFromCloudAndCache = async () => {
+      // 1. Muat status VIP lokal awal
+      let initialVip = false;
+      try {
+        initialVip = localStorage.getItem(`gym_vip_${accountKey}`) === "true";
+        if (isMounted) {
+          setIsVip(initialVip);
+        }
+      } catch {
+        if (isMounted) setIsVip(false);
+      }
+
+      // 2. Muat cache nutrisi lokal seketika agar tidak kosong saat refresh
+      const cachedLocal = readCachedNutrition(accountKey);
+      if (isMounted && cachedLocal) {
+        setNutritionData(cachedLocal);
+      } else if (isMounted && !user.id) {
         setNutritionData(EMPTY_NUTRITION_DATA);
       }
 
-      const savedVip = localStorage.getItem(`gym_vip_${accountKey}`);
-      setIsVip(savedVip === "true");
-    } catch (e) {
-      console.error("Gagal memuat data akun:", e);
-      setNutritionData(EMPTY_NUTRITION_DATA);
-    }
-    setLoadedAccountKey(accountKey);
-  }, [accountKey]);
+      // 3. Sinkronkan data Nutrisi & Home dari Supabase saat user login
+      if (user.id) {
+        try {
+          const todayStr = getTodayDateString();
+          const [profileRes, logsRes, homeRes] = await Promise.all([
+            supabase
+              .from("user_nutrition_profiles")
+              .select("*")
+              .eq("user_id", user.id)
+              .maybeSingle(),
+            supabase
+              .from("user_food_logs")
+              .select("*")
+              .eq("user_id", user.id)
+              .eq("log_date", todayStr)
+              .order("id", { ascending: false }),
+            supabase
+              .from("user_home_states")
+              .select("*")
+              .eq("user_id", user.id)
+              .maybeSingle(),
+          ]);
 
+          if (!isMounted) return;
+
+          if (profileRes.error) {
+            console.error(
+              "Supabase profile load error:",
+              profileRes.error.message,
+            );
+          }
+          if (logsRes.error) {
+            console.error("Supabase logs load error:", logsRes.error.message);
+          }
+          if (homeRes.error) {
+            console.error(
+              "Supabase home state load error:",
+              homeRes.error.message,
+            );
+          }
+
+          if (!profileRes.error || !logsRes.error) {
+            const profileRow = !profileRes.error ? profileRes.data : null;
+            const logsRows = !logsRes.error ? logsRes.data : null;
+
+            setNutritionData((prev) => {
+              const nextProfile = profileRow
+                ? {
+                    gender: profileRow.gender,
+                    weight: String(profileRow.weight),
+                    height: String(profileRow.height),
+                    age: String(profileRow.age),
+                    activity: Number(profileRow.activity),
+                    goal: profileRow.goal,
+                  }
+                : prev.profile;
+
+              const nextLogs = Array.isArray(logsRows)
+                ? logsRows.map((row) => ({
+                    id: row.id,
+                    name: row.name,
+                    mealTime: row.meal_time || "Sarapan",
+                    type: row.type || "makanan",
+                    cal: Number(row.cal) || 0,
+                    protein: Number(row.protein) || 0,
+                    carbs: Number(row.carbs) || 0,
+                    fat: Number(row.fat) || 0,
+                    time: row.logged_time || "",
+                  }))
+                : prev.foodLogs;
+
+              return {
+                targetCalories: profileRow
+                  ? Number(profileRow.target_calories) || 0
+                  : prev.targetCalories,
+                targetProtein: profileRow
+                  ? Number(profileRow.target_protein) || 0
+                  : prev.targetProtein,
+                targetCarbs: profileRow
+                  ? Number(profileRow.target_carbs) || 0
+                  : prev.targetCarbs,
+                targetFat: profileRow
+                  ? Number(profileRow.target_fat) || 0
+                  : prev.targetFat,
+                profile: nextProfile,
+                foodLogs: nextLogs,
+                date: todayStr,
+              };
+            });
+          }
+
+          // Terapkan state Home dari Supabase ke localStorage sebelum menandai hydrated
+          if (!homeRes.error && homeRes.data) {
+            const h = homeRes.data;
+
+            if (typeof h.water_intake === "number") {
+              localStorage.setItem(
+                `gym_water_intake_${accountKey}`,
+                String(Math.max(0, h.water_intake)),
+              );
+            }
+            if (typeof h.target_water === "number") {
+              localStorage.setItem(
+                `gym_target_water_${accountKey}`,
+                String(Math.max(100, h.target_water)),
+              );
+            }
+            if (h.week_streak && typeof h.week_streak === "object") {
+              localStorage.setItem(
+                `gym_week_streak_${accountKey}`,
+                JSON.stringify({
+                  Sen: Boolean(h.week_streak.Sen),
+                  Sel: Boolean(h.week_streak.Sel),
+                  Rab: Boolean(h.week_streak.Rab),
+                  Kam: Boolean(h.week_streak.Kam),
+                  Jum: Boolean(h.week_streak.Jum),
+                  Sab: Boolean(h.week_streak.Sab),
+                }),
+              );
+            }
+            if (h.week_streak_id) {
+              localStorage.setItem(
+                `gym_week_streak_id_${accountKey}`,
+                String(h.week_streak_id),
+              );
+            }
+            if (Array.isArray(h.workout_dates)) {
+              localStorage.setItem(
+                `gym_workout_dates_${accountKey}`,
+                JSON.stringify(h.workout_dates),
+              );
+            }
+            if (h.user_schedule && typeof h.user_schedule === "object") {
+              localStorage.setItem(
+                `gym_user_schedule_${accountKey}`,
+                JSON.stringify(h.user_schedule),
+              );
+            }
+            if (typeof h.is_vip === "boolean") {
+              localStorage.setItem(
+                `gym_vip_${accountKey}`,
+                h.is_vip ? "true" : "false",
+              );
+              setIsVip(h.is_vip);
+            }
+            if (typeof h.vip_streak === "number") {
+              localStorage.setItem(
+                `gym_vip_streak_${accountKey}`,
+                String(Math.max(0, h.vip_streak)),
+              );
+            }
+
+            window.dispatchEvent(new Event("storage"));
+            window.dispatchEvent(new Event("gym_home_sync"));
+          } else if (!homeRes.error && !homeRes.data) {
+            // Jika user belum punya baris di user_home_states, inisialisasi awal ke cloud
+            await pushHomeStateToCloud(user.id, accountKey);
+          }
+        } catch (err) {
+          console.error("Gagal memuat data dari Supabase:", err);
+        }
+      }
+
+      if (isMounted) {
+        homeHydratedRef.current = true;
+        setLoadedAccountKey(accountKey);
+      }
+    };
+
+    loadUserDataFromCloudAndCache();
+
+    return () => {
+      isMounted = false;
+      if (pushTimeoutRef.current) {
+        clearTimeout(pushTimeoutRef.current);
+      }
+    };
+  }, [user.id, accountKey, pushHomeStateToCloud]);
+
+  // Dengarkan perubahan data lokal (hidrasi, streak, jadwal, auto-save) untuk sinkron ke Supabase
+  useEffect(() => {
+    if (!user.id || accountKey === "guest") return;
+
+    const handleLocalHomeChange = () => {
+      schedulePushHomeToCloud(400);
+    };
+
+    window.addEventListener("storage", handleLocalHomeChange);
+    window.addEventListener("gym_home_local_change", handleLocalHomeChange);
+
+    return () => {
+      window.removeEventListener("storage", handleLocalHomeChange);
+      window.removeEventListener(
+        "gym_home_local_change",
+        handleLocalHomeChange,
+      );
+    };
+  }, [user.id, accountKey, schedulePushHomeToCloud]);
+
+  // Simpan setiap perubahan nutritionData ke localStorage dengan penanda tanggal hari ini
   useEffect(() => {
     if (loadedAccountKey === accountKey && accountKey !== "guest") {
-      localStorage.setItem(
-        `gym_nutrition_${accountKey}`,
-        JSON.stringify(nutritionData),
-      );
+      try {
+        localStorage.setItem(
+          `gym_nutrition_${accountKey}`,
+          JSON.stringify({
+            ...nutritionData,
+            date: getTodayDateString(),
+          }),
+        );
+      } catch (err) {
+        console.error("Gagal menyimpan cache nutrisi:", err);
+      }
     }
   }, [nutritionData, accountKey, loadedAccountKey]);
 
   useEffect(() => {
     if (loadedAccountKey === accountKey && accountKey !== "guest") {
       localStorage.setItem(`gym_vip_${accountKey}`, isVip ? "true" : "false");
+      if (user.id && homeHydratedRef.current) {
+        schedulePushHomeToCloud(200);
+      }
     }
-  }, [isVip, accountKey, loadedAccountKey]);
+  }, [isVip, accountKey, loadedAccountKey, user.id, schedulePushHomeToCloud]);
 
   // ==================== PENGECEKAN SESSION SUPABASE ====================
   useEffect(() => {
@@ -224,7 +607,18 @@ export default function App() {
     supabase.auth.getSession().then(({ data: { session } }) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
       if (session?.user && !isJustRegistered) {
-        setUser(extractUserFromSession(session.user));
+        const extracted = extractUserFromSession(session.user);
+        setUser(extracted);
+        const initialKey = (
+          extracted.id ||
+          extracted.email ||
+          extracted.fullName ||
+          "guest"
+        ).toLowerCase();
+        const cached = readCachedNutrition(initialKey);
+        if (cached) {
+          setNutritionData(cached);
+        }
         setCurrentView("app");
       }
       setLoading(false);
@@ -239,6 +633,10 @@ export default function App() {
         setUser(extractUserFromSession(session.user));
         setCurrentView("app");
       } else if (!session) {
+        setUser({ id: "", email: "", fullName: "User" });
+        setNutritionData(EMPTY_NUTRITION_DATA);
+        setLoadedAccountKey("");
+        homeHydratedRef.current = false;
         if (isJustRegistered) {
           sessionStorage.removeItem("just_registered");
           setCurrentView("login");
@@ -259,7 +657,14 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (pushTimeoutRef.current) {
+      clearTimeout(pushTimeoutRef.current);
+    }
+    if (user.id && accountKey !== "guest") {
+      await pushHomeStateToCloud(user.id, accountKey);
+    }
     await supabase.auth.signOut();
+    sessionStorage.removeItem("gym_active_menu");
     setActiveMenu("Home");
     setCurrentView("landing");
   };
@@ -338,6 +743,7 @@ export default function App() {
         return (
           <Nutrition
             isVip={isVip}
+            userId={user.id}
             accountKey={accountKey}
             nutritionData={nutritionData}
             setNutritionData={setNutritionData}
