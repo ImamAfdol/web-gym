@@ -384,25 +384,21 @@ const normalizeSchedule = (raw) => {
   return base;
 };
 
-const mergeUniqueById = (primaryList = [], secondaryList = []) => {
-  const map = new Map();
-  primaryList.forEach((item) => {
-    if (item && item.id !== undefined) map.set(String(item.id), item);
-  });
-  secondaryList.forEach((item) => {
-    if (item && item.id !== undefined && !map.has(String(item.id))) {
-      map.set(String(item.id), item);
-    }
-  });
-  return Array.from(map.values());
-};
-
 const getDefaultDay = () => {
   const dayIndex = new Date().getDay();
   if (dayIndex >= 1 && dayIndex <= 6) {
     return DAYS_OF_WEEK[dayIndex - 1];
   }
   return "Senin";
+};
+
+const safeParseJson = (raw, fallback) => {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
 };
 
 export default function Training({
@@ -417,46 +413,25 @@ export default function Training({
   const [authUserId, setAuthUserId] = useState(null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
 
+  // Kunci penyimpanan konsisten berdasarkan user ID aktif atau accountKey
+  const storageKey = (authUserId || accountKey || "guest").toLowerCase();
+
   // Filter Katalog: Favorit dipisah dari Dropdown Tipe / Kategori
   const [isFavoritesOnly, setIsFavoritesOnly] = useState(false);
   const [selectedTypeFilter, setSelectedTypeFilter] = useState("Semua");
   const [isTypeDropdownOpen, setIsTypeDropdownOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
-  const [favorites, setFavorites] = useState(() => {
-    try {
-      const saved = localStorage.getItem(`gym_favorites_${accountKey}`);
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [favorites, setFavorites] = useState({});
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
 
   // Status Selesaikan Latihan Hari Ini (terhubung ke Konsistensi Latihan di Home.jsx & Supabase)
-  const [isTodayCompleted, setIsTodayCompleted] = useState(() => {
-    if (isRestDay) return false;
-    try {
-      const saved = JSON.parse(
-        localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
-      );
-      return Boolean(saved[todayShortKey]);
-    } catch {
-      return false;
-    }
-  });
+  const [isTodayCompleted, setIsTodayCompleted] = useState(false);
   const [showCompleteTodayModal, setShowCompleteTodayModal] = useState(false);
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
-  const [customWorkouts, setCustomWorkouts] = useState(() => {
-    try {
-      const saved = localStorage.getItem(`gym_custom_workouts_${accountKey}`);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [customWorkouts, setCustomWorkouts] = useState([]);
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [customTitle, setCustomTitle] = useState("");
   const [customSessionType, setCustomSessionType] = useState("non_cardio");
@@ -546,98 +521,154 @@ export default function Training({
   const [workoutNote, setWorkoutNote] = useState("");
 
   // State Riwayat & Jadwal Latihan
-  const [workoutHistory, setWorkoutHistory] = useState(() => {
-    try {
-      const saved = localStorage.getItem(`gym_workout_history_${accountKey}`);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [workoutHistory, setWorkoutHistory] = useState([]);
+  const [userSchedule, setUserSchedule] = useState(createEmptySchedule);
 
-  const [userSchedule, setUserSchedule] = useState(() => {
-    try {
-      const saved = localStorage.getItem(`gym_user_schedule_${accountKey}`);
-      return normalizeSchedule(saved ? JSON.parse(saved) : null);
-    } catch {
-      return createEmptySchedule();
-    }
-  });
+  const notifySyncEvents = () => {
+    window.dispatchEvent(new Event("storage"));
+    window.dispatchEvent(new Event("gym_home_sync"));
+  };
 
-  // Helper simpan perubahan Training ke Supabase agar sinkron di semua device & browser
+  // Helper simpan perubahan Training ke Supabase (selalu baca cache lokal terbaru agar aman saat klik cepat)
   const syncTrainingDataToCloud = useCallback(
     async (overrideFields = {}, targetUserId = authUserId) => {
       if (!targetUserId) return;
+      const activeKey = targetUserId.toLowerCase();
       try {
-        const localStreak = (() => {
-          try {
-            return JSON.parse(
-              localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
-            );
-          } catch {
-            return {};
-          }
-        })();
+        const latestFav = safeParseJson(
+          localStorage.getItem(`gym_favorites_${activeKey}`),
+          {},
+        );
+        const latestCustom = safeParseJson(
+          localStorage.getItem(`gym_custom_workouts_${activeKey}`),
+          [],
+        );
+        const latestSchedule = normalizeSchedule(
+          safeParseJson(
+            localStorage.getItem(`gym_user_schedule_${activeKey}`),
+            null,
+          ),
+        );
+        const latestHistory = safeParseJson(
+          localStorage.getItem(`gym_workout_history_${activeKey}`),
+          [],
+        );
+        const latestStreak = safeParseJson(
+          localStorage.getItem(`gym_week_streak_${activeKey}`),
+          {},
+        );
 
         const payload = {
           user_id: targetUserId,
           favorites:
             overrideFields.favorites !== undefined
               ? overrideFields.favorites
-              : favorites,
+              : latestFav,
           custom_workouts:
             overrideFields.custom_workouts !== undefined
               ? overrideFields.custom_workouts
-              : customWorkouts,
+              : latestCustom,
           user_schedule:
             overrideFields.user_schedule !== undefined
               ? overrideFields.user_schedule
-              : userSchedule,
+              : latestSchedule,
           workout_history:
             overrideFields.workout_history !== undefined
               ? overrideFields.workout_history
-              : workoutHistory,
+              : latestHistory,
           week_streak:
             overrideFields.week_streak !== undefined
               ? overrideFields.week_streak
-              : localStreak,
+              : latestStreak,
           updated_at: new Date().toISOString(),
         };
 
-        await supabase
+        const { error } = await supabase
           .from("user_training_data")
           .upsert(payload, { onConflict: "user_id" });
+
+        if (error) {
+          console.error(
+            "Gagal sinkronisasi data Training ke Supabase:",
+            error.message,
+          );
+        }
       } catch (err) {
         console.error("Gagal sinkronisasi data Training ke Supabase:", err);
       }
     },
-    [
-      authUserId,
-      accountKey,
-      favorites,
-      customWorkouts,
-      userSchedule,
-      workoutHistory,
-    ],
+    [authUserId],
   );
+
+  // Muat data lokal untuk kunci tertentu
+  const applyLocalTrainingCache = useCallback(
+    (keyToRead) => {
+      const fav = safeParseJson(
+        localStorage.getItem(`gym_favorites_${keyToRead}`),
+        {},
+      );
+      const custom = safeParseJson(
+        localStorage.getItem(`gym_custom_workouts_${keyToRead}`),
+        [],
+      );
+      const schedule = normalizeSchedule(
+        safeParseJson(
+          localStorage.getItem(`gym_user_schedule_${keyToRead}`),
+          null,
+        ),
+      );
+      const history = safeParseJson(
+        localStorage.getItem(`gym_workout_history_${keyToRead}`),
+        [],
+      );
+      const streak = safeParseJson(
+        localStorage.getItem(`gym_week_streak_${keyToRead}`),
+        {},
+      );
+
+      setFavorites(fav && typeof fav === "object" ? fav : {});
+      setCustomWorkouts(Array.isArray(custom) ? custom : []);
+      setUserSchedule(schedule);
+      setWorkoutHistory(Array.isArray(history) ? history : []);
+      setIsTodayCompleted(isRestDay ? false : Boolean(streak[todayShortKey]));
+
+      return { fav, custom, schedule, history, streak };
+    },
+    [isRestDay, todayShortKey],
+  );
+
+  // Reset state UI saat pindah akun atau logout
+  const resetTransientUiState = () => {
+    setShowCompleteTodayModal(false);
+    setSelectedWorkout(null);
+    setIsPlayingVideo(false);
+    setVideoError(false);
+    setScheduleTargetWorkout(null);
+    setActiveScheduleDay(null);
+    setTimerWarning("");
+  };
 
   // Pantau user Supabase yang aktif & muat data Training lintas device/browser
   useEffect(() => {
     let isMounted = true;
 
-    const loadCloudTrainingData = async () => {
+    const loadTrainingForUser = async (uid) => {
+      if (!isMounted) return;
+
+      if (!uid) {
+        setAuthUserId(null);
+        applyLocalTrainingCache((accountKey || "guest").toLowerCase());
+        return;
+      }
+
+      const uidKey = uid.toLowerCase();
+      setAuthUserId(uid);
+
+      // Muat cache lokal sementara sambil menunggu respon cloud
+      const localCache = applyLocalTrainingCache(uidKey);
+
+      setIsSyncingCloud(true);
       try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-
-        if (!isMounted) return;
-        const uid = user?.id || null;
-        setAuthUserId(uid);
-
-        if (!uid) return;
-
-        setIsSyncingCloud(true);
         const { data, error } = await supabase
           .from("user_training_data")
           .select("*")
@@ -648,128 +679,66 @@ export default function Training({
 
         if (error) {
           console.warn("Tabel user_training_data belum siap:", error.message);
-          setIsSyncingCloud(false);
           return;
         }
 
-        // Ambil cache lokal sebagai cadangan/gabungan awal
-        const localFav = (() => {
-          try {
-            return JSON.parse(
-              localStorage.getItem(`gym_favorites_${accountKey}`) || "{}",
-            );
-          } catch {
-            return {};
-          }
-        })();
-
-        const localCustom = (() => {
-          try {
-            return JSON.parse(
-              localStorage.getItem(`gym_custom_workouts_${accountKey}`) || "[]",
-            );
-          } catch {
-            return [];
-          }
-        })();
-
-        const localSchedule = (() => {
-          try {
-            return normalizeSchedule(
-              JSON.parse(
-                localStorage.getItem(`gym_user_schedule_${accountKey}`) ||
-                  "null",
-              ),
-            );
-          } catch {
-            return createEmptySchedule();
-          }
-        })();
-
-        const localHistory = (() => {
-          try {
-            return JSON.parse(
-              localStorage.getItem(`gym_workout_history_${accountKey}`) || "[]",
-            );
-          } catch {
-            return [];
-          }
-        })();
-
-        const localStreak = (() => {
-          try {
-            return JSON.parse(
-              localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
-            );
-          } catch {
-            return {};
-          }
-        })();
-
         if (data) {
-          const mergedFav = { ...localFav, ...(data.favorites || {}) };
-          const mergedCustom = mergeUniqueById(
-            data.custom_workouts || [],
-            localCustom,
-          );
-          const cloudSchedule = normalizeSchedule(data.user_schedule);
-          const hasCloudSchedule = DAYS_OF_WEEK.some(
-            (d) => (cloudSchedule[d] || []).length > 0,
-          );
-          const finalSchedule = hasCloudSchedule
-            ? cloudSchedule
-            : localSchedule;
-
-          const mergedHistory = mergeUniqueById(
-            data.workout_history || [],
-            localHistory,
+          // Jadikan data Supabase sebagai acuan utama agar item yang dihapus tidak muncul kembali
+          const finalFav =
+            data.favorites && typeof data.favorites === "object"
+              ? data.favorites
+              : {};
+          const finalCustom = Array.isArray(data.custom_workouts)
+            ? data.custom_workouts
+            : [];
+          const finalSchedule = normalizeSchedule(data.user_schedule);
+          const finalHistory = (
+            Array.isArray(data.workout_history) ? data.workout_history : []
           ).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
+          const finalStreak =
+            data.week_streak && typeof data.week_streak === "object"
+              ? data.week_streak
+              : {};
 
-          const mergedStreak = {
-            ...localStreak,
-            ...(data.week_streak || {}),
-          };
-
-          setFavorites(mergedFav);
-          setCustomWorkouts(mergedCustom);
+          setFavorites(finalFav);
+          setCustomWorkouts(finalCustom);
           setUserSchedule(finalSchedule);
-          setWorkoutHistory(mergedHistory);
-
-          if (!isRestDay) {
-            setIsTodayCompleted(Boolean(mergedStreak[todayShortKey]));
-          }
+          setWorkoutHistory(finalHistory);
+          setIsTodayCompleted(
+            isRestDay ? false : Boolean(finalStreak[todayShortKey]),
+          );
 
           localStorage.setItem(
-            `gym_favorites_${accountKey}`,
-            JSON.stringify(mergedFav),
+            `gym_favorites_${uidKey}`,
+            JSON.stringify(finalFav),
           );
           localStorage.setItem(
-            `gym_custom_workouts_${accountKey}`,
-            JSON.stringify(mergedCustom),
+            `gym_custom_workouts_${uidKey}`,
+            JSON.stringify(finalCustom),
           );
           localStorage.setItem(
-            `gym_user_schedule_${accountKey}`,
+            `gym_user_schedule_${uidKey}`,
             JSON.stringify(finalSchedule),
           );
           localStorage.setItem(
-            `gym_workout_history_${accountKey}`,
-            JSON.stringify(mergedHistory),
+            `gym_workout_history_${uidKey}`,
+            JSON.stringify(finalHistory),
           );
           localStorage.setItem(
-            `gym_week_streak_${accountKey}`,
-            JSON.stringify(mergedStreak),
+            `gym_week_streak_${uidKey}`,
+            JSON.stringify(finalStreak),
           );
-          window.dispatchEvent(new Event("storage"));
+          notifySyncEvents();
         } else {
-          // Jika akun baru login & belum ada baris di cloud, unggah data lokal agar tidak hilang
+          // Jika akun baru login & belum ada baris di cloud, buat baris awal di user_training_data
           await supabase.from("user_training_data").upsert(
             {
               user_id: uid,
-              favorites: localFav,
-              custom_workouts: localCustom,
-              user_schedule: localSchedule,
-              workout_history: localHistory,
-              week_streak: localStreak,
+              favorites: localCache.fav,
+              custom_workouts: localCache.custom,
+              user_schedule: localCache.schedule,
+              workout_history: localCache.history,
+              week_streak: localCache.streak,
               updated_at: new Date().toISOString(),
             },
             { onConflict: "user_id" },
@@ -782,83 +751,41 @@ export default function Training({
       }
     };
 
-    loadCloudTrainingData();
+    supabase.auth.getUser().then(({ data }) => {
+      if (!isMounted) return;
+      loadTrainingForUser(data?.user?.id || null);
+    });
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      const nextUid = session?.user?.id || null;
-      setAuthUserId(nextUid);
-      if (nextUid) {
-        loadCloudTrainingData();
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!isMounted) return;
+      resetTransientUiState();
+      if (event === "SIGNED_OUT" || !session?.user?.id) {
+        setAuthUserId(null);
+        setFavorites({});
+        setCustomWorkouts([]);
+        setUserSchedule(createEmptySchedule());
+        setWorkoutHistory([]);
+        setIsTodayCompleted(false);
+        return;
       }
+      loadTrainingForUser(session.user.id);
     });
 
     return () => {
       isMounted = false;
       subscription?.unsubscribe();
     };
-  }, [accountKey, todayShortKey, isRestDay]);
+  }, [accountKey, todayShortKey, isRestDay, applyLocalTrainingCache]);
 
-  // Sinkronkan ulang state lokal saat accountKey berganti
+  // Sinkronkan ulang saat accountKey berubah dari App.jsx
   useEffect(() => {
-    try {
-      const savedFav = localStorage.getItem(`gym_favorites_${accountKey}`);
-      setFavorites(savedFav ? JSON.parse(savedFav) : {});
-    } catch {
-      setFavorites({});
-    }
-
-    try {
-      const savedHistory = localStorage.getItem(
-        `gym_workout_history_${accountKey}`,
-      );
-      setWorkoutHistory(savedHistory ? JSON.parse(savedHistory) : []);
-    } catch {
-      setWorkoutHistory([]);
-    }
-
-    try {
-      const savedSchedule = localStorage.getItem(
-        `gym_user_schedule_${accountKey}`,
-      );
-      setUserSchedule(
-        normalizeSchedule(savedSchedule ? JSON.parse(savedSchedule) : null),
-      );
-    } catch {
-      setUserSchedule(createEmptySchedule());
-    }
-
-    try {
-      const savedCustom = localStorage.getItem(
-        `gym_custom_workouts_${accountKey}`,
-      );
-      setCustomWorkouts(savedCustom ? JSON.parse(savedCustom) : []);
-    } catch {
-      setCustomWorkouts([]);
-    }
-
-    if (isRestDay) {
-      setIsTodayCompleted(false);
-    } else {
-      try {
-        const savedStreak = JSON.parse(
-          localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
-        );
-        setIsTodayCompleted(Boolean(savedStreak[todayShortKey]));
-      } catch {
-        setIsTodayCompleted(false);
-      }
-    }
-
-    setShowCompleteTodayModal(false);
-    setSelectedWorkout(null);
-    setIsPlayingVideo(false);
-    setVideoError(false);
-    setScheduleTargetWorkout(null);
-    setActiveScheduleDay(null);
-    setTimerWarning("");
-  }, [accountKey, todayShortKey, isRestDay]);
+    resetTransientUiState();
+    applyLocalTrainingCache(
+      (authUserId || accountKey || "guest").toLowerCase(),
+    );
+  }, [accountKey, authUserId, applyLocalTrainingCache]);
 
   // Dengarkan perubahan storage/fokus agar status selesai hari ini tetap sinkron dengan Beranda
   useEffect(() => {
@@ -867,22 +794,21 @@ export default function Training({
         setIsTodayCompleted(false);
         return;
       }
-      try {
-        const saved = JSON.parse(
-          localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
-        );
-        setIsTodayCompleted(Boolean(saved[todayShortKey]));
-      } catch {
-        setIsTodayCompleted(false);
-      }
+      const saved = safeParseJson(
+        localStorage.getItem(`gym_week_streak_${storageKey}`),
+        {},
+      );
+      setIsTodayCompleted(Boolean(saved[todayShortKey]));
     };
     window.addEventListener("storage", syncTodayStatus);
+    window.addEventListener("gym_home_sync", syncTodayStatus);
     window.addEventListener("focus", syncTodayStatus);
     return () => {
       window.removeEventListener("storage", syncTodayStatus);
+      window.removeEventListener("gym_home_sync", syncTodayStatus);
       window.removeEventListener("focus", syncTodayStatus);
     };
-  }, [accountKey, todayShortKey, isRestDay]);
+  }, [storageKey, todayShortKey, isRestDay]);
 
   const handleConfirmToggleCompleteToday = async () => {
     if (isRestDay) return;
@@ -891,16 +817,17 @@ export default function Training({
 
     let updatedStreak = {};
     try {
-      const saved = JSON.parse(
-        localStorage.getItem(`gym_week_streak_${accountKey}`) || "{}",
+      const saved = safeParseJson(
+        localStorage.getItem(`gym_week_streak_${storageKey}`),
+        {},
       );
       saved[todayShortKey] = nextStatus;
       updatedStreak = saved;
       localStorage.setItem(
-        `gym_week_streak_${accountKey}`,
+        `gym_week_streak_${storageKey}`,
         JSON.stringify(saved),
       );
-      window.dispatchEvent(new Event("storage"));
+      notifySyncEvents();
     } catch (e) {
       console.error("Gagal memperbarui status latihan hari ini", e);
     }
@@ -991,7 +918,7 @@ export default function Training({
     setFavorites((prev) => {
       const updated = { ...prev, [id]: !prev[id] };
       localStorage.setItem(
-        `gym_favorites_${accountKey}`,
+        `gym_favorites_${storageKey}`,
         JSON.stringify(updated),
       );
       syncTrainingDataToCloud({ favorites: updated });
@@ -1164,7 +1091,7 @@ export default function Training({
     const updatedCustom = [newWorkout, ...customWorkouts];
     setCustomWorkouts(updatedCustom);
     localStorage.setItem(
-      `gym_custom_workouts_${accountKey}`,
+      `gym_custom_workouts_${storageKey}`,
       JSON.stringify(updatedCustom),
     );
 
@@ -1185,10 +1112,11 @@ export default function Training({
       setUserSchedule(nextSchedule);
       nextScheduleForCloud = nextSchedule;
       localStorage.setItem(
-        `gym_user_schedule_${accountKey}`,
+        `gym_user_schedule_${storageKey}`,
         JSON.stringify(nextSchedule),
       );
       setSelectedScheduleDay(customScheduleDays[0]);
+      notifySyncEvents();
     }
 
     syncTrainingDataToCloud({
@@ -1215,7 +1143,7 @@ export default function Training({
     const updatedCustom = customWorkouts.filter((w) => w.id !== workoutId);
     setCustomWorkouts(updatedCustom);
     localStorage.setItem(
-      `gym_custom_workouts_${accountKey}`,
+      `gym_custom_workouts_${storageKey}`,
       JSON.stringify(updatedCustom),
     );
 
@@ -1227,9 +1155,10 @@ export default function Training({
     });
     setUserSchedule(updatedSchedule);
     localStorage.setItem(
-      `gym_user_schedule_${accountKey}`,
+      `gym_user_schedule_${storageKey}`,
       JSON.stringify(updatedSchedule),
     );
+    notifySyncEvents();
 
     syncTrainingDataToCloud({
       custom_workouts: updatedCustom,
@@ -1346,9 +1275,10 @@ export default function Training({
         [day]: updatedDayList,
       };
       localStorage.setItem(
-        `gym_user_schedule_${accountKey}`,
+        `gym_user_schedule_${storageKey}`,
         JSON.stringify(updated),
       );
+      notifySyncEvents();
       syncTrainingDataToCloud({ user_schedule: updated });
       return updated;
     });
@@ -1369,9 +1299,10 @@ export default function Training({
     };
     setUserSchedule(updated);
     localStorage.setItem(
-      `gym_user_schedule_${accountKey}`,
+      `gym_user_schedule_${storageKey}`,
       JSON.stringify(updated),
     );
+    notifySyncEvents();
     syncTrainingDataToCloud({ user_schedule: updated });
   };
 
@@ -1538,7 +1469,7 @@ export default function Training({
     const updatedHistory = [recordData, ...workoutHistory];
     setWorkoutHistory(updatedHistory);
     localStorage.setItem(
-      `gym_workout_history_${accountKey}`,
+      `gym_workout_history_${storageKey}`,
       JSON.stringify(updatedHistory),
     );
     await syncTrainingDataToCloud({ workout_history: updatedHistory });
@@ -1557,9 +1488,10 @@ export default function Training({
     };
 
     try {
-      const progressStorageKey = `gym_progress_logs_${accountKey}`;
-      const existingProgress = JSON.parse(
-        localStorage.getItem(progressStorageKey) || "[]",
+      const progressStorageKey = `gym_progress_logs_${storageKey}`;
+      const existingProgress = safeParseJson(
+        localStorage.getItem(progressStorageKey),
+        [],
       );
       localStorage.setItem(
         progressStorageKey,
@@ -2404,7 +2336,6 @@ export default function Training({
           {/* KOLOM KANAN (SESI SESUAI MODE) */}
           <div className="lg:col-span-5 space-y-6">
             {isCardio ? (
-              // ==================== 1. TAMPILAN SESI KARDIO ====================
               <>
                 <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
                   <div className="flex items-center justify-between">
@@ -2496,7 +2427,6 @@ export default function Training({
                         </span>
                       </div>
 
-                      {/* FASE 1: PEMANASAN */}
                       <div
                         className={`p-3 rounded-2xl text-xs font-bold transition-all ${
                           isWarmupDone
@@ -2543,7 +2473,6 @@ export default function Training({
                         )}
                       </div>
 
-                      {/* FASE 2: INTI */}
                       <div
                         className={`p-3 rounded-2xl text-xs font-bold transition-all ${
                           isMainDone
@@ -2586,7 +2515,6 @@ export default function Training({
                         {renderNumberGridPicker("main", mainMins, setMainMins)}
                       </div>
 
-                      {/* FASE 3: COOL DOWN */}
                       <div
                         className={`p-3 rounded-2xl text-xs font-bold transition-all ${
                           isCooldownDone
@@ -2850,7 +2778,6 @@ export default function Training({
                 </div>
               </>
             ) : isOtherMode ? (
-              // ==================== 2. TAMPILAN SESI MODE LAINNYA (BEBAS) ====================
               <>
                 <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
                   <div className="flex items-center justify-between">
@@ -2951,7 +2878,6 @@ export default function Training({
                 </div>
               </>
             ) : (
-              // ==================== 3. TAMPILAN SESI LATIHAN BEBAN (NON-KARDIO) ====================
               <>
                 <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -3094,7 +3020,6 @@ export default function Training({
                     ))}
                   </div>
 
-                  {/* PERINGATAN JIKA USER MENCOBA SELESAIKAN SET SAAT WAKTU BELUM JALAN / DIJEDA */}
                   {timerWarning && (
                     <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <p className="text-[11px] font-semibold text-amber-900 leading-snug">
@@ -3445,7 +3370,6 @@ export default function Training({
       {/* BARIS FILTER: DROPDOWN TIPE LATIHAN + TOMBOL FAVORIT TERPISAH + SELESAIKAN HARI INI */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-1">
         <div className="flex items-center flex-wrap gap-2 w-full sm:w-auto">
-          {/* Dropdown Tipe / Kategori Latihan */}
           <div className="relative" ref={typeDropdownRef}>
             <button
               type="button"
@@ -3512,7 +3436,6 @@ export default function Training({
             )}
           </div>
 
-          {/* Tombol Favorit Dipisah Karena Berbeda Tipe dari Kategori Latihan */}
           <button
             type="button"
             onClick={() => setIsFavoritesOnly((prev) => !prev)}
@@ -3774,7 +3697,6 @@ export default function Training({
             </div>
 
             <div className="space-y-3.5">
-              {/* 1. PILIHAN TIPE LATIHAN */}
               <div>
                 <label className="text-[11px] font-bold text-stone-700 block mb-1.5">
                   Tipe Sesi Latihan *
@@ -3838,7 +3760,6 @@ export default function Training({
                 </div>
               </div>
 
-              {/* 2. PILIHAN KATEGORI OTOT SPESIFIK */}
               <div ref={categoryDropdownRef}>
                 <label className="text-[11px] font-bold text-stone-700 block mb-1">
                   Kategori Otot
@@ -3939,7 +3860,6 @@ export default function Training({
                 )}
               </div>
 
-              {/* 3. PILIH NAMA GERAKAN ATAU ALAT */}
               <div ref={exerciseDropdownRef}>
                 <label className="text-[11px] font-bold text-stone-700 block mb-1">
                   Nama Gerakan atau Alat *
@@ -4062,7 +3982,6 @@ export default function Training({
                 )}
               </div>
 
-              {/* 4. TARGET OTOT / KETERANGAN (TERISI OTOMATIS SESUAI KATEGORI OTOT) */}
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-[11px] font-bold text-stone-700">
@@ -4081,7 +4000,6 @@ export default function Training({
                 />
               </div>
 
-              {/* 5. PILIHAN TAMBAHKAN LANGSUNG KE JADWAL & PILIH HARI */}
               <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -4533,9 +4451,9 @@ export default function Training({
                   if (confirm("Hapus seluruh riwayat latihan tersimpan?")) {
                     setWorkoutHistory([]);
                     localStorage.removeItem(
-                      `gym_workout_history_${accountKey}`,
+                      `gym_workout_history_${storageKey}`,
                     );
-                    localStorage.removeItem(`gym_progress_logs_${accountKey}`);
+                    localStorage.removeItem(`gym_progress_logs_${storageKey}`);
                     await syncTrainingDataToCloud({ workout_history: [] });
                     try {
                       const {

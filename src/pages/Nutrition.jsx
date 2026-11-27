@@ -304,6 +304,30 @@ export default function Nutrition({
   const N8N_WEBHOOK_URL =
     "https://webgym-n8n.onrender.com/webhook/dd739d25-420f-4f13-9d31-6f3cd31ccf98/chat";
 
+  // Cadangan userId langsung dari sesi auth Supabase bila prop userId terlambat dimuat
+  const [authUserId, setAuthUserId] = useState("");
+  const effectiveUserId = userId || authUserId;
+
+  useEffect(() => {
+    let active = true;
+    supabase.auth.getUser().then(({ data }) => {
+      if (active && data?.user?.id) {
+        setAuthUserId(data.user.id);
+      }
+    });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active) {
+        setAuthUserId(session?.user?.id || "");
+      }
+    });
+    return () => {
+      active = false;
+      subscription?.unsubscribe();
+    };
+  }, []);
+
   // ==================== 1. STATE FORM & HASIL (SINKRON LANGSUNG DENGAN APP & HOME) ====================
   const [formData, setFormData] = useState(
     () => nutritionData?.profile || EMPTY_FORM,
@@ -482,48 +506,6 @@ export default function Nutrition({
       getUnitGrams(portionUnit, selectedFoodItem?.name || foodName, logType),
   );
 
-  const sendMessageToAI = async (messageText) => {
-    if (!messageText.trim() || isChatLoading) return;
-
-    const userText = messageText.trim();
-    setChatInput("");
-    setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
-    setIsChatLoading(true);
-
-    try {
-      const response = await fetch(N8N_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chatInput: userText,
-          sessionId: `nutrition_chat_${accountKey}`,
-        }),
-      });
-
-      const data = await response.json();
-      const aiReply =
-        data.output ||
-        data.text ||
-        data[0]?.output ||
-        "Maaf, tidak dapat memproses jawaban saat ini.";
-
-      setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
-    } catch (error) {
-      console.error("Chatbot Error:", error);
-      setChatMessages((prev) => [
-        ...prev,
-        { sender: "ai", text: "Maaf, terjadi kendala koneksi ke server AI." },
-      ]);
-    } finally {
-      setIsChatLoading(false);
-    }
-  };
-
-  const handleSendChatMessage = async (e) => {
-    e.preventDefault();
-    await sendMessageToAI(chatInput);
-  };
-
   const handleInputChange = (field, value) => {
     setFormError("");
     setFormData((prev) => ({ ...prev, [field]: value }));
@@ -569,6 +551,69 @@ export default function Nutrition({
     { cal: 0, protein: 0, carbs: 0, fat: 0 },
   );
 
+  // ==================== KIRIM PESAN KE CHATBOT N8N DENGAN KONTEKS MAKRO ====================
+  const sendMessageToAI = async (messageText) => {
+    if (!messageText.trim() || isChatLoading) return;
+
+    const userText = messageText.trim();
+    setChatInput("");
+    setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
+    setIsChatLoading(true);
+
+    let enrichedInput = userText;
+    if (hasCalculated) {
+      const remCal = Math.max(0, targetCalories - totalConsumed.cal);
+      const remPro = Math.max(
+        0,
+        Math.round((targetProteinGrams - totalConsumed.protein) * 10) / 10,
+      );
+      const remCarb = Math.max(
+        0,
+        Math.round((targetCarbsGrams - totalConsumed.carbs) * 10) / 10,
+      );
+      const remFat = Math.max(
+        0,
+        Math.round((targetFatGrams - totalConsumed.fat) * 10) / 10,
+      );
+      enrichedInput = `${userText}\n\n[Konteks Nutrisi Pengguna Hari Ini — Target: ${targetCalories} kkal (Protein ${targetProteinGrams}g, Karbo ${targetCarbsGrams}g, Lemak ${targetFatGrams}g) | Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g) | Sisa: ${remCal} kkal (Protein ${remPro}g, Karbo ${remCarb}g, Lemak ${remFat}g)]`;
+    } else if (foodLogs.length > 0) {
+      enrichedInput = `${userText}\n\n[Konteks Asupan Pengguna Hari Ini — Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g); target harian belum dihitung]`;
+    }
+
+    try {
+      const response = await fetch(N8N_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chatInput: enrichedInput,
+          sessionId: `nutrition_chat_${effectiveUserId || accountKey}`,
+        }),
+      });
+
+      const data = await response.json();
+      const aiReply =
+        data.output ||
+        data.text ||
+        data[0]?.output ||
+        "Maaf, tidak dapat memproses jawaban saat ini.";
+
+      setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
+    } catch (error) {
+      console.error("Chatbot Error:", error);
+      setChatMessages((prev) => [
+        ...prev,
+        { sender: "ai", text: "Maaf, terjadi kendala koneksi ke server AI." },
+      ]);
+    } finally {
+      setIsChatLoading(false);
+    }
+  };
+
+  const handleSendChatMessage = async (e) => {
+    e.preventDefault();
+    await sendMessageToAI(chatInput);
+  };
+
   // ==================== FUNGSI HITUNG VIA AI (KHUSUS JIKA TIDAK ADA DI DATABASE) ====================
   const handleCalculateWithAI = async () => {
     if (!foodName.trim() || isAnalyzing) return;
@@ -576,7 +621,7 @@ export default function Nutrition({
     setAiError("");
     setIsDropdownOpen(false);
     const cleanName = foodName.trim();
-    const qty = parseFloat(portionQty) || 1;
+    const qty = Math.max(0.1, parseFloat(portionQty) || 1);
     const estGrams = qty * getUnitGrams(portionUnit, cleanName, logType);
 
     setIsAnalyzing(true);
@@ -619,7 +664,7 @@ export default function Nutrition({
           signal: controller.signal,
           body: JSON.stringify({
             chatInput: promptText,
-            sessionId: `nutrition_analyzer_${accountKey}`,
+            sessionId: `nutrition_analyzer_${effectiveUserId || accountKey}`,
           }),
         });
       } finally {
@@ -631,7 +676,11 @@ export default function Nutrition({
         resData.output || resData.text || resData[0]?.output || "";
 
       const cleanedJson = rawOutput.replace(/```json|```/g, "").trim();
-      const data = JSON.parse(cleanedJson);
+      const jsonMatch = cleanedJson.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        throw new Error("Respons AI tidak memuat objek JSON nutrisi.");
+      }
+      const data = JSON.parse(jsonMatch[0]);
 
       const calculatedCal = Math.round(data.cal) || 0;
       const calculatedProtein = parseFloat(data.protein) || 0;
@@ -647,15 +696,19 @@ export default function Nutrition({
 
       const baseMultiplier = estGrams / 100;
       if (baseMultiplier > 0) {
-        await supabase.from("food_cache").insert([
-          {
-            food_name: lowerClean,
-            cal: Math.round(calculatedCal / baseMultiplier),
-            protein: Math.round((calculatedProtein / baseMultiplier) * 10) / 10,
-            carbs: Math.round((calculatedCarbs / baseMultiplier) * 10) / 10,
-            fat: Math.round((calculatedFat / baseMultiplier) * 10) / 10,
-          },
-        ]);
+        const cachePayload = {
+          food_name: lowerClean,
+          cal: Math.round(calculatedCal / baseMultiplier),
+          protein: Math.round((calculatedProtein / baseMultiplier) * 10) / 10,
+          carbs: Math.round((calculatedCarbs / baseMultiplier) * 10) / 10,
+          fat: Math.round((calculatedFat / baseMultiplier) * 10) / 10,
+        };
+        const { error: cacheUpsertError } = await supabase
+          .from("food_cache")
+          .upsert(cachePayload, { onConflict: "food_name" });
+        if (cacheUpsertError) {
+          await supabase.from("food_cache").insert([cachePayload]);
+        }
       }
     } catch (err) {
       console.error("Gagal analisis nutrisi via AI:", err);
@@ -666,6 +719,7 @@ export default function Nutrition({
       setLogProtein(Math.round(fallbackCal * 0.05));
       setLogCarbs(Math.round(fallbackCal * 0.15));
       setLogFat(Math.round(fallbackCal * 0.03));
+      setSourceInfo("Estimasi dasar otomatis (dapat diedit manual)");
 
       setAiError(
         err?.name === "AbortError"
@@ -712,12 +766,14 @@ export default function Nutrition({
       }));
     }
 
-    if (userId) {
+    window.dispatchEvent(new Event("gym_home_sync"));
+
+    if (effectiveUserId) {
       setIsSavingProfile(true);
       try {
         const { error } = await supabase.from("user_nutrition_profiles").upsert(
           {
-            user_id: userId,
+            user_id: effectiveUserId,
             gender: nextCalculated.gender,
             weight: Number(nextCalculated.weight),
             height: Number(nextCalculated.height),
@@ -734,6 +790,9 @@ export default function Nutrition({
         );
         if (error) {
           console.error("Supabase upsert profile error:", error.message);
+          setFormError(
+            `Target terhitung, tetapi gagal tersinkron ke cloud: ${error.message}`,
+          );
         }
       } catch (err) {
         console.error("Gagal menyimpan profil nutrisi ke Supabase:", err);
@@ -760,17 +819,19 @@ export default function Nutrition({
       });
     }
 
-    if (userId) {
+    window.dispatchEvent(new Event("gym_home_sync"));
+
+    if (effectiveUserId) {
       try {
         await Promise.all([
           supabase
             .from("user_nutrition_profiles")
             .delete()
-            .eq("user_id", userId),
+            .eq("user_id", effectiveUserId),
           supabase
             .from("user_food_logs")
             .delete()
-            .eq("user_id", userId)
+            .eq("user_id", effectiveUserId)
             .eq("log_date", getTodayDateString()),
         ]);
       } catch (err) {
@@ -784,20 +845,37 @@ export default function Nutrition({
     e.preventDefault();
     if (!foodName.trim() || isSavingLog) return;
 
+    const parsedCal = parseInt(logCal, 10) || 0;
+    const parsedProtein = parseFloat(logProtein) || 0;
+    const parsedCarbs = parseFloat(logCarbs) || 0;
+    const parsedFat = parseFloat(logFat) || 0;
+
+    // Cegah penyimpanan kosong (0 kkal) jika belum dipilih dari DB, belum dihitung AI, dan belum diedit manual
+    if (
+      !selectedFoodItem &&
+      !sourceInfo &&
+      !isManualEdited &&
+      parsedCal === 0 &&
+      parsedProtein === 0 &&
+      parsedCarbs === 0 &&
+      parsedFat === 0
+    ) {
+      setAiError(
+        "Pilih menu dari daftar database, klik 'Hitung pakai AI', atau isi nilai nutrisi secara manual sebelum menyimpan.",
+      );
+      return;
+    }
+
+    const safeQty = Math.max(0.1, parseFloat(portionQty) || 1);
     const displayName =
-      portionUnit === "porsi" && Number(portionQty) === 1
+      portionUnit === "porsi" && safeQty === 1
         ? foodName.trim()
-        : `${foodName.trim()} (${portionQty} ${portionUnit})`;
+        : `${foodName.trim()} (${safeQty} ${portionUnit})`;
 
     const timeString = new Date().toLocaleTimeString("id-ID", {
       hour: "2-digit",
       minute: "2-digit",
     });
-
-    const parsedCal = parseInt(logCal, 10) || 0;
-    const parsedProtein = parseFloat(logProtein) || 0;
-    const parsedCarbs = parseFloat(logCarbs) || 0;
-    const parsedFat = parseFloat(logFat) || 0;
 
     let savedLog = {
       id: Date.now(),
@@ -811,14 +889,14 @@ export default function Nutrition({
       time: timeString,
     };
 
-    if (userId) {
+    if (effectiveUserId) {
       setIsSavingLog(true);
       try {
         const { data: insertedRow, error } = await supabase
           .from("user_food_logs")
           .insert([
             {
-              user_id: userId,
+              user_id: effectiveUserId,
               log_date: getTodayDateString(),
               name: displayName,
               meal_time: mealTime,
@@ -855,6 +933,7 @@ export default function Nutrition({
       }));
     }
 
+    window.dispatchEvent(new Event("gym_home_sync"));
     resetLogForm();
     setShowLogModal(false);
   };
@@ -867,13 +946,21 @@ export default function Nutrition({
       }));
     }
 
-    if (userId) {
+    window.dispatchEvent(new Event("gym_home_sync"));
+
+    if (effectiveUserId) {
       try {
-        await supabase
+        const { error } = await supabase
           .from("user_food_logs")
           .delete()
           .eq("id", id)
-          .eq("user_id", userId);
+          .eq("user_id", effectiveUserId);
+        if (error) {
+          console.error(
+            "Gagal menghapus catatan makanan di Supabase:",
+            error.message,
+          );
+        }
       } catch (err) {
         console.error("Gagal menghapus catatan makanan di Supabase:", err);
       }
