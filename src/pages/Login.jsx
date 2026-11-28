@@ -23,14 +23,9 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
   const [forgotEmail, setForgotEmail] = useState("");
   const [forgotLoading, setForgotLoading] = useState(false);
 
-  // ==================== ⚡ VALIDASI REAL-TIME KATA SANDI ====================
-  // 1. Cek apakah karakter pertama huruf besar (kapital)
+  // ==================== VALIDASI REAL-TIME KATA SANDI ====================
   const isFirstCharCapital = password.length > 0 && /^[A-Z]/.test(password);
-
-  // 2. Cek apakah panjang kata sandi minimal 8 karakter
   const isMin8Chars = password.length >= 8;
-
-  // 3. Gabungan syarat validasi untuk pendaftaran akun baru
   const isPasswordValid = isRegister ? isFirstCharCapital && isMin8Chars : true;
 
   // Login / Register dengan Email & Password
@@ -41,7 +36,6 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
 
     try {
       if (isRegister) {
-        // Pengecekan ulang syarat sebelum submit ke Supabase
         if (!isFirstCharCapital || !isMin8Chars) {
           setErrorMessage(
             "Kata sandi wajib diawali huruf besar (kapital) dan memiliki minimal 8 karakter.",
@@ -50,18 +44,39 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
           return;
         }
 
-        // 1. SET PENANDA BAHWA SEDANG REGISTRASI (Mencegah App.jsx melempar ke Landing Page)
+        const cleanEmail = email.trim();
+        if (!cleanEmail.includes("@")) {
+          setErrorMessage(
+            "Pendaftaran akun user wajib menggunakan alamat email lengkap (contoh: nama@gmail.com).",
+          );
+          setLoading(false);
+          return;
+        }
+
+        // 1. SET PENANDA BAHWA SEDANG REGISTRASI
         sessionStorage.setItem("just_registered", "true");
 
         // 2. BUAT AKUN DI SUPABASE
         const { data, error } = await supabase.auth.signUp({
-          email: email,
+          email: cleanEmail,
           password: password,
           options: {
-            data: { full_name: fullName },
+            data: {
+              full_name: fullName,
+            },
           },
         });
         if (error) throw error;
+
+        if (data?.user?.id) {
+          await supabase.from("profiles").upsert({
+            id: data.user.id,
+            email: cleanEmail,
+            full_name: fullName,
+            role: "member",
+            is_vip: false,
+          });
+        }
 
         // 3. BATALKAN SESI OTOMATIS
         await supabase.auth.signOut();
@@ -74,18 +89,31 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
         setSuccessModal({
           open: true,
           title: "REGISTRASI BERHASIL",
-          message: `Akun ${email} telah berhasil dibuat! Silakan masukkan email dan kata sandi Anda pada kolom Masuk.`,
+          message: `Akun ${cleanEmail} telah berhasil dibuat! Silakan masukkan email dan kata sandi Anda pada kolom Masuk.`,
         });
       } else {
         // PROSES LOGIN MANUAL
+        const rawInput = email.trim();
+        const isAdminShortcut = rawInput.toLowerCase() === "adminimam";
+
+        if (!isAdminShortcut && !rawInput.includes("@")) {
+          setErrorMessage(
+            "Akun user wajib menggunakan email lengkap (contoh: nama@gmail.com).",
+          );
+          setLoading(false);
+          return;
+        }
+
+        const loginEmail = isAdminShortcut ? "AdminImam@gmail.com" : rawInput;
+
         const { data, error } = await supabase.auth.signInWithPassword({
-          email: email,
+          email: loginEmail,
           password: password,
         });
         if (error) throw error;
 
         const userFullName =
-          data.user?.user_metadata?.full_name || email.split("@")[0];
+          data.user?.user_metadata?.full_name || loginEmail.split("@")[0];
 
         if (onLoginSuccess) {
           onLoginSuccess({
@@ -206,7 +234,7 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
               <div>
                 <div className="text-xs font-bold text-white">Imam Afdol</div>
                 <div className="text-[10px] text-stone-500 font-semibold">
-                  Mahasiswa & Developer
+                  Mahasiswa &amp; Developer
                 </div>
               </div>
             </div>
@@ -280,14 +308,18 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
 
             <div className="space-y-1">
               <label className="text-[#0A0A0A] text-xs font-bold block">
-                Alamat Email
+                {isRegister ? "Alamat Email" : "Email User / Username Admin"}
               </label>
               <input
-                type="email"
+                type={isRegister ? "email" : "text"}
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="nama@email.com"
+                placeholder={
+                  isRegister
+                    ? "nama@gmail.com"
+                    : "nama@gmail.com atau adminimam"
+                }
                 className="w-full bg-white/80 border border-stone-200 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition-all font-medium placeholder-stone-400"
               />
             </div>
@@ -323,14 +355,11 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
                 </button>
               </div>
 
-              {/* 💡 INDIKATOR CHECKLIST SYARAT KATA SANDI REAL-TIME */}
               {isRegister && (
                 <div className="pt-1.5 space-y-1 bg-stone-100/60 p-2.5 rounded-xl border border-stone-200/60">
                   <p className="text-[10px] font-extrabold text-stone-500 uppercase tracking-wider mb-1">
                     Syarat Kata Sandi:
                   </p>
-
-                  {/* Syarat 1: Awalan Huruf Kapital */}
                   <p
                     className={`text-[10px] font-bold flex items-center space-x-1.5 transition-colors ${
                       password.length === 0
@@ -349,8 +378,6 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
                     </span>
                     <span>Diawali dengan huruf besar (kapital)</span>
                   </p>
-
-                  {/* Syarat 2: Minimal 8 Karakter */}
                   <p
                     className={`text-[10px] font-bold flex items-center space-x-1.5 transition-colors ${
                       password.length === 0
@@ -383,7 +410,7 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
                 <button
                   type="button"
                   onClick={() => {
-                    setForgotEmail(email);
+                    setForgotEmail(email.includes("@") ? email : "");
                     setShowForgotModal(true);
                   }}
                   className="font-bold text-emerald-600 hover:text-emerald-700 transition-colors cursor-pointer"
@@ -511,7 +538,7 @@ export default function Login({ onLoginSuccess, onGoToHome }) {
                   required
                   value={forgotEmail}
                   onChange={(e) => setForgotEmail(e.target.value)}
-                  placeholder="nama@email.com"
+                  placeholder="nama@gmail.com"
                   className="w-full bg-white border border-stone-300 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 font-medium"
                 />
               </div>

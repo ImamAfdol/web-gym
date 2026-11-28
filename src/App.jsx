@@ -15,6 +15,7 @@ import Progress from "./pages/Progress";
 import Membership from "./pages/Membership";
 import Facilities from "./pages/Facilities";
 import Rules from "./pages/Rules";
+import AdminDashboard from "./pages/AdminDashboard";
 
 const EMPTY_NUTRITION_DATA = {
   targetCalories: 0,
@@ -137,10 +138,11 @@ export default function App() {
   const [currentView, setCurrentView] = useState("landing");
   const [user, setUser] = useState({ id: "", email: "", fullName: "User" });
   const [loading, setLoading] = useState(true);
+  const [isCheckingRole, setIsCheckingRole] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [isVip, setIsVip] = useState(false);
   const [showModal, setShowModal] = useState(false);
 
-  // Simpan menu aktif di sessionStorage agar halaman tetap stay saat di-refresh
   const [activeMenu, setActiveMenu] = useState(() => {
     const savedMenu = sessionStorage.getItem("gym_active_menu");
     return VALID_MENUS.includes(savedMenu) ? savedMenu : "Home";
@@ -153,7 +155,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
-  // State Dropdown "Lainnya" di Navbar
   const [isMoreDropdownOpen, setIsMoreDropdownOpen] = useState(false);
   const moreDropdownRef = useRef(null);
 
@@ -170,7 +171,6 @@ export default function App() {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  // Kunci unik per akun agar data tidak tercampur & tidak hilang saat refresh/logout
   const accountKey = (
     user.id ||
     user.email ||
@@ -178,7 +178,6 @@ export default function App() {
     "guest"
   ).toLowerCase();
 
-  // Live Clock untuk Navbar Atas
   const [currentTime, setCurrentTime] = useState("");
 
   useEffect(() => {
@@ -192,6 +191,75 @@ export default function App() {
     const timer = setInterval(updateTime, 10000);
     return () => clearInterval(timer);
   }, []);
+
+  // ==================== VERIFIKASI ROLE ADMIN / MEMBER (AMAN DARI TOKEN REFRESH) ====================
+  useEffect(() => {
+    if (!user.id) {
+      setIsAdmin(false);
+      setIsCheckingRole(false);
+      return;
+    }
+
+    let isMounted = true;
+    const cachedRole = sessionStorage.getItem(`gym_role_${user.id}`);
+
+    if (cachedRole === "admin") {
+      setIsAdmin(true);
+      setIsVip(true);
+      setIsCheckingRole(false);
+    } else {
+      setIsCheckingRole(true);
+    }
+
+    const verifyRoleFromDb = async () => {
+      try {
+        const { data: profileData, error } = await supabase
+          .from("profiles")
+          .select("role, is_vip, full_name")
+          .eq("id", user.id)
+          .maybeSingle();
+
+        if (!isMounted) return;
+
+        // Jika terjadi error sementara saat token refresh, pertahankan status role saat ini
+        if (error) {
+          console.error("Gagal memverifikasi role pengguna:", error.message);
+          return;
+        }
+
+        if (profileData?.role === "admin") {
+          sessionStorage.setItem(`gym_role_${user.id}`, "admin");
+          setIsAdmin(true);
+          setIsVip(true);
+          setUser((prev) => ({
+            ...prev,
+            fullName: profileData.full_name || "Owner GYM.",
+          }));
+        } else {
+          sessionStorage.removeItem(`gym_role_${user.id}`);
+          setIsAdmin(false);
+          if (profileData?.full_name) {
+            setUser((prev) => ({
+              ...prev,
+              fullName: profileData.full_name,
+            }));
+          }
+        }
+      } catch (err) {
+        console.error("Error verifikasi role:", err);
+      } finally {
+        if (isMounted) {
+          setIsCheckingRole(false);
+        }
+      }
+    };
+
+    verifyRoleFromDb();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [user.id]);
 
   // ==================== STATE AI CHATBOT MELAYANG ====================
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -330,7 +398,12 @@ export default function App() {
 
   const schedulePushHomeToCloud = useCallback(
     (delayMs = 400) => {
-      if (!user.id || accountKey === "guest" || !homeHydratedRef.current) {
+      if (
+        !user.id ||
+        accountKey === "guest" ||
+        !homeHydratedRef.current ||
+        isAdmin
+      ) {
         return;
       }
       if (pushTimeoutRef.current) {
@@ -340,16 +413,17 @@ export default function App() {
         pushHomeStateToCloud(user.id, accountKey);
       }, delayMs);
     },
-    [user.id, accountKey, pushHomeStateToCloud],
+    [user.id, accountKey, isAdmin, pushHomeStateToCloud],
   );
 
   // ==================== STATE NUTRISI & HOME TERSIMPAN PER AKUN ====================
   useEffect(() => {
+    if (isAdmin) return;
+
     let isMounted = true;
     homeHydratedRef.current = false;
 
     const loadUserDataFromCloudAndCache = async () => {
-      // 1. Muat status VIP lokal awal
       let initialVip = false;
       try {
         initialVip = localStorage.getItem(`gym_vip_${accountKey}`) === "true";
@@ -360,7 +434,6 @@ export default function App() {
         if (isMounted) setIsVip(false);
       }
 
-      // 2. Muat cache nutrisi lokal seketika agar tidak kosong saat refresh
       const cachedLocal = readCachedNutrition(accountKey);
       if (isMounted && cachedLocal) {
         setNutritionData(cachedLocal);
@@ -368,46 +441,35 @@ export default function App() {
         setNutritionData(EMPTY_NUTRITION_DATA);
       }
 
-      // 3. Sinkronkan data Nutrisi & Home dari Supabase saat user login
       if (user.id) {
         try {
           const todayStr = getTodayDateString();
-          const [profileRes, logsRes, homeRes] = await Promise.all([
-            supabase
-              .from("user_nutrition_profiles")
-              .select("*")
-              .eq("user_id", user.id)
-              .maybeSingle(),
-            supabase
-              .from("user_food_logs")
-              .select("*")
-              .eq("user_id", user.id)
-              .eq("log_date", todayStr)
-              .order("id", { ascending: false }),
-            supabase
-              .from("user_home_states")
-              .select("*")
-              .eq("user_id", user.id)
-              .maybeSingle(),
-          ]);
+          const [profileRes, logsRes, homeRes, adminProfileRes] =
+            await Promise.all([
+              supabase
+                .from("user_nutrition_profiles")
+                .select("*")
+                .eq("user_id", user.id)
+                .maybeSingle(),
+              supabase
+                .from("user_food_logs")
+                .select("*")
+                .eq("user_id", user.id)
+                .eq("log_date", todayStr)
+                .order("id", { ascending: false }),
+              supabase
+                .from("user_home_states")
+                .select("*")
+                .eq("user_id", user.id)
+                .maybeSingle(),
+              supabase
+                .from("profiles")
+                .select("is_vip")
+                .eq("id", user.id)
+                .maybeSingle(),
+            ]);
 
           if (!isMounted) return;
-
-          if (profileRes.error) {
-            console.error(
-              "Supabase profile load error:",
-              profileRes.error.message,
-            );
-          }
-          if (logsRes.error) {
-            console.error("Supabase logs load error:", logsRes.error.message);
-          }
-          if (homeRes.error) {
-            console.error(
-              "Supabase home state load error:",
-              homeRes.error.message,
-            );
-          }
 
           if (!profileRes.error || !logsRes.error) {
             const profileRow = !profileRes.error ? profileRes.data : null;
@@ -459,7 +521,6 @@ export default function App() {
             });
           }
 
-          // Terapkan state Home dari Supabase ke localStorage sebelum menandai hydrated
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
 
@@ -506,13 +567,18 @@ export default function App() {
                 JSON.stringify(h.user_schedule),
               );
             }
-            if (typeof h.is_vip === "boolean") {
-              localStorage.setItem(
-                `gym_vip_${accountKey}`,
-                h.is_vip ? "true" : "false",
-              );
-              setIsVip(h.is_vip);
-            }
+
+            const resolvedVip =
+              typeof adminProfileRes?.data?.is_vip === "boolean"
+                ? adminProfileRes.data.is_vip
+                : Boolean(h.is_vip);
+
+            localStorage.setItem(
+              `gym_vip_${accountKey}`,
+              resolvedVip ? "true" : "false",
+            );
+            setIsVip(resolvedVip);
+
             if (typeof h.vip_streak === "number") {
               localStorage.setItem(
                 `gym_vip_streak_${accountKey}`,
@@ -523,7 +589,6 @@ export default function App() {
             window.dispatchEvent(new Event("storage"));
             window.dispatchEvent(new Event("gym_home_sync"));
           } else if (!homeRes.error && !homeRes.data) {
-            // Jika user belum punya baris di user_home_states, inisialisasi awal ke cloud
             await pushHomeStateToCloud(user.id, accountKey);
           }
         } catch (err) {
@@ -545,11 +610,10 @@ export default function App() {
         clearTimeout(pushTimeoutRef.current);
       }
     };
-  }, [user.id, accountKey, pushHomeStateToCloud]);
+  }, [user.id, accountKey, isAdmin, pushHomeStateToCloud]);
 
-  // Dengarkan perubahan data lokal (hidrasi, streak, jadwal, auto-save) untuk sinkron ke Supabase
   useEffect(() => {
-    if (!user.id || accountKey === "guest") return;
+    if (!user.id || accountKey === "guest" || isAdmin) return;
 
     const handleLocalHomeChange = () => {
       schedulePushHomeToCloud(400);
@@ -565,11 +629,10 @@ export default function App() {
         handleLocalHomeChange,
       );
     };
-  }, [user.id, accountKey, schedulePushHomeToCloud]);
+  }, [user.id, accountKey, isAdmin, schedulePushHomeToCloud]);
 
-  // Simpan setiap perubahan nutritionData ke localStorage dengan penanda tanggal hari ini
   useEffect(() => {
-    if (loadedAccountKey === accountKey && accountKey !== "guest") {
+    if (loadedAccountKey === accountKey && accountKey !== "guest" && !isAdmin) {
       try {
         localStorage.setItem(
           `gym_nutrition_${accountKey}`,
@@ -582,16 +645,23 @@ export default function App() {
         console.error("Gagal menyimpan cache nutrisi:", err);
       }
     }
-  }, [nutritionData, accountKey, loadedAccountKey]);
+  }, [nutritionData, accountKey, loadedAccountKey, isAdmin]);
 
   useEffect(() => {
-    if (loadedAccountKey === accountKey && accountKey !== "guest") {
+    if (loadedAccountKey === accountKey && accountKey !== "guest" && !isAdmin) {
       localStorage.setItem(`gym_vip_${accountKey}`, isVip ? "true" : "false");
       if (user.id && homeHydratedRef.current) {
         schedulePushHomeToCloud(200);
       }
     }
-  }, [isVip, accountKey, loadedAccountKey, user.id, schedulePushHomeToCloud]);
+  }, [
+    isVip,
+    accountKey,
+    loadedAccountKey,
+    user.id,
+    isAdmin,
+    schedulePushHomeToCloud,
+  ]);
 
   // ==================== PENGECEKAN SESSION SUPABASE ====================
   useEffect(() => {
@@ -608,7 +678,11 @@ export default function App() {
       const isJustRegistered = sessionStorage.getItem("just_registered");
       if (session?.user && !isJustRegistered) {
         const extracted = extractUserFromSession(session.user);
-        setUser(extracted);
+        setUser((prev) => (prev.id === extracted.id ? prev : extracted));
+        if (sessionStorage.getItem(`gym_role_${extracted.id}`) === "admin") {
+          setIsAdmin(true);
+          setIsVip(true);
+        }
         const initialKey = (
           extracted.id ||
           extracted.email ||
@@ -630,10 +704,20 @@ export default function App() {
       const isJustRegistered = sessionStorage.getItem("just_registered");
 
       if (session?.user && !isJustRegistered) {
-        setUser(extractUserFromSession(session.user));
+        if (event === "TOKEN_REFRESHED") {
+          return;
+        }
+        const extracted = extractUserFromSession(session.user);
+        setUser((prev) => (prev.id === extracted.id ? prev : extracted));
+        if (sessionStorage.getItem(`gym_role_${extracted.id}`) === "admin") {
+          setIsAdmin(true);
+          setIsVip(true);
+        }
         setCurrentView("app");
       } else if (!session) {
         setUser({ id: "", email: "", fullName: "User" });
+        setIsAdmin(false);
+        setIsCheckingRole(false);
         setNutritionData(EMPTY_NUTRITION_DATA);
         setLoadedAccountKey("");
         homeHydratedRef.current = false;
@@ -660,16 +744,20 @@ export default function App() {
     if (pushTimeoutRef.current) {
       clearTimeout(pushTimeoutRef.current);
     }
-    if (user.id && accountKey !== "guest") {
+    if (user.id && accountKey !== "guest" && !isAdmin) {
       await pushHomeStateToCloud(user.id, accountKey);
+    }
+    if (user.id) {
+      sessionStorage.removeItem(`gym_role_${user.id}`);
     }
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
+    setIsAdmin(false);
     setActiveMenu("Home");
     setCurrentView("landing");
   };
 
-  if (loading) {
+  if (loading || isCheckingRole) {
     return (
       <div className="flex h-screen w-full items-center justify-center bg-[#F9F8F3] text-stone-700 font-sans">
         <div className="flex items-center space-x-3">
@@ -702,6 +790,18 @@ export default function App() {
           }
           setCurrentView("app");
         }}
+      />
+    );
+  }
+
+  // ==================== KHUSUS AKUN ADMIN / OWNER ====================
+  if (currentView === "app" && isAdmin) {
+    return (
+      <AdminDashboard
+        isAdmin={true}
+        userId={user.id}
+        adminEmail={user.email}
+        onLogout={handleLogout}
       />
     );
   }
