@@ -141,6 +141,7 @@ export default function App() {
   const [isCheckingRole, setIsCheckingRole] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isVip, setIsVip] = useState(false);
+  const [vipUntil, setVipUntil] = useState(null);
   const [showModal, setShowModal] = useState(false);
 
   const [activeMenu, setActiveMenu] = useState(() => {
@@ -221,7 +222,6 @@ export default function App() {
 
         if (!isMounted) return;
 
-        // Jika terjadi error sementara saat token refresh, pertahankan status role saat ini
         if (error) {
           console.error("Gagal memverifikasi role pengguna:", error.message);
           return;
@@ -260,6 +260,31 @@ export default function App() {
       isMounted = false;
     };
   }, [user.id]);
+
+  // ==================== PANTAU OTOMATIS KEDALUWARSA VIP PUKUL 00:00 WIB ====================
+  useEffect(() => {
+    if (!vipUntil || !isVip || isAdmin) return undefined;
+
+    const verifyVipExpiry = async () => {
+      if (new Date(vipUntil) <= new Date()) {
+        try {
+          await supabase.rpc("check_my_vip_status");
+        } catch (err) {
+          console.error("Gagal memperbarui status VIP kedaluwarsa:", err);
+        }
+        setIsVip(false);
+        setVipUntil(null);
+        if (accountKey && accountKey !== "guest") {
+          localStorage.setItem(`gym_vip_${accountKey}`, "false");
+          localStorage.removeItem(`gym_membership_${accountKey}`);
+        }
+      }
+    };
+
+    verifyVipExpiry();
+    const timer = setInterval(verifyVipExpiry, 15000);
+    return () => clearInterval(timer);
+  }, [vipUntil, isVip, isAdmin, accountKey]);
 
   // ==================== STATE AI CHATBOT MELAYANG ====================
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -443,6 +468,9 @@ export default function App() {
 
       if (user.id) {
         try {
+          // Reset otomatis jika masa aktif VIP sudah melewati pukul 00:00 WIB
+          await supabase.rpc("check_my_vip_status");
+
           const todayStr = getTodayDateString();
           const [profileRes, logsRes, homeRes, adminProfileRes] =
             await Promise.all([
@@ -464,7 +492,7 @@ export default function App() {
                 .maybeSingle(),
               supabase
                 .from("profiles")
-                .select("is_vip")
+                .select("is_vip, vip_until")
                 .eq("id", user.id)
                 .maybeSingle(),
             ]);
@@ -521,6 +549,21 @@ export default function App() {
             });
           }
 
+          const rawUntil = adminProfileRes?.data?.vip_until || null;
+          const isStillBeforeExpiry =
+            !rawUntil || new Date(rawUntil) > new Date();
+          const serverVip =
+            typeof adminProfileRes?.data?.is_vip === "boolean"
+              ? adminProfileRes.data.is_vip && isStillBeforeExpiry
+              : Boolean(homeRes?.data?.is_vip);
+
+          localStorage.setItem(
+            `gym_vip_${accountKey}`,
+            serverVip ? "true" : "false",
+          );
+          setIsVip(serverVip);
+          setVipUntil(serverVip ? rawUntil : null);
+
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
 
@@ -567,17 +610,6 @@ export default function App() {
                 JSON.stringify(h.user_schedule),
               );
             }
-
-            const resolvedVip =
-              typeof adminProfileRes?.data?.is_vip === "boolean"
-                ? adminProfileRes.data.is_vip
-                : Boolean(h.is_vip);
-
-            localStorage.setItem(
-              `gym_vip_${accountKey}`,
-              resolvedVip ? "true" : "false",
-            );
-            setIsVip(resolvedVip);
 
             if (typeof h.vip_streak === "number") {
               localStorage.setItem(
@@ -717,6 +749,8 @@ export default function App() {
       } else if (!session) {
         setUser({ id: "", email: "", fullName: "User" });
         setIsAdmin(false);
+        setIsVip(false);
+        setVipUntil(null);
         setIsCheckingRole(false);
         setNutritionData(EMPTY_NUTRITION_DATA);
         setLoadedAccountKey("");
@@ -1243,8 +1277,8 @@ export default function App() {
         isOpen={showModal}
         onClose={() => setShowModal(false)}
         onUpgrade={() => {
-          setIsVip(true);
           setShowModal(false);
+          setActiveMenu("Membership");
         }}
       />
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const MONTH_NAMES_ID = [
@@ -53,13 +53,43 @@ const formatColonTime = (timeStr) => {
   return timeStr.replace(".", ":");
 };
 
-const mapRowToLog = (row) => ({
-  date: row.attendance_date,
-  time: row.check_in_time,
-  checkOutTime: row.check_out_time || null,
-  durationMinutes: row.duration_minutes ?? null,
-  method: row.method || "Scan QR Meja Gym",
-});
+const mapRowToLog = (row) => {
+  let checkOutTime = null;
+  let durationMinutes = null;
+
+  if (row.checked_out_at) {
+    const outDate = new Date(row.checked_out_at);
+    if (!Number.isNaN(outDate.getTime())) {
+      checkOutTime = outDate.toLocaleTimeString("id-ID", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+
+      if (row.checked_in_at) {
+        const inDate = new Date(row.checked_in_at);
+        if (!Number.isNaN(inDate.getTime())) {
+          durationMinutes = Math.max(
+            1,
+            Math.round((outDate.getTime() - inDate.getTime()) / 60000),
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    date: row.check_in_date,
+    time: row.check_in_time,
+    checkOutTime,
+    durationMinutes,
+    method:
+      row.method === "qr_scan"
+        ? "Scan QR Meja Gym"
+        : row.method === "daily_code"
+          ? "Kode Harian Gym"
+          : row.method || "Scan QR Meja Gym",
+  };
+};
 
 export default function AttendanceHistory({
   accountKey = "guest",
@@ -70,55 +100,86 @@ export default function AttendanceHistory({
   const todayKey = getLocalDateKey(todayObj);
 
   const [attendanceLogs, setAttendanceLogs] = useState([]);
+  const [isCloudSynced, setIsCloudSynced] = useState(false);
   const [viewYear, setViewYear] = useState(todayObj.getFullYear());
   const [viewMonth, setViewMonth] = useState(todayObj.getMonth());
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
   const [showAllHistoryModal, setShowAllHistoryModal] = useState(false);
 
-  // Muat riwayat hadir dari Supabase (lintas device) + fallback cache lokal
+  const loadHistory = useCallback(async () => {
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (user) {
+        const { data, error } = await supabase
+          .from("gym_attendance_logs")
+          .select("*")
+          .eq("user_id", user.id)
+          .order("check_in_date", { ascending: false })
+          .order("created_at", { ascending: false });
+
+        if (!error && Array.isArray(data)) {
+          const mapped = data.map(mapRowToLog);
+          setAttendanceLogs(mapped);
+          localStorage.setItem(storageKey, JSON.stringify(mapped));
+          setIsCloudSynced(true);
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Gagal memuat riwayat hadir dari Supabase:", err);
+    }
+
+    try {
+      const raw = localStorage.getItem(storageKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setAttendanceLogs(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setAttendanceLogs([]);
+    }
+    setIsCloudSynced(false);
+  }, [storageKey]);
+
   useEffect(() => {
+    loadHistory();
+
+    let channel = null;
     let isMounted = true;
 
-    const loadHistory = async () => {
-      try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
+    const setupRealtime = async () => {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user || !isMounted) return;
 
-        if (user) {
-          const { data, error } = await supabase
-            .from("attendance_logs")
-            .select("*")
-            .eq("user_id", user.id)
-            .order("attendance_date", { ascending: false });
-
-          if (!error && Array.isArray(data) && isMounted) {
-            const mapped = data.map(mapRowToLog);
-            setAttendanceLogs(mapped);
-            localStorage.setItem(storageKey, JSON.stringify(mapped));
-            return;
-          }
-        }
-      } catch (err) {
-        console.error("Gagal memuat riwayat hadir dari Supabase:", err);
-      }
-
-      try {
-        const raw = localStorage.getItem(storageKey);
-        if (raw && isMounted) {
-          const parsed = JSON.parse(raw);
-          setAttendanceLogs(Array.isArray(parsed) ? parsed : []);
-        }
-      } catch {
-        if (isMounted) setAttendanceLogs([]);
-      }
+      channel = supabase
+        .channel(`gym_attendance_history_${user.id}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "gym_attendance_logs",
+            filter: `user_id=eq.${user.id}`,
+          },
+          () => {
+            loadHistory();
+          },
+        )
+        .subscribe();
     };
 
-    loadHistory();
+    setupRealtime();
+
     return () => {
       isMounted = false;
+      if (channel) {
+        supabase.removeChannel(channel);
+      }
     };
-  }, [storageKey]);
+  }, [loadHistory]);
 
   const handlePrevMonth = () => {
     if (viewMonth === 0) {
@@ -172,20 +233,28 @@ export default function AttendanceHistory({
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
       {/* SUB-NAVIGASI CEPAT ABSENSI & RIWAYAT */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setActiveMenu && setActiveMenu("Attendance")}
-          className="px-4 py-2 rounded-full text-xs font-bold bg-white text-stone-600 hover:bg-[#E3F2ED] hover:text-[#047857] border border-stone-200/80 transition-colors cursor-pointer"
-        >
-          Absensi & QR Gym
-        </button>
-        <button
-          type="button"
-          className="px-4 py-2 rounded-full text-xs font-extrabold bg-[#047857] text-white shadow-xs cursor-pointer"
-        >
-          Riwayat Hadir
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveMenu && setActiveMenu("Attendance")}
+            className="px-4 py-2 rounded-full text-xs font-bold bg-white text-stone-600 hover:bg-[#E3F2ED] hover:text-[#047857] border border-stone-200/80 transition-colors cursor-pointer"
+          >
+            Absensi &amp; QR Gym
+          </button>
+          <button
+            type="button"
+            className="px-4 py-2 rounded-full text-xs font-extrabold bg-[#047857] text-white shadow-xs cursor-pointer"
+          >
+            Riwayat Hadir
+          </button>
+        </div>
+
+        {isCloudSynced && (
+          <span className="text-[10px] font-bold bg-emerald-50 text-[#047857] border border-emerald-200/80 px-3 py-1 rounded-full">
+            Tersinkron Cloud
+          </span>
+        )}
       </div>
 
       {/* HEADER HALAMAN */}
