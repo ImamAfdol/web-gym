@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback,
+} from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const WORKOUT_CATEGORIES = [
@@ -105,7 +111,7 @@ const mapHistoryItemToProgress = (item) => {
   }
 
   return {
-    id: item.id,
+    id: String(item.id || `${item.isoDate || getLocalDateKey()}-${item.title}`),
     date: item.isoDate || getLocalDateKey(),
     category,
     exercise: item.title || "Latihan",
@@ -119,7 +125,7 @@ const mapHistoryItemToProgress = (item) => {
 
 const mapRowToProgress = (row) => ({
   id: row.id,
-  date: row.workout_date,
+  date: String(row.workout_date).split("T")[0],
   category: row.category,
   exercise: row.exercise,
   weight: Number(row.weight) || 0,
@@ -129,12 +135,59 @@ const mapRowToProgress = (row) => ({
   duration: Number(row.duration_minutes) || 0,
 });
 
+const readLocalBackupLogs = (storageKey, historyStorageKey) => {
+  const collected = [];
+  const seenIds = new Set();
+
+  const keysToCheck = [
+    storageKey,
+    historyStorageKey,
+    "gym_progress_logs_guest",
+    "gym_workout_history_guest",
+  ];
+
+  keysToCheck.forEach((key) => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+
+      parsed.forEach((entry) => {
+        const normalized = entry.exercise
+          ? {
+              id: String(entry.id || `${entry.date}-${entry.exercise}`),
+              date: entry.date || getLocalDateKey(),
+              category: entry.category || "Dada (Chest)",
+              exercise: entry.exercise || "Latihan",
+              weight: Number(entry.weight) || 0,
+              sets: Number(entry.sets) || 1,
+              reps: Number(entry.reps) || 1,
+              totalVolume: Number(entry.totalVolume) || 0,
+              duration: Number(entry.duration) || 1,
+            }
+          : mapHistoryItemToProgress(entry);
+
+        if (!seenIds.has(normalized.id)) {
+          seenIds.add(normalized.id);
+          collected.push(normalized);
+        }
+      });
+    } catch {
+      // Abaikan JSON lokal yang rusak
+    }
+  });
+
+  return collected;
+};
+
 export default function Progress({ accountKey = "guest", setActiveMenu }) {
   const storageKey = `gym_progress_logs_${accountKey}`;
   const historyStorageKey = `gym_workout_history_${accountKey}`;
 
   const [logs, setLogs] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [syncStatus, setSyncStatus] = useState("checking"); // "synced" | "local" | "checking"
   const [timeframe, setTimeframe] = useState("daily");
   const [selectedCategory, setSelectedCategory] = useState("Semua Jenis");
 
@@ -164,73 +217,88 @@ export default function Progress({ accountKey = "guest", setActiveMenu }) {
 
   const isNonWeightCategory = NON_WEIGHT_CATEGORIES.includes(selectedCategory);
 
-  useEffect(() => {
-    let isMounted = true;
+  const loadLogs = useCallback(async () => {
+    setIsLoading(true);
+    const localBackup = readLocalBackupLogs(storageKey, historyStorageKey);
 
-    const loadLogs = async () => {
-      setIsLoading(true);
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-      // Ambil juga riwayat dari Training.jsx sebagai cadangan/migrasi otomatis
-      let localHistoryMapped = [];
-      try {
-        const rawHistory = localStorage.getItem(historyStorageKey);
-        if (rawHistory) {
-          const parsedHistory = JSON.parse(rawHistory);
-          if (Array.isArray(parsedHistory)) {
-            localHistoryMapped = parsedHistory.map(mapHistoryItemToProgress);
+      if (user) {
+        const { data, error } = await supabase
+          .from("workout_progress_logs")
+          .select("*")
+          .eq("user_id", user.id)
+          .order("workout_date", { ascending: false })
+          .order("created_at", { ascending: false });
+
+        if (!error && Array.isArray(data)) {
+          if (data.length === 0 && localBackup.length > 0) {
+            const rowsToMigrate = localBackup.map((item) => ({
+              user_id: user.id,
+              workout_date: item.date,
+              category: item.category,
+              exercise: item.exercise,
+              weight: item.weight,
+              sets: item.sets,
+              reps: item.reps,
+              total_volume: item.totalVolume,
+              duration_minutes: item.duration,
+              client_ref_id: String(item.id),
+            }));
+
+            const { data: migratedData, error: migrateError } = await supabase
+              .from("workout_progress_logs")
+              .upsert(rowsToMigrate, {
+                onConflict: "user_id,client_ref_id",
+                ignoreDuplicates: true,
+              })
+              .select("*");
+
+            if (!migrateError && Array.isArray(migratedData)) {
+              const mappedMigrated = migratedData.map(mapRowToProgress);
+              setLogs(mappedMigrated);
+              localStorage.setItem(storageKey, JSON.stringify(mappedMigrated));
+              localStorage.removeItem("gym_progress_logs_guest");
+              localStorage.removeItem("gym_workout_history_guest");
+              setSyncStatus("synced");
+              setIsLoading(false);
+              return;
+            }
           }
+
+          const dbMapped = data.map(mapRowToProgress);
+          setLogs(dbMapped);
+          localStorage.setItem(storageKey, JSON.stringify(dbMapped));
+          setSyncStatus("synced");
+          setIsLoading(false);
+          return;
         }
-      } catch {
-        localHistoryMapped = [];
       }
+    } catch (err) {
+      console.error("Gagal memuat progres dari Supabase:", err);
+    }
 
-      try {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-
-        if (user) {
-          const { data, error } = await supabase
-            .from("workout_progress_logs")
-            .select("*")
-            .eq("user_id", user.id)
-            .order("workout_date", { ascending: false })
-            .order("created_at", { ascending: false });
-
-          if (!error && Array.isArray(data) && isMounted) {
-            const dbMapped = data.map(mapRowToProgress);
-            const finalLogs =
-              dbMapped.length > 0 ? dbMapped : localHistoryMapped;
-
-            setLogs(finalLogs);
-            localStorage.setItem(storageKey, JSON.stringify(finalLogs));
-            setIsLoading(false);
-            return;
-          }
-        }
-      } catch (err) {
-        console.error("Gagal memuat progres dari Supabase:", err);
-      }
-
-      try {
-        const raw = localStorage.getItem(storageKey);
-        const parsed = raw ? JSON.parse(raw) : [];
-        const cached = Array.isArray(parsed) ? parsed : [];
-        if (isMounted) {
-          setLogs(cached.length > 0 ? cached : localHistoryMapped);
-        }
-      } catch {
-        if (isMounted) setLogs(localHistoryMapped);
-      } finally {
-        if (isMounted) setIsLoading(false);
-      }
-    };
-
-    loadLogs();
-    return () => {
-      isMounted = false;
-    };
+    setLogs(localBackup);
+    setSyncStatus("local");
+    setIsLoading(false);
   }, [storageKey, historyStorageKey]);
+
+  useEffect(() => {
+    loadLogs();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(() => {
+      loadLogs();
+    });
+
+    return () => {
+      subscription?.unsubscribe();
+    };
+  }, [loadLogs]);
 
   const filteredByCategory = useMemo(() => {
     if (selectedCategory === "Semua Jenis") return logs;
@@ -542,8 +610,16 @@ export default function Progress({ accountKey = "guest", setActiveMenu }) {
         </div>
 
         <div className="flex items-center gap-2 text-[11px] font-semibold text-stone-500 bg-[#F9F8F3] border border-stone-200/70 px-3.5 py-2.5 rounded-2xl self-start sm:self-end">
-          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-          <span>Tercatat otomatis dari Dashboard Latihan</span>
+          <span
+            className={`w-2 h-2 rounded-full ${
+              syncStatus === "synced" ? "bg-emerald-500" : "bg-amber-400"
+            }`}
+          ></span>
+          <span>
+            {syncStatus === "synced"
+              ? "Tersinkron ke Cloud Supabase"
+              : "Tersimpan di Perangkat (Login untuk Sync)"}
+          </span>
         </div>
       </div>
 

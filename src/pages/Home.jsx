@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useRef,
+  useMemo,
+} from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const DEFAULT_WORKOUT_IMAGE =
@@ -95,6 +101,22 @@ function toLocalDateStr(date) {
   return `${y}-${m}-${d}`;
 }
 
+function normalizeToLocalDateStr(rawValue) {
+  if (!rawValue) return null;
+  if (rawValue instanceof Date && !Number.isNaN(rawValue.getTime())) {
+    return toLocalDateStr(rawValue);
+  }
+  const str = String(rawValue).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return str;
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return toLocalDateStr(parsed);
+  }
+  return null;
+}
+
 function parseLocalDateStr(dateStr) {
   const [y, m, d] = dateStr.split("-").map(Number);
   return new Date(y, m - 1, d);
@@ -116,6 +138,23 @@ function getDateStrForWeekDay(dayKey, refDate = new Date()) {
   const monday = parseLocalDateStr(getMondayWeekId(refDate));
   monday.setDate(monday.getDate() + idx);
   return toLocalDateStr(monday);
+}
+
+// Menurunkan status centang Sen–Sab langsung dari tanggal kalender minggu aktif (otomatis reset tiap Senin)
+function deriveWeekStreakFromDates(workoutDates, refDate = new Date()) {
+  const todayStr = toLocalDateStr(refDate);
+  const validSet = new Set(
+    (Array.isArray(workoutDates) ? workoutDates : [])
+      .map(normalizeToLocalDateStr)
+      .filter((d) => d && d <= todayStr),
+  );
+
+  const result = { ...EMPTY_STREAK };
+  STREAK_DAYS.forEach((dayKey) => {
+    const slotDateStr = getDateStrForWeekDay(dayKey, refDate);
+    result[dayKey] = slotDateStr <= todayStr && validSet.has(slotDateStr);
+  });
+  return result;
 }
 
 // Menghitung jumlah hari aktif penuh (Senin-Sabtu, tidak termasuk Minggu) di antara 2 tanggal
@@ -145,9 +184,18 @@ function countMissedActiveDaysBetween(earlierDate, laterDate) {
 function calculateFireStreak(workoutDates, todayDate = new Date()) {
   if (!Array.isArray(workoutDates) || workoutDates.length === 0) return 0;
 
-  const uniqueSorted = Array.from(new Set(workoutDates)).sort();
-  const latestDate = parseLocalDateStr(uniqueSorted[uniqueSorted.length - 1]);
+  const todayStr = toLocalDateStr(todayDate);
+  const uniqueSorted = Array.from(
+    new Set(
+      workoutDates
+        .map(normalizeToLocalDateStr)
+        .filter((d) => d && d <= todayStr),
+    ),
+  ).sort();
 
+  if (uniqueSorted.length === 0) return 0;
+
+  const latestDate = parseLocalDateStr(uniqueSorted[uniqueSorted.length - 1]);
   const missedSinceLast = countMissedActiveDaysBetween(latestDate, todayDate);
   if (missedSinceLast >= 3) {
     return 0;
@@ -208,7 +256,6 @@ export default function Home({
   const [resolvedUserId, setResolvedUserId] = useState(userId || "");
   const [waterIntake, setWaterIntake] = useState(0);
   const [targetWater, setTargetWater] = useState(2500);
-  const [weekStreak, setWeekStreak] = useState(EMPTY_STREAK);
   const [workoutDates, setWorkoutDates] = useState([]);
 
   const [inputWaterMl, setInputWaterMl] = useState(250);
@@ -224,6 +271,12 @@ export default function Home({
 
   const parsedInputMl = Math.max(0, parseInt(inputWaterMl, 10) || 0);
   const isCloudHydratedRef = useRef(false);
+
+  // Status centang Sen–Sab selalu diturunkan dari tanggal kalender minggu berjalan (otomatis reset tiap Senin)
+  const weekStreak = useMemo(
+    () => deriveWeekStreakFromDates(workoutDates, new Date()),
+    [workoutDates],
+  );
 
   // Pastikan userId Supabase terdeteksi baik dari prop maupun auth session
   useEffect(() => {
@@ -252,10 +305,9 @@ export default function Home({
       window.dispatchEvent(new Event("gym_home_local_change"));
       if (!resolvedUserId) return;
 
-      const currentWeekId =
-        overrides.week_streak_id ||
-        localStorage.getItem(`gym_week_streak_id_${effectiveKey}`) ||
-        getMondayWeekId(new Date());
+      const now = new Date();
+      const todayStr = toLocalDateStr(now);
+      const currentWeekId = getMondayWeekId(now);
 
       const nextWater =
         overrides.water_intake !== undefined
@@ -265,14 +317,19 @@ export default function Home({
         overrides.target_water !== undefined
           ? overrides.target_water
           : targetWater;
-      const nextWeekStreak =
-        overrides.week_streak !== undefined
-          ? overrides.week_streak
-          : weekStreak;
-      const nextWorkoutDates =
+      const rawDates =
         overrides.workout_dates !== undefined
           ? overrides.workout_dates
           : workoutDates;
+      const cleanDates = Array.from(
+        new Set(
+          (Array.isArray(rawDates) ? rawDates : [])
+            .map(normalizeToLocalDateStr)
+            .filter((d) => d && d <= todayStr),
+        ),
+      ).sort();
+
+      const nextWeekStreak = deriveWeekStreakFromDates(cleanDates, now);
       const nextSchedule =
         overrides.user_schedule !== undefined
           ? overrides.user_schedule
@@ -289,18 +346,9 @@ export default function Home({
           user_id: resolvedUserId,
           water_intake: Math.max(0, Number(nextWater) || 0),
           target_water: Math.max(100, Number(nextTargetWater) || 2500),
-          week_streak: {
-            Sen: Boolean(nextWeekStreak?.Sen),
-            Sel: Boolean(nextWeekStreak?.Sel),
-            Rab: Boolean(nextWeekStreak?.Rab),
-            Kam: Boolean(nextWeekStreak?.Kam),
-            Jum: Boolean(nextWeekStreak?.Jum),
-            Sab: Boolean(nextWeekStreak?.Sab),
-          },
+          week_streak: nextWeekStreak,
           week_streak_id: currentWeekId,
-          workout_dates: Array.isArray(nextWorkoutDates)
-            ? Array.from(new Set(nextWorkoutDates.filter(Boolean)))
-            : [],
+          workout_dates: cleanDates,
           user_schedule: nextSchedule,
           is_vip: nextVip,
           vip_streak: Math.max(0, Number(nextVipStreak) || 0),
@@ -318,10 +366,8 @@ export default function Home({
     },
     [
       resolvedUserId,
-      effectiveKey,
       waterIntake,
       targetWater,
-      weekStreak,
       workoutDates,
       scheduleByDay,
       isVip,
@@ -329,33 +375,11 @@ export default function Home({
     ],
   );
 
-  // Muat kotak mingguan & riwayat tanggal latihan dari localStorage cache akun aktif
+  // Muat riwayat tanggal latihan dari localStorage cache akun aktif
   const loadStreakFromStorage = useCallback(() => {
     const now = new Date();
+    const todayStr = toLocalDateStr(now);
     const currentWeekId = getMondayWeekId(now);
-    const savedWeekId = localStorage.getItem(
-      `gym_week_streak_id_${effectiveKey}`,
-    );
-    const savedStreakRaw = localStorage.getItem(
-      `gym_week_streak_${effectiveKey}`,
-    );
-
-    let parsedWeekStreak = { ...EMPTY_STREAK };
-    if (savedStreakRaw) {
-      try {
-        const parsed = JSON.parse(savedStreakRaw);
-        parsedWeekStreak = {
-          Sen: Boolean(parsed.Sen),
-          Sel: Boolean(parsed.Sel),
-          Rab: Boolean(parsed.Rab),
-          Kam: Boolean(parsed.Kam),
-          Jum: Boolean(parsed.Jum),
-          Sab: Boolean(parsed.Sab),
-        };
-      } catch {
-        parsedWeekStreak = { ...EMPTY_STREAK };
-      }
-    }
 
     let savedDates = [];
     const savedDatesRaw = localStorage.getItem(
@@ -365,38 +389,29 @@ export default function Home({
       try {
         const parsedDates = JSON.parse(savedDatesRaw);
         if (Array.isArray(parsedDates)) {
-          savedDates = parsedDates;
+          savedDates = parsedDates
+            .map(normalizeToLocalDateStr)
+            .filter((d) => d && d <= todayStr);
         }
       } catch {
         savedDates = [];
       }
-    } else {
-      STREAK_DAYS.forEach((dayKey) => {
-        if (parsedWeekStreak[dayKey]) {
-          savedDates.push(getDateStrForWeekDay(dayKey, now));
-        }
-      });
-      if (savedDates.length > 0) {
-        localStorage.setItem(
-          `gym_workout_dates_${effectiveKey}`,
-          JSON.stringify(Array.from(new Set(savedDates))),
-        );
-      }
     }
 
-    if (savedWeekId && savedWeekId !== currentWeekId) {
-      parsedWeekStreak = { ...EMPTY_STREAK };
-      localStorage.setItem(
-        `gym_week_streak_${effectiveKey}`,
-        JSON.stringify(parsedWeekStreak),
-      );
-      localStorage.setItem(`gym_week_streak_id_${effectiveKey}`, currentWeekId);
-    } else if (!savedWeekId) {
-      localStorage.setItem(`gym_week_streak_id_${effectiveKey}`, currentWeekId);
-    }
+    const uniqueDates = Array.from(new Set(savedDates)).sort();
+    const derivedStreak = deriveWeekStreakFromDates(uniqueDates, now);
 
-    setWeekStreak(parsedWeekStreak);
-    setWorkoutDates(Array.from(new Set(savedDates)));
+    localStorage.setItem(`gym_week_streak_id_${effectiveKey}`, currentWeekId);
+    localStorage.setItem(
+      `gym_week_streak_${effectiveKey}`,
+      JSON.stringify(derivedStreak),
+    );
+    localStorage.setItem(
+      `gym_workout_dates_${effectiveKey}`,
+      JSON.stringify(uniqueDates),
+    );
+
+    setWorkoutDates(uniqueDates);
   }, [effectiveKey]);
 
   const loadScheduleFromStorage = useCallback(() => {
@@ -504,119 +519,188 @@ export default function Home({
     loadScheduleFromStorage,
   ]);
 
-  // 2. Tarik data terbaru dari Supabase `user_home_states` setiap login / pindah device
-  useEffect(() => {
+  // 2. Tarik & gabungkan data dari Supabase (`user_home_states`, `workout_progress_logs`, dan `gym_attendance_logs`)
+  const fetchCloudHomeState = useCallback(async () => {
     if (!resolvedUserId) {
       isCloudHydratedRef.current = false;
       return;
     }
 
-    let isMounted = true;
-    const fetchCloudHomeState = async () => {
-      const { data, error } = await supabase
+    const now = new Date();
+    const todayStr = toLocalDateStr(now);
+    const currentWeekId = getMondayWeekId(now);
+
+    const [homeRes, progressRes, attendanceRes] = await Promise.all([
+      supabase
         .from("user_home_states")
         .select("*")
         .eq("user_id", resolvedUserId)
-        .maybeSingle();
+        .maybeSingle(),
+      supabase
+        .from("workout_progress_logs")
+        .select("workout_date")
+        .eq("user_id", resolvedUserId)
+        .order("workout_date", { ascending: false })
+        .limit(90),
+      supabase
+        .from("gym_attendance_logs")
+        .select("*")
+        .eq("user_id", resolvedUserId)
+        .order("created_at", { ascending: false })
+        .limit(90),
+    ]);
 
-      if (error) {
-        console.error("Gagal memuat user_home_states:", error.message);
-        return;
-      }
-      if (!isMounted) return;
+    const data = homeRes.data;
+    if (homeRes.error) {
+      console.error("Gagal memuat user_home_states:", homeRes.error.message);
+    }
 
-      if (data) {
-        const now = new Date();
-        const currentWeekId = getMondayWeekId(now);
-
-        if (typeof data.water_intake === "number") {
-          const validWater = Math.max(0, data.water_intake);
-          setWaterIntake(validWater);
-          localStorage.setItem(
-            `gym_water_intake_${effectiveKey}`,
-            String(validWater),
-          );
-        }
-
-        if (typeof data.target_water === "number") {
-          const validTarget = Math.max(100, data.target_water);
-          setTargetWater(validTarget);
-          localStorage.setItem(
-            `gym_target_water_${effectiveKey}`,
-            String(validTarget),
-          );
-        }
-
-        // Cek apakah week_streak_id dari cloud masih pada minggu yang sama
-        let cloudWeekStreak = { ...EMPTY_STREAK };
-        if (
-          data.week_streak &&
-          typeof data.week_streak === "object" &&
-          (!data.week_streak_id || data.week_streak_id === currentWeekId)
-        ) {
-          cloudWeekStreak = {
-            Sen: Boolean(data.week_streak.Sen),
-            Sel: Boolean(data.week_streak.Sel),
-            Rab: Boolean(data.week_streak.Rab),
-            Kam: Boolean(data.week_streak.Kam),
-            Jum: Boolean(data.week_streak.Jum),
-            Sab: Boolean(data.week_streak.Sab),
-          };
-        }
-        setWeekStreak(cloudWeekStreak);
+    if (data) {
+      if (typeof data.water_intake === "number") {
+        const validWater = Math.max(0, data.water_intake);
+        setWaterIntake(validWater);
         localStorage.setItem(
-          `gym_week_streak_${effectiveKey}`,
-          JSON.stringify(cloudWeekStreak),
+          `gym_water_intake_${effectiveKey}`,
+          String(validWater),
         );
-        localStorage.setItem(
-          `gym_week_streak_id_${effectiveKey}`,
-          currentWeekId,
-        );
-
-        if (Array.isArray(data.workout_dates)) {
-          const uniqueDates = Array.from(
-            new Set(data.workout_dates.filter(Boolean)),
-          );
-          setWorkoutDates(uniqueDates);
-          localStorage.setItem(
-            `gym_workout_dates_${effectiveKey}`,
-            JSON.stringify(uniqueDates),
-          );
-        }
-
-        if (data.user_schedule && typeof data.user_schedule === "object") {
-          const normalizedSchedule = createEmptyScheduleMap();
-          FULL_SCHEDULE_DAYS.forEach((day) => {
-            normalizedSchedule[day] = Array.isArray(data.user_schedule[day])
-              ? data.user_schedule[day]
-              : [];
-          });
-          setScheduleByDay(normalizedSchedule);
-          localStorage.setItem(
-            `gym_user_schedule_${effectiveKey}`,
-            JSON.stringify(normalizedSchedule),
-          );
-        }
-
-        if (typeof data.vip_streak === "number") {
-          const validVipStreak = Math.max(0, data.vip_streak);
-          setVipConsistencyCount(validVipStreak);
-          localStorage.setItem(
-            `gym_vip_streak_${effectiveKey}`,
-            String(validVipStreak),
-          );
-        }
       }
 
-      isCloudHydratedRef.current = true;
-    };
+      if (typeof data.target_water === "number") {
+        const validTarget = Math.max(100, data.target_water);
+        setTargetWater(validTarget);
+        localStorage.setItem(
+          `gym_target_water_${effectiveKey}`,
+          String(validTarget),
+        );
+      }
 
+      if (data.user_schedule && typeof data.user_schedule === "object") {
+        const normalizedSchedule = createEmptyScheduleMap();
+        FULL_SCHEDULE_DAYS.forEach((day) => {
+          normalizedSchedule[day] = Array.isArray(data.user_schedule[day])
+            ? data.user_schedule[day]
+            : [];
+        });
+        setScheduleByDay(normalizedSchedule);
+        localStorage.setItem(
+          `gym_user_schedule_${effectiveKey}`,
+          JSON.stringify(normalizedSchedule),
+        );
+      }
+
+      if (typeof data.vip_streak === "number") {
+        const validVipStreak = Math.max(0, data.vip_streak);
+        setVipConsistencyCount(validVipStreak);
+        localStorage.setItem(
+          `gym_vip_streak_${effectiveKey}`,
+          String(validVipStreak),
+        );
+      }
+    }
+
+    // Gabungkan seluruh tanggal valid dari:
+    // (a) user_home_states.workout_dates
+    // (b) workout_progress_logs (sesi latihan selesai)
+    // (c) gym_attendance_logs yang sudah Check Out (selesai latihan di gym)
+    const mergedDateSet = new Set();
+
+    if (Array.isArray(data?.workout_dates)) {
+      data.workout_dates.forEach((d) => {
+        const norm = normalizeToLocalDateStr(d);
+        if (norm && norm <= todayStr) mergedDateSet.add(norm);
+      });
+    }
+
+    if (Array.isArray(progressRes.data)) {
+      progressRes.data.forEach((row) => {
+        const norm = normalizeToLocalDateStr(row.workout_date);
+        if (norm && norm <= todayStr) mergedDateSet.add(norm);
+      });
+    }
+
+    if (Array.isArray(attendanceRes.data)) {
+      attendanceRes.data.forEach((row) => {
+        const isCheckedOut = Boolean(
+          row.check_out_time ||
+          row.checked_out_at ||
+          row.checkout_time ||
+          row.check_out ||
+          String(row.status || "")
+            .toLowerCase()
+            .includes("out") ||
+          String(row.status || "")
+            .toLowerCase()
+            .includes("selesai") ||
+          String(row.status || "")
+            .toLowerCase()
+            .includes("completed"),
+        );
+
+        if (isCheckedOut) {
+          const rawAttDate =
+            row.attendance_date ||
+            row.check_in_date ||
+            row.date ||
+            row.check_out_time ||
+            row.checked_out_at ||
+            row.created_at;
+          const norm = normalizeToLocalDateStr(rawAttDate);
+          if (norm && norm <= todayStr) mergedDateSet.add(norm);
+        }
+      });
+    }
+
+    const mergedDates = Array.from(mergedDateSet).sort();
+    const derivedStreak = deriveWeekStreakFromDates(mergedDates, now);
+
+    setWorkoutDates(mergedDates);
+    localStorage.setItem(
+      `gym_workout_dates_${effectiveKey}`,
+      JSON.stringify(mergedDates),
+    );
+    localStorage.setItem(
+      `gym_week_streak_${effectiveKey}`,
+      JSON.stringify(derivedStreak),
+    );
+    localStorage.setItem(`gym_week_streak_id_${effectiveKey}`, currentWeekId);
+
+    // Jika ada tanggal baru dari Check-Out / Latihan yang belum tercatat di user_home_states, simpan ke cloud
+    const prevCloudCount = Array.isArray(data?.workout_dates)
+      ? data.workout_dates.length
+      : 0;
+    if (
+      mergedDates.length !== prevCloudCount ||
+      data?.week_streak_id !== currentWeekId
+    ) {
+      await supabase.from("user_home_states").upsert(
+        {
+          user_id: resolvedUserId,
+          water_intake:
+            typeof data?.water_intake === "number" ? data.water_intake : 0,
+          target_water:
+            typeof data?.target_water === "number" ? data.target_water : 2500,
+          week_streak: derivedStreak,
+          week_streak_id: currentWeekId,
+          workout_dates: mergedDates,
+          user_schedule:
+            data?.user_schedule && typeof data.user_schedule === "object"
+              ? data.user_schedule
+              : createEmptyScheduleMap(),
+          is_vip: Boolean(isVip),
+          vip_streak:
+            typeof data?.vip_streak === "number" ? data.vip_streak : 0,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "user_id" },
+      );
+    }
+
+    isCloudHydratedRef.current = true;
+  }, [resolvedUserId, effectiveKey, isVip]);
+
+  useEffect(() => {
     fetchCloudHomeState();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [resolvedUserId, effectiveKey]);
+  }, [fetchCloudHomeState]);
 
   // Dengarkan sinkronisasi dari App.jsx (`gym_home_sync`), storage tab lain, fokus, & pergantian hari
   useEffect(() => {
@@ -624,11 +708,15 @@ export default function Home({
       loadHydrationAndVipFromStorage();
       loadScheduleFromStorage();
       loadStreakFromStorage();
+      fetchCloudHomeState();
     };
     window.addEventListener("storage", handleFullSync);
     window.addEventListener("gym_home_sync", handleFullSync);
     window.addEventListener("focus", handleFullSync);
-    const midnightWatcher = setInterval(loadStreakFromStorage, 60000);
+    const midnightWatcher = setInterval(() => {
+      loadStreakFromStorage();
+      fetchCloudHomeState();
+    }, 60000);
 
     return () => {
       window.removeEventListener("storage", handleFullSync);
@@ -640,6 +728,7 @@ export default function Home({
     loadHydrationAndVipFromStorage,
     loadScheduleFromStorage,
     loadStreakFromStorage,
+    fetchCloudHomeState,
   ]);
 
   const handleAddWater = (amount) => {
@@ -683,42 +772,34 @@ export default function Home({
       const todayStr = toLocalDateStr(now);
       const currentWeekId = getMondayWeekId(now);
 
-      setWeekStreak((prev) => {
-        if (prev[todayKey]) return prev;
-        const updated = { ...prev, [todayKey]: true };
+      setWorkoutDates((prevDates) => {
+        if (prevDates.includes(todayStr)) return prevDates;
+        const updatedDates = Array.from(
+          new Set([...prevDates, todayStr]),
+        ).sort();
+        const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
+
         localStorage.setItem(
           `gym_week_streak_${effectiveKey}`,
-          JSON.stringify(updated),
+          JSON.stringify(updatedWeekStreak),
         );
         localStorage.setItem(
           `gym_week_streak_id_${effectiveKey}`,
           currentWeekId,
         );
-
-        setWorkoutDates((prevDates) => {
-          const updatedDates = Array.from(new Set([...prevDates, todayStr]));
-          localStorage.setItem(
-            `gym_workout_dates_${effectiveKey}`,
-            JSON.stringify(updatedDates),
-          );
-          persistHomeToSupabase({
-            week_streak: updated,
-            week_streak_id: currentWeekId,
-            workout_dates: updatedDates,
-          });
-          return updatedDates;
+        localStorage.setItem(
+          `gym_workout_dates_${effectiveKey}`,
+          JSON.stringify(updatedDates),
+        );
+        persistHomeToSupabase({
+          week_streak: updatedWeekStreak,
+          week_streak_id: currentWeekId,
+          workout_dates: updatedDates,
         });
-
-        return updated;
+        return updatedDates;
       });
     }
-  }, [
-    todayWorkout,
-    todayKey,
-    isWorkoutDayOfWeek,
-    effectiveKey,
-    persistHomeToSupabase,
-  ]);
+  }, [todayWorkout, isWorkoutDayOfWeek, effectiveKey, persistHomeToSupabase]);
 
   // Hitung skor api beruntun (hanya reset jika tidak latihan 3 hari aktif berturut-turut)
   useEffect(() => {
@@ -726,23 +807,23 @@ export default function Home({
     setStreakCount(activeFireCount);
   }, [workoutDates]);
 
-  // Simpan langsung ke localStorage + Supabase saat pengguna mengklik kotak hari Senin - Sabtu
+  // Simpan langsung ke localStorage + Supabase saat pengguna mengklik kotak hari Senin - Sabtu (hanya hari yang sudah/sedang berjalan)
   const toggleDayStreak = (dayKey) => {
     if (!STREAK_DAYS.includes(dayKey)) return;
     const now = new Date();
+    const todayStr = toLocalDateStr(now);
     const currentWeekId = getMondayWeekId(now);
     const targetDateStr = getDateStrForWeekDay(dayKey, now);
+
+    // Mencegah hari masa depan dicentang sebelum harinya tiba
+    if (targetDateStr > todayStr) return;
+
     const willBeCompleted = !weekStreak[dayKey];
-
-    const updatedWeekStreak = {
-      ...weekStreak,
-      [dayKey]: willBeCompleted,
-    };
     const updatedDates = willBeCompleted
-      ? Array.from(new Set([...workoutDates, targetDateStr]))
+      ? Array.from(new Set([...workoutDates, targetDateStr])).sort()
       : workoutDates.filter((d) => d !== targetDateStr);
+    const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
 
-    setWeekStreak(updatedWeekStreak);
     setWorkoutDates(updatedDates);
 
     localStorage.setItem(
@@ -849,6 +930,8 @@ export default function Home({
       workout,
     })),
   );
+
+  const todayDateStr = toLocalDateStr(todayDateObj);
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
@@ -1300,19 +1383,30 @@ export default function Home({
             </div>
           </div>
 
-          {/* 6 KOLOM HARI BERURUTAN: SENIN - SABTU (DAPAT DIKLIK LANGSUNG) */}
+          {/* 6 KOLOM HARI BERURUTAN: SENIN - SABTU */}
           <div className="grid grid-cols-6 gap-2 text-center">
             {STREAK_DAYS.map((day) => {
-              const isToday = day === todayKey;
-              const isCompleted = weekStreak[day] === true;
+              const slotDateStr = getDateStrForWeekDay(day, todayDateObj);
+              const isToday = slotDateStr === todayDateStr;
+              const isFutureDay = slotDateStr > todayDateStr;
+              const isCompleted = !isFutureDay && weekStreak[day] === true;
 
               return (
                 <button
                   key={day}
                   type="button"
+                  disabled={isFutureDay}
                   onClick={() => toggleDayStreak(day)}
-                  title={`Klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ${day}`}
-                  className="flex flex-col items-center space-y-2 cursor-pointer group"
+                  title={
+                    isFutureDay
+                      ? `Hari ${day} belum tiba`
+                      : `Klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ${day}`
+                  }
+                  className={`flex flex-col items-center space-y-2 group ${
+                    isFutureDay
+                      ? "cursor-not-allowed opacity-75"
+                      : "cursor-pointer"
+                  }`}
                 >
                   <div
                     className={`w-full py-4 rounded-2xl flex items-center justify-center font-bold text-xs transition-all ${
@@ -1349,8 +1443,8 @@ export default function Home({
             {isWorkoutDayOfWeek ? (
               <span className="text-xs text-stone-600 font-medium">
                 {weekStreak[todayKey]
-                  ? "🎉 Latihan hari ini sudah ditandai selesai!"
-                  : `Belum latihan untuk hari ${todayFullName}? Selesaikan sesi latihanmu di halaman Latihan.`}
+                  ? "🎉 Latihan atau check-out gym hari ini sudah ditandai selesai!"
+                  : `Belum latihan untuk hari ${todayFullName}? Selesaikan sesi latihanmu atau lakukan check-out absensi gym.`}
               </span>
             ) : (
               <div className="flex items-center justify-between w-full gap-2">
