@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const PERMANENT_QR_CODES = ["GYM-OFFICIAL-CHECKIN-QR", "GYM-CHECKIN-MAIN"];
+const IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1000; // Batas diam otomatis 2 jam
 
 const getLocalDateKey = (dateObj = new Date()) => {
   const year = dateObj.getFullYear();
@@ -29,6 +30,16 @@ const formatFullIndoDate = (dateStr) => {
     day: "numeric",
     month: "long",
     year: "numeric",
+  });
+};
+
+const formatTimeFromIso = (isoStr) => {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("id-ID", {
+    hour: "2-digit",
+    minute: "2-digit",
   });
 };
 
@@ -61,6 +72,7 @@ const mapRowToLog = (row) => ({
   id: row.id,
   date: row.check_in_date,
   time: row.check_in_time,
+  checkedInAt: row.checked_in_at || row.created_at || null,
   status: row.status || "inside",
   checkedOutAt: row.checked_out_at || null,
   method:
@@ -74,13 +86,16 @@ const mapRowToLog = (row) => ({
 export default function Attendance({
   isVip = false,
   isAdmin = false,
+  userId = "",
   userName = "User",
   accountKey = "guest",
   setActiveMenu,
 }) {
-  const storageKey = `gym_attendance_${accountKey}`;
+  const resolvedAccountKey = (userId || accountKey || "guest").toLowerCase();
+  const storageKey = `gym_attendance_${resolvedAccountKey}`;
+  const fallbackStorageKey = `gym_attendance_${accountKey}`;
   const todayKey = getLocalDateKey();
-  const memberId = generateMemberId(accountKey);
+  const memberId = generateMemberId(resolvedAccountKey);
 
   const [attendanceLogs, setAttendanceLogs] = useState([]);
   const [isSyncing, setIsSyncing] = useState(true);
@@ -103,13 +118,39 @@ export default function Attendance({
   const streamRef = useRef(null);
   const scanIntervalRef = useRef(null);
 
+  // Tampilkan pesan pengalihan jika pengguna mencoba memulai alat tanpa check-in
+  useEffect(() => {
+    const notice = sessionStorage.getItem("gym_checkin_required_notice");
+    if (notice) {
+      setFeedbackMsg({ type: "error", text: notice });
+      sessionStorage.removeItem("gym_checkin_required_notice");
+    }
+  }, []);
+
+  const persistLogsToCache = useCallback(
+    (mappedLogs) => {
+      try {
+        const serialized = JSON.stringify(mappedLogs);
+        localStorage.setItem(storageKey, serialized);
+        if (fallbackStorageKey !== storageKey) {
+          localStorage.setItem(fallbackStorageKey, serialized);
+        }
+      } catch {
+        // Abaikan jika penyimpanan penuh
+      }
+    },
+    [storageKey, fallbackStorageKey],
+  );
+
   // Sinkronkan riwayat absensi, kode harian aktif, & koordinat gym dari Supabase
   const syncAttendanceFromServer = useCallback(async () => {
     setIsSyncing(true);
     try {
       const today = getLocalDateKey();
       const [userRes, qrRes, settingsRes] = await Promise.all([
-        supabase.auth.getUser(),
+        userId
+          ? Promise.resolve({ data: { user: { id: userId } } })
+          : supabase.auth.getUser(),
         supabase
           .from("gym_qr_sessions")
           .select("qr_token")
@@ -131,29 +172,104 @@ export default function Attendance({
         setGymSettings(settingsRes.data);
       }
 
-      const user = userRes?.data?.user;
-      if (user) {
+      const activeUser = userRes?.data?.user;
+      if (activeUser?.id) {
+        const uid = activeUser.id;
+        const uidKey = uid.toLowerCase();
+        const nowIso = new Date().toISOString();
+
+        // 1. Tutup otomatis sesi check-in dari hari sebelumnya
+        await supabase
+          .from("gym_attendance_logs")
+          .update({
+            status: "checked_out",
+            checked_out_at: nowIso,
+            exit_reason: "auto_day_reset",
+          })
+          .eq("user_id", uid)
+          .eq("status", "inside")
+          .lt("check_in_date", today);
+
+        // 2. Cek apakah sesi hari ini masih berstatus "inside" dan sudah diam selama 2 jam
+        const [{ data: insideToday }, { data: latestProgress }] =
+          await Promise.all([
+            supabase
+              .from("gym_attendance_logs")
+              .select("id, checked_in_at, created_at")
+              .eq("user_id", uid)
+              .eq("check_in_date", today)
+              .eq("status", "inside")
+              .limit(1)
+              .maybeSingle(),
+            supabase
+              .from("workout_progress_logs")
+              .select("created_at")
+              .eq("user_id", uid)
+              .eq("workout_date", today)
+              .order("created_at", { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          ]);
+
+        if (insideToday) {
+          const checkInMs = new Date(
+            insideToday.checked_in_at || insideToday.created_at || nowIso,
+          ).getTime();
+          const latestWorkoutMs = latestProgress?.created_at
+            ? new Date(latestProgress.created_at).getTime()
+            : 0;
+          const localActivityMs = Number(
+            localStorage.getItem(`gym_last_activity_${uidKey}`) || 0,
+          );
+
+          const lastActivityMs = Math.max(
+            Number.isNaN(checkInMs) ? 0 : checkInMs,
+            Number.isNaN(latestWorkoutMs) ? 0 : latestWorkoutMs,
+            Number.isNaN(localActivityMs) ? 0 : localActivityMs,
+          );
+
+          if (
+            lastActivityMs > 0 &&
+            Date.now() - lastActivityMs >= IDLE_TIMEOUT_MS
+          ) {
+            await supabase
+              .from("gym_attendance_logs")
+              .update({
+                status: "checked_out",
+                checked_out_at: nowIso,
+                exit_reason: "auto_idle_timeout",
+              })
+              .eq("id", insideToday.id);
+          }
+        }
+
         const { data, error } = await supabase
           .from("gym_attendance_logs")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", uid)
           .order("check_in_date", { ascending: false })
           .order("created_at", { ascending: false });
 
         if (!error && Array.isArray(data)) {
           const mapped = data.map(mapRowToLog);
           setAttendanceLogs(mapped);
-          localStorage.setItem(storageKey, JSON.stringify(mapped));
+          persistLogsToCache(mapped);
           setIsSyncing(false);
           return mapped;
         }
+      } else {
+        setAttendanceLogs([]);
+        setIsSyncing(false);
+        return [];
       }
     } catch (err) {
       console.error("Gagal menyinkronkan absensi dari Supabase:", err);
     }
 
     try {
-      const raw = localStorage.getItem(storageKey);
+      const raw =
+        localStorage.getItem(storageKey) ||
+        localStorage.getItem(fallbackStorageKey);
       const parsed = raw ? JSON.parse(raw) : [];
       const safeList = Array.isArray(parsed) ? parsed : [];
       setAttendanceLogs(safeList);
@@ -164,10 +280,32 @@ export default function Attendance({
     } finally {
       setIsSyncing(false);
     }
-  }, [storageKey]);
+  }, [userId, storageKey, fallbackStorageKey, persistLogsToCache]);
 
   useEffect(() => {
     syncAttendanceFromServer();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(() => {
+      setAttendanceLogs([]);
+      setFeedbackMsg({ type: "", text: "" });
+      syncAttendanceFromServer();
+    });
+
+    // Perbarui status otomatis jika halaman Latihan memicu auto check-out (alat ke-3 / ke-4 / dst.)
+    const handleWorkoutCompleted = () => {
+      syncAttendanceFromServer();
+    };
+    window.addEventListener("gym_workout_completed", handleWorkoutCompleted);
+
+    return () => {
+      subscription?.unsubscribe();
+      window.removeEventListener(
+        "gym_workout_completed",
+        handleWorkoutCompleted,
+      );
+    };
   }, [syncAttendanceFromServer]);
 
   const stopCamera = () => {
@@ -193,7 +331,16 @@ export default function Attendance({
     todayRecord.status !== "checked_out" &&
     !todayRecord.checkedOutAt;
 
-  // Fungsi Check-Out (Otomatis saat keluar radius GPS atau Manual Selesai Latihan)
+  // Pantau batas diam 2 jam secara berkala selama member masih berstatus inside
+  useEffect(() => {
+    if (!isCurrentlyInside) return undefined;
+    const idleCheckTimer = setInterval(() => {
+      syncAttendanceFromServer();
+    }, 60000);
+    return () => clearInterval(idleCheckTimer);
+  }, [isCurrentlyInside, syncAttendanceFromServer]);
+
+  // Fungsi Keluar Gym (Check-Out): mencatat jam pulang kunjungan (otomatis via GPS / alat ke-3 / idle 2 jam / tombol opsional)
   const performCheckOut = useCallback(
     async (reason = "member_checkout", silent = false) => {
       if (!todayRecord?.id || isCheckingOut) return;
@@ -216,8 +363,8 @@ export default function Attendance({
               type: "info",
               text:
                 reason === "geofence_exit"
-                  ? "Kamu terdeteksi keluar dari area gym. Status kehadiran otomatis ditandai selesai."
-                  : "Check-out berhasil! Terima kasih sudah berlatih hari ini.",
+                  ? "Kamu terdeteksi meninggalkan area gym. Jam keluar kunjungan otomatis tercatat."
+                  : "Jam keluar gym (Check-Out) berhasil dicatat.",
             });
           }
         }
@@ -228,7 +375,7 @@ export default function Attendance({
     [todayRecord?.id, isCheckingOut, syncAttendanceFromServer],
   );
 
-  // Auto Geofence Watcher: Deteksi otomatis jika member meninggalkan area koordinat gym
+  // Auto Geofence Watcher: Deteksi otomatis di latar belakang jika member meninggalkan radius gedung gym
   useEffect(() => {
     if (
       !isCurrentlyInside ||
@@ -328,7 +475,8 @@ export default function Attendance({
         data: { user },
       } = await supabase.auth.getUser();
 
-      if (!user) {
+      const activeUid = user?.id || userId;
+      if (!activeUid) {
         setFeedbackMsg({
           type: "error",
           text: "Sesi akun belum terdeteksi. Silakan logout lalu login ulang agar absensi tersimpan ke akunmu.",
@@ -341,7 +489,7 @@ export default function Attendance({
       const { data: existingToday } = await supabase
         .from("gym_attendance_logs")
         .select("id")
-        .eq("user_id", user.id)
+        .eq("user_id", activeUid)
         .eq("check_in_date", currentDateKey)
         .limit(1)
         .maybeSingle();
@@ -352,7 +500,7 @@ export default function Attendance({
         setManualCode("");
         setFeedbackMsg({
           type: "info",
-          text: "Akunmu sudah tercatat check-in hari ini.",
+          text: "Akunmu sudah tercatat Sudah Hadir ✓ hari ini.",
         });
         setIsSubmitting(false);
         return;
@@ -376,9 +524,9 @@ export default function Attendance({
       });
 
       const { error } = await supabase.from("gym_attendance_logs").insert({
-        user_id: user.id,
+        user_id: activeUid,
         member_name: userName,
-        member_email: user.email || "",
+        member_email: user?.email || "",
         is_vip: Boolean(isVip),
         check_in_date: currentDateKey,
         check_in_time: checkInTime,
@@ -392,12 +540,17 @@ export default function Attendance({
         throw error;
       }
 
+      localStorage.setItem(
+        `gym_last_activity_${activeUid.toLowerCase()}`,
+        String(Date.now()),
+      );
+
       await syncAttendanceFromServer();
       stopCamera();
       setManualCode("");
       setFeedbackMsg({
         type: "success",
-        text: `Check-in berhasil pada pukul ${checkInTime} WIB! Kehadiranmu langsung tercatat di sistem admin & semua perangkatmu.`,
+        text: `Check-in berhasil pada pukul ${checkInTime} WIB! Statusmu kini Sudah Hadir ✓ — silakan lanjut ke menu Latihan.`,
       });
     } catch (err) {
       console.error("Error check-in:", err);
@@ -495,6 +648,9 @@ export default function Attendance({
   ).length;
 
   const lastVisit = attendanceLogs[0] || null;
+  const formattedTodayCheckout = todayRecord?.checkedOutAt
+    ? formatTimeFromIso(todayRecord.checkedOutAt)
+    : "";
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
@@ -509,9 +665,9 @@ export default function Attendance({
             <span className="italic font-serif text-[#047857]">antre.</span>
           </h1>
           <p className="text-xs sm:text-sm text-stone-500 max-w-xl">
-            Pindai kartu QR di meja resepsionis atau masukkan kode harian saat
-            tiba di lokasi gym. Kehadiran otomatis tersinkron ke semua
-            perangkatmu.
+            Cukup 1 kali pindai kartu QR atau masukkan kode harian saat tiba di
+            gym. Jam keluar tercatat otomatis saat menyelesaikan minimal 3 alat
+            latihan, diam selama 2 jam, atau meninggalkan area gym.
           </p>
         </div>
 
@@ -606,9 +762,10 @@ export default function Attendance({
               </div>
               <div className="space-y-1">
                 <span className="text-[10px] font-black text-[#047857] uppercase tracking-widest">
+                  SUDAH HADIR ✓ ·{" "}
                   {isCurrentlyInside
-                    ? "SEDANG BERLATIH DI GYM"
-                    : "SESI LATIHAN HARI INI SELESAI"}
+                    ? "BERADA DI AREA GYM"
+                    : "KUNJUNGAN SELESAI"}
                 </span>
                 <h3 className="text-2xl font-serif font-bold text-stone-900">
                   Selamat berlatih, {userName}!
@@ -618,37 +775,50 @@ export default function Attendance({
                   <span className="font-bold text-stone-900">
                     {todayRecord.time} WIB
                   </span>
+                  {!isCurrentlyInside && formattedTodayCheckout && (
+                    <>
+                      {" "}
+                      · Keluar pukul{" "}
+                      <span className="font-bold text-[#047857]">
+                        {formattedTodayCheckout} WIB
+                      </span>
+                    </>
+                  )}
                 </p>
                 {currentDistance !== null && isCurrentlyInside && (
                   <p className="text-[11px] text-[#047857] font-semibold">
                     📍 Jarak terdeteksi: {currentDistance}m dari titik gym
+                    (keluar otomatis via GPS)
                   </p>
                 )}
               </div>
 
               <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveMenu && setActiveMenu("Training")}
+                  className="bg-[#047857] hover:bg-[#065f46] text-white text-xs font-bold px-6 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
+                >
+                  Buka Menu Latihan ➔
+                </button>
                 {isCurrentlyInside && (
                   <button
                     type="button"
                     disabled={isCheckingOut}
                     onClick={() => performCheckOut("member_checkout", false)}
+                    title="Opsional: tercatat otomatis saat menyelesaikan 3 alat latihan, diam 2 jam, atau meninggalkan area gym"
                     className="bg-white border border-stone-300 hover:bg-stone-100 text-stone-800 text-xs font-bold px-5 py-3 rounded-2xl transition-all cursor-pointer"
                   >
-                    {isCheckingOut
-                      ? "Memproses..."
-                      : "Selesai Latihan (Check-Out)"}
+                    {isCheckingOut ? "Mencatat..." : "Keluar Gym (Check-Out)"}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveMenu && setActiveMenu("AttendanceHistory")
-                  }
-                  className="bg-[#047857] hover:bg-[#065f46] text-white text-xs font-bold px-6 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
-                >
-                  Lihat Kalender Riwayat Hadir ➔
-                </button>
               </div>
+
+              <p className="text-[11px] text-stone-500">
+                Jam keluar tercatat otomatis setelah menyelesaikan 3 alat
+                latihan (dan otomatis diperbarui jika lanjut ke alat ke-4, ke-5,
+                dst.) atau setelah diam 2 jam tanpa aktivitas.
+              </p>
             </div>
           ) : scanMode === "camera" ? (
             <div className="space-y-4">
@@ -786,7 +956,7 @@ export default function Attendance({
                     : "bg-white text-stone-700 border border-stone-200"
                 }`}
               >
-                {isVip ? "VIP Member" : "Member Gratis"}
+                {isVip ? "Member Aktif" : "Belum Aktif"}
               </span>
             </div>
 
@@ -814,6 +984,15 @@ export default function Attendance({
                   <span className="font-bold text-stone-900">
                     Pukul {todayRecord.time} WIB
                   </span>
+                  {!isCurrentlyInside && formattedTodayCheckout && (
+                    <>
+                      {" "}
+                      · Keluar:{" "}
+                      <span className="font-bold text-[#047857]">
+                        {formattedTodayCheckout} WIB
+                      </span>
+                    </>
+                  )}
                 </>
               ) : lastVisit ? (
                 <>
@@ -869,7 +1048,8 @@ export default function Attendance({
                     Kartu QR di meja resepsionis
                   </strong>{" "}
                   atau ketik kode harian{" "}
-                  <strong className="text-stone-800">GYM-***</strong>.
+                  <strong className="text-stone-800">GYM-***</strong> satu kali
+                  saat datang.
                 </span>
               </li>
               <li className="flex items-start space-x-3">
@@ -877,9 +1057,11 @@ export default function Attendance({
                   3
                 </span>
                 <span className="pt-0.5 leading-relaxed">
-                  Tunggu tanda hijau, kehadiran langsung tercatat di kalender{" "}
-                  <strong className="text-stone-800">Riwayat Hadir</strong> dan
-                  dashboard pengelola.
+                  Status berubah menjadi{" "}
+                  <strong className="text-stone-800">Sudah Hadir ✓</strong>.
+                  Lanjutkan ke halaman{" "}
+                  <strong className="text-stone-800">Latihan</strong> untuk
+                  memulai alat dan mencatat progres.
                 </span>
               </li>
             </ol>

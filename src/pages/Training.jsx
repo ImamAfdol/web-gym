@@ -3,6 +3,8 @@ import { supabase } from "../lib/supabaseClient";
 
 const DAYS_OF_WEEK = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
 const SHORT_DAYS_MAP = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+const STREAK_SHORT_DAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
 
 const MUSCLE_CATEGORIES = [
   { id: "Chest", label: "Chest", sub: "Otot Dada" },
@@ -313,6 +315,51 @@ const getLocalDateKey = (dateObj = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
+const parseLocalDateStr = (dateStr) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
+
+const getMondayWeekId = (date = new Date()) => {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const day = d.getDay();
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  d.setDate(d.getDate() + diffToMonday);
+  return getLocalDateKey(d);
+};
+
+const getDateStrForWeekDay = (dayKey, refDate = new Date()) => {
+  const idx = STREAK_SHORT_DAYS.indexOf(dayKey);
+  if (idx === -1) return getLocalDateKey(refDate);
+  const monday = parseLocalDateStr(getMondayWeekId(refDate));
+  monday.setDate(monday.getDate() + idx);
+  return getLocalDateKey(monday);
+};
+
+const deriveWeekStreakFromDates = (workoutDates, refDate = new Date()) => {
+  const todayStr = getLocalDateKey(refDate);
+  const validSet = new Set(
+    (Array.isArray(workoutDates) ? workoutDates : []).filter(
+      (d) =>
+        typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= todayStr,
+    ),
+  );
+
+  const result = {
+    Sen: false,
+    Sel: false,
+    Rab: false,
+    Kam: false,
+    Jum: false,
+    Sab: false,
+  };
+  STREAK_SHORT_DAYS.forEach((dayKey) => {
+    const slotDateStr = getDateStrForWeekDay(dayKey, refDate);
+    result[dayKey] = slotDateStr <= todayStr && validSet.has(slotDateStr);
+  });
+  return result;
+};
+
 // Petakan alat / latihan di Training.jsx ke kategori di Progress.jsx
 const mapWorkoutToProgressCategory = (workout) => {
   if (!workout) return "Dada (Chest)";
@@ -403,6 +450,7 @@ const safeParseJson = (raw, fallback) => {
 
 export default function Training({
   isVip,
+  userId = "",
   accountKey = "guest",
   onRestrictedClick,
   setActiveMenu,
@@ -410,11 +458,45 @@ export default function Training({
   const todayShortKey = SHORT_DAYS_MAP[new Date().getDay()];
   const isRestDay = todayShortKey === "Min";
 
-  const [authUserId, setAuthUserId] = useState(null);
+  const [authUserId, setAuthUserId] = useState(userId || null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [startingWorkoutId, setStartingWorkoutId] = useState(null);
+
+  useEffect(() => {
+    if (userId) {
+      setAuthUserId(userId);
+    }
+  }, [userId]);
 
   // Kunci penyimpanan konsisten berdasarkan user ID aktif atau accountKey
-  const storageKey = (authUserId || accountKey || "guest").toLowerCase();
+  const storageKey = (
+    authUserId ||
+    userId ||
+    accountKey ||
+    "guest"
+  ).toLowerCase();
+
+  // Helper baca/tulis cache dengan sinkronisasi dua kunci (storageKey & accountKey)
+  const getKeyVariants = useCallback(() => {
+    const fallbackKey = (accountKey || "guest").toLowerCase();
+    return fallbackKey !== storageKey
+      ? [storageKey, fallbackKey]
+      : [storageKey];
+  }, [storageKey, accountKey]);
+
+  const writeSharedLocalJson = useCallback(
+    (prefix, value) => {
+      const serialized = JSON.stringify(value);
+      getKeyVariants().forEach((k) => {
+        try {
+          localStorage.setItem(`${prefix}_${k}`, serialized);
+        } catch {
+          // Abaikan jika storage penuh
+        }
+      });
+    },
+    [getKeyVariants],
+  );
 
   // Filter Katalog: Favorit dipisah dari Dropdown Tipe / Kategori
   const [isFavoritesOnly, setIsFavoritesOnly] = useState(false);
@@ -426,9 +508,27 @@ export default function Training({
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
 
-  // Status Selesaikan Latihan Hari Ini (terhubung ke Konsistensi Latihan di Home.jsx & Supabase)
-  const [isTodayCompleted, setIsTodayCompleted] = useState(false);
+  // Status Selesaikan Latihan Hari Ini (terkunci per tanggal YYYY-MM-DD, terhubung ke Home & Attendance)
+  const [isTodayCompleted, setIsTodayCompleted] = useState(() => {
+    if (isRestDay) return false;
+    const todayStr = getLocalDateKey();
+    const initialKey = (userId || accountKey || "guest").toLowerCase();
+    const dates = safeParseJson(
+      localStorage.getItem(`gym_workout_dates_${initialKey}`),
+      [],
+    );
+    const completed = safeParseJson(
+      localStorage.getItem(`gym_completed_dates_${initialKey}`),
+      [],
+    );
+    return (
+      (Array.isArray(dates) && dates.includes(todayStr)) ||
+      (Array.isArray(completed) && completed.includes(todayStr))
+    );
+  });
+  const [isUpdatingTodayStatus, setIsUpdatingTodayStatus] = useState(false);
   const [showCompleteTodayModal, setShowCompleteTodayModal] = useState(false);
+  const [autoCompleteBanner, setAutoCompleteBanner] = useState("");
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
   const [customWorkouts, setCustomWorkouts] = useState([]);
@@ -527,11 +627,12 @@ export default function Training({
   const notifySyncEvents = () => {
     window.dispatchEvent(new Event("storage"));
     window.dispatchEvent(new Event("gym_home_sync"));
+    window.dispatchEvent(new Event("gym_workout_completed"));
   };
 
-  // Helper simpan perubahan Training ke Supabase (selalu baca cache lokal terbaru agar aman saat klik cepat)
+  // Helper simpan perubahan Training ke Supabase
   const syncTrainingDataToCloud = useCallback(
-    async (overrideFields = {}, targetUserId = authUserId) => {
+    async (overrideFields = {}, targetUserId = authUserId || userId) => {
       if (!targetUserId) return;
       const activeKey = targetUserId.toLowerCase();
       try {
@@ -597,12 +698,276 @@ export default function Training({
         console.error("Gagal sinkronisasi data Training ke Supabase:", err);
       }
     },
-    [authUserId],
+    [authUserId, userId],
   );
 
-  // Muat data lokal untuk kunci tertentu
+  // Perbarui jam keluar (checked_out_at) dan status auto check-out setelah >= 3 alat
+  const updateAttendanceCheckoutAfterWorkout = useCallback(
+    async (uid, todayStr, nowIso) => {
+      if (!uid) return;
+      const uidKey = uid.toLowerCase();
+
+      // 1. Jika masih berstatus "inside", tutup menjadi "checked_out"
+      await supabase
+        .from("gym_attendance_logs")
+        .update({
+          status: "checked_out",
+          checked_out_at: nowIso,
+          exit_reason: "workout_completed",
+        })
+        .eq("user_id", uid)
+        .eq("check_in_date", todayStr)
+        .eq("status", "inside");
+
+      // 2. Jika sudah auto check-out di alat ke-3 dan lanjut ke alat ke-4, ke-5, ke-6,
+      // perbarui terus jam keluar agar total durasi latihan tetap akurat
+      await supabase
+        .from("gym_attendance_logs")
+        .update({
+          checked_out_at: nowIso,
+        })
+        .eq("user_id", uid)
+        .eq("check_in_date", todayStr)
+        .eq("status", "checked_out")
+        .eq("exit_reason", "workout_completed");
+
+      // Perbarui cache lokal absensi
+      getKeyVariants().forEach((k) => {
+        const attStorageKey = `gym_attendance_${k}`;
+        const cachedAttendance = safeParseJson(
+          localStorage.getItem(attStorageKey),
+          [],
+        );
+        if (Array.isArray(cachedAttendance) && cachedAttendance.length > 0) {
+          const updatedAtt = cachedAttendance.map((log) =>
+            log.date === todayStr
+              ? { ...log, status: "checked_out", checkedOutAt: nowIso }
+              : log,
+          );
+          localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
+        }
+      });
+
+      localStorage.setItem(`gym_last_activity_${uidKey}`, String(Date.now()));
+    },
+    [getKeyVariants],
+  );
+
+  // Alur Terpadu Selesai Latihan Hari Ini -> Kunci YYYY-MM-DD, Progres, Home.jsx, & Auto Check-Out Attendance.jsx
+  const completeTodayWorkoutWorkflow = useCallback(
+    async (shouldComplete, options = {}) => {
+      const now = new Date();
+      const todayStr = getLocalDateKey(now);
+      const currentWeekId = getMondayWeekId(now);
+      const activeKey = (
+        authUserId ||
+        userId ||
+        accountKey ||
+        "guest"
+      ).toLowerCase();
+
+      const existingDates = safeParseJson(
+        localStorage.getItem(`gym_workout_dates_${activeKey}`),
+        [],
+      );
+      const existingCompletedDates = safeParseJson(
+        localStorage.getItem(`gym_completed_dates_${activeKey}`),
+        [],
+      );
+
+      let updatedDates = Array.isArray(existingDates) ? [...existingDates] : [];
+      let updatedCompletedDates = Array.isArray(existingCompletedDates)
+        ? [...existingCompletedDates]
+        : [];
+
+      if (shouldComplete) {
+        updatedDates = Array.from(new Set([...updatedDates, todayStr])).sort();
+        updatedCompletedDates = Array.from(
+          new Set([...updatedCompletedDates, todayStr]),
+        ).sort();
+      } else {
+        updatedDates = updatedDates.filter((d) => d !== todayStr);
+        updatedCompletedDates = updatedCompletedDates.filter(
+          (d) => d !== todayStr,
+        );
+      }
+
+      const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
+
+      writeSharedLocalJson("gym_workout_dates", updatedDates);
+      writeSharedLocalJson("gym_completed_dates", updatedCompletedDates);
+      writeSharedLocalJson("gym_week_streak", updatedWeekStreak);
+      getKeyVariants().forEach((k) => {
+        localStorage.setItem(`gym_week_streak_id_${k}`, currentWeekId);
+      });
+
+      setIsTodayCompleted(isRestDay ? false : shouldComplete);
+
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      const activeUid = user?.id || authUserId || userId;
+
+      if (activeUid) {
+        const uidKey = activeUid.toLowerCase();
+
+        // 1. Sinkronkan ke user_home_states (pertahankan data air minum & jadwal yang sudah ada)
+        const { data: existingHome } = await supabase
+          .from("user_home_states")
+          .select("*")
+          .eq("user_id", activeUid)
+          .maybeSingle();
+
+        const cloudDates = Array.isArray(existingHome?.workout_dates)
+          ? existingHome.workout_dates
+          : [];
+        const mergedCloudDates = shouldComplete
+          ? Array.from(new Set([...cloudDates, ...updatedDates])).sort()
+          : cloudDates.filter((d) => d !== todayStr);
+
+        const finalWeekStreak = deriveWeekStreakFromDates(
+          mergedCloudDates,
+          now,
+        );
+
+        writeSharedLocalJson("gym_workout_dates", mergedCloudDates);
+        writeSharedLocalJson("gym_completed_dates", mergedCloudDates);
+        writeSharedLocalJson("gym_week_streak", finalWeekStreak);
+
+        await supabase.from("user_home_states").upsert(
+          {
+            user_id: activeUid,
+            water_intake:
+              typeof existingHome?.water_intake === "number"
+                ? existingHome.water_intake
+                : 0,
+            target_water:
+              typeof existingHome?.target_water === "number"
+                ? existingHome.target_water
+                : 2500,
+            week_streak: finalWeekStreak,
+            week_streak_id: currentWeekId,
+            workout_dates: mergedCloudDates,
+            user_schedule:
+              existingHome?.user_schedule &&
+              typeof existingHome.user_schedule === "object"
+                ? existingHome.user_schedule
+                : userSchedule,
+            is_vip: Boolean(isVip),
+            vip_streak:
+              typeof existingHome?.vip_streak === "number"
+                ? existingHome.vip_streak
+                : 0,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id" },
+        );
+
+        // 2. Pastikan tercatat di workout_progress_logs untuk grafik Progres & Statistik
+        const progressStorageKey = `gym_progress_logs_${uidKey}`;
+        const existingProgressLocal = safeParseJson(
+          localStorage.getItem(progressStorageKey),
+          [],
+        );
+
+        if (shouldComplete) {
+          if (options.fromDailyButton) {
+            const { data: existingTodayLogs } = await supabase
+              .from("workout_progress_logs")
+              .select("id")
+              .eq("user_id", activeUid)
+              .eq("workout_date", todayStr)
+              .limit(1);
+
+            if (!existingTodayLogs || existingTodayLogs.length === 0) {
+              const summaryLog = {
+                id: Date.now(),
+                date: todayStr,
+                category: "Full Body / Sesi Harian",
+                exercise: "Sesi Latihan Harian Selesai",
+                weight: 0,
+                sets: 1,
+                reps: 1,
+                totalVolume: 0,
+                duration: 30,
+              };
+
+              localStorage.setItem(
+                progressStorageKey,
+                JSON.stringify([summaryLog, ...existingProgressLocal]),
+              );
+
+              await supabase.from("workout_progress_logs").insert({
+                user_id: activeUid,
+                workout_date: todayStr,
+                category: summaryLog.category,
+                exercise: summaryLog.exercise,
+                weight: 0,
+                sets: 1,
+                reps: 1,
+                total_volume: 0,
+                duration_minutes: 30,
+              });
+            }
+          }
+
+          // 3. Jalankan Check-Out otomatis & perbarui jam keluar absensi hari ini
+          const nowIso = new Date().toISOString();
+          await updateAttendanceCheckoutAfterWorkout(
+            activeUid,
+            todayStr,
+            nowIso,
+          );
+        } else {
+          // Batalkan ringkasan harian manual jika user membatalkan status selesai hari ini
+          const filteredProgress = existingProgressLocal.filter(
+            (item) =>
+              !(
+                item.date === todayStr &&
+                item.exercise === "Sesi Latihan Harian Selesai"
+              ),
+          );
+          localStorage.setItem(
+            progressStorageKey,
+            JSON.stringify(filteredProgress),
+          );
+
+          await supabase
+            .from("workout_progress_logs")
+            .delete()
+            .eq("user_id", activeUid)
+            .eq("workout_date", todayStr)
+            .eq("exercise", "Sesi Latihan Harian Selesai");
+        }
+
+        await syncTrainingDataToCloud(
+          { week_streak: finalWeekStreak },
+          activeUid,
+        );
+      } else {
+        await syncTrainingDataToCloud({ week_streak: updatedWeekStreak });
+      }
+
+      notifySyncEvents();
+    },
+    [
+      authUserId,
+      userId,
+      accountKey,
+      isRestDay,
+      isVip,
+      userSchedule,
+      writeSharedLocalJson,
+      getKeyVariants,
+      updateAttendanceCheckoutAfterWorkout,
+      syncTrainingDataToCloud,
+    ],
+  );
+
+  // Muat data lokal untuk kunci tertentu (status selesai terkunci per tanggal YYYY-MM-DD)
   const applyLocalTrainingCache = useCallback(
     (keyToRead) => {
+      const todayStr = getLocalDateKey();
       const fav = safeParseJson(
         localStorage.getItem(`gym_favorites_${keyToRead}`),
         {},
@@ -621,16 +986,36 @@ export default function Training({
         localStorage.getItem(`gym_workout_history_${keyToRead}`),
         [],
       );
+      const workoutDates = safeParseJson(
+        localStorage.getItem(`gym_workout_dates_${keyToRead}`),
+        [],
+      );
+      const completedDates = safeParseJson(
+        localStorage.getItem(`gym_completed_dates_${keyToRead}`),
+        [],
+      );
       const streak = safeParseJson(
         localStorage.getItem(`gym_week_streak_${keyToRead}`),
         {},
       );
 
+      const todayCountInHistory = Array.isArray(history)
+        ? history.filter((item) => item.isoDate === todayStr).length
+        : 0;
+
+      const isLockedDoneToday =
+        !isRestDay &&
+        ((Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
+          (Array.isArray(completedDates) &&
+            completedDates.includes(todayStr)) ||
+          todayCountInHistory >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
+          Boolean(streak[todayShortKey]));
+
       setFavorites(fav && typeof fav === "object" ? fav : {});
       setCustomWorkouts(Array.isArray(custom) ? custom : []);
       setUserSchedule(schedule);
       setWorkoutHistory(Array.isArray(history) ? history : []);
-      setIsTodayCompleted(isRestDay ? false : Boolean(streak[todayShortKey]));
+      setIsTodayCompleted(isLockedDoneToday);
 
       return { fav, custom, schedule, history, streak };
     },
@@ -662,28 +1047,60 @@ export default function Training({
       }
 
       const uidKey = uid.toLowerCase();
+      const todayStr = getLocalDateKey();
       setAuthUserId(uid);
 
-      // Muat cache lokal sementara sambil menunggu respon cloud
       const localCache = applyLocalTrainingCache(uidKey);
 
       setIsSyncingCloud(true);
       try {
-        const { data, error } = await supabase
-          .from("user_training_data")
-          .select("*")
-          .eq("user_id", uid)
-          .maybeSingle();
+        const [trainingRes, homeRes, todayProgressRes] = await Promise.all([
+          supabase
+            .from("user_training_data")
+            .select("*")
+            .eq("user_id", uid)
+            .maybeSingle(),
+          supabase
+            .from("user_home_states")
+            .select("workout_dates, week_streak")
+            .eq("user_id", uid)
+            .maybeSingle(),
+          supabase
+            .from("workout_progress_logs")
+            .select("id, exercise")
+            .eq("user_id", uid)
+            .eq("workout_date", todayStr),
+        ]);
 
         if (!isMounted) return;
 
-        if (error) {
-          console.warn("Tabel user_training_data belum siap:", error.message);
-          return;
-        }
+        const data = trainingRes.data;
+        const homeData = homeRes.data;
+        const todayProgressRows = Array.isArray(todayProgressRes.data)
+          ? todayProgressRes.data
+          : [];
+        const cloudTodayProgressCount = todayProgressRows.length;
+        const hasManualSummaryLogToday = todayProgressRows.some(
+          (row) => row.exercise === "Sesi Latihan Harian Selesai",
+        );
+
+        const cloudWorkoutDates = Array.isArray(homeData?.workout_dates)
+          ? homeData.workout_dates
+          : [];
+        const localCompletedDates = safeParseJson(
+          localStorage.getItem(`gym_completed_dates_${uidKey}`),
+          [],
+        );
+        const localWorkoutDates = safeParseJson(
+          localStorage.getItem(`gym_workout_dates_${uidKey}`),
+          [],
+        );
+        const hasSameDayTrainingStreak =
+          Boolean(data?.week_streak?.[todayShortKey]) &&
+          Boolean(data?.updated_at) &&
+          getLocalDateKey(new Date(data.updated_at)) === todayStr;
 
         if (data) {
-          // Jadikan data Supabase sebagai acuan utama agar item yang dihapus tidak muncul kembali
           const finalFav =
             data.favorites && typeof data.favorites === "object"
               ? data.favorites
@@ -695,42 +1112,66 @@ export default function Training({
           const finalHistory = (
             Array.isArray(data.workout_history) ? data.workout_history : []
           ).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
-          const finalStreak =
-            data.week_streak && typeof data.week_streak === "object"
-              ? data.week_streak
-              : {};
+
+          const historyTodayCount = finalHistory.filter(
+            (item) => item.isoDate === todayStr,
+          ).length;
+
+          const isDoneToday =
+            !isRestDay &&
+            (cloudWorkoutDates.includes(todayStr) ||
+              localCompletedDates.includes(todayStr) ||
+              localWorkoutDates.includes(todayStr) ||
+              hasManualSummaryLogToday ||
+              hasSameDayTrainingStreak ||
+              cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
+              historyTodayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD);
+
+          const mergedDates = isDoneToday
+            ? Array.from(
+                new Set([
+                  ...cloudWorkoutDates,
+                  ...localCompletedDates,
+                  ...localWorkoutDates,
+                  todayStr,
+                ]),
+              ).sort()
+            : Array.from(
+                new Set(
+                  [
+                    ...cloudWorkoutDates,
+                    ...localCompletedDates,
+                    ...localWorkoutDates,
+                  ].filter((d) => d !== todayStr),
+                ),
+              ).sort();
+
+          const finalStreak = deriveWeekStreakFromDates(mergedDates);
 
           setFavorites(finalFav);
           setCustomWorkouts(finalCustom);
           setUserSchedule(finalSchedule);
           setWorkoutHistory(finalHistory);
-          setIsTodayCompleted(
-            isRestDay ? false : Boolean(finalStreak[todayShortKey]),
-          );
+          setIsTodayCompleted(isDoneToday);
 
-          localStorage.setItem(
-            `gym_favorites_${uidKey}`,
-            JSON.stringify(finalFav),
-          );
-          localStorage.setItem(
-            `gym_custom_workouts_${uidKey}`,
-            JSON.stringify(finalCustom),
-          );
-          localStorage.setItem(
-            `gym_user_schedule_${uidKey}`,
-            JSON.stringify(finalSchedule),
-          );
-          localStorage.setItem(
-            `gym_workout_history_${uidKey}`,
-            JSON.stringify(finalHistory),
-          );
-          localStorage.setItem(
-            `gym_week_streak_${uidKey}`,
-            JSON.stringify(finalStreak),
-          );
+          writeSharedLocalJson("gym_favorites", finalFav);
+          writeSharedLocalJson("gym_custom_workouts", finalCustom);
+          writeSharedLocalJson("gym_user_schedule", finalSchedule);
+          writeSharedLocalJson("gym_workout_history", finalHistory);
+          writeSharedLocalJson("gym_workout_dates", mergedDates);
+          writeSharedLocalJson("gym_completed_dates", mergedDates);
+          writeSharedLocalJson("gym_week_streak", finalStreak);
           notifySyncEvents();
         } else {
-          // Jika akun baru login & belum ada baris di cloud, buat baris awal di user_training_data
+          const isDoneToday =
+            !isRestDay &&
+            (cloudWorkoutDates.includes(todayStr) ||
+              localCompletedDates.includes(todayStr) ||
+              localWorkoutDates.includes(todayStr) ||
+              hasManualSummaryLogToday ||
+              cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD);
+          setIsTodayCompleted(isDoneToday);
+
           await supabase.from("user_training_data").upsert(
             {
               user_id: uid,
@@ -751,15 +1192,20 @@ export default function Training({
       }
     };
 
-    supabase.auth.getUser().then(({ data }) => {
-      if (!isMounted) return;
-      loadTrainingForUser(data?.user?.id || null);
-    });
+    if (userId) {
+      loadTrainingForUser(userId);
+    } else {
+      supabase.auth.getUser().then(({ data }) => {
+        if (!isMounted) return;
+        loadTrainingForUser(data?.user?.id || null);
+      });
+    }
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (!isMounted) return;
+      if (event === "TOKEN_REFRESHED") return;
       resetTransientUiState();
       if (event === "SIGNED_OUT" || !session?.user?.id) {
         setAuthUserId(null);
@@ -777,28 +1223,41 @@ export default function Training({
       isMounted = false;
       subscription?.unsubscribe();
     };
-  }, [accountKey, todayShortKey, isRestDay, applyLocalTrainingCache]);
+  }, [
+    userId,
+    accountKey,
+    todayShortKey,
+    isRestDay,
+    applyLocalTrainingCache,
+    writeSharedLocalJson,
+  ]);
 
-  // Sinkronkan ulang saat accountKey berubah dari App.jsx
-  useEffect(() => {
-    resetTransientUiState();
-    applyLocalTrainingCache(
-      (authUserId || accountKey || "guest").toLowerCase(),
-    );
-  }, [accountKey, authUserId, applyLocalTrainingCache]);
-
-  // Dengarkan perubahan storage/fokus agar status selesai hari ini tetap sinkron dengan Beranda
+  // Dengarkan perubahan storage/fokus agar status selesai hari ini tetap terkunci per YYYY-MM-DD
   useEffect(() => {
     const syncTodayStatus = () => {
       if (isRestDay) {
         setIsTodayCompleted(false);
         return;
       }
-      const saved = safeParseJson(
+      const todayStr = getLocalDateKey();
+      const workoutDates = safeParseJson(
+        localStorage.getItem(`gym_workout_dates_${storageKey}`),
+        [],
+      );
+      const completedDates = safeParseJson(
+        localStorage.getItem(`gym_completed_dates_${storageKey}`),
+        [],
+      );
+      const streak = safeParseJson(
         localStorage.getItem(`gym_week_streak_${storageKey}`),
         {},
       );
-      setIsTodayCompleted(Boolean(saved[todayShortKey]));
+      setIsTodayCompleted(
+        (Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
+          (Array.isArray(completedDates) &&
+            completedDates.includes(todayStr)) ||
+          Boolean(streak[todayShortKey]),
+      );
     };
     window.addEventListener("storage", syncTodayStatus);
     window.addEventListener("gym_home_sync", syncTodayStatus);
@@ -811,29 +1270,17 @@ export default function Training({
   }, [storageKey, todayShortKey, isRestDay]);
 
   const handleConfirmToggleCompleteToday = async () => {
-    if (isRestDay) return;
-    const nextStatus = !isTodayCompleted;
-    setIsTodayCompleted(nextStatus);
-
-    let updatedStreak = {};
+    if (isRestDay || isUpdatingTodayStatus) return;
+    setIsUpdatingTodayStatus(true);
     try {
-      const saved = safeParseJson(
-        localStorage.getItem(`gym_week_streak_${storageKey}`),
-        {},
-      );
-      saved[todayShortKey] = nextStatus;
-      updatedStreak = saved;
-      localStorage.setItem(
-        `gym_week_streak_${storageKey}`,
-        JSON.stringify(saved),
-      );
-      notifySyncEvents();
-    } catch (e) {
-      console.error("Gagal memperbarui status latihan hari ini", e);
+      const nextStatus = !isTodayCompleted;
+      await completeTodayWorkoutWorkflow(nextStatus, {
+        fromDailyButton: true,
+      });
+      setShowCompleteTodayModal(false);
+    } finally {
+      setIsUpdatingTodayStatus(false);
     }
-
-    setShowCompleteTodayModal(false);
-    await syncTrainingDataToCloud({ week_streak: updatedStreak });
   };
 
   const restPresets = [60, 90, 120, 180];
@@ -917,10 +1364,7 @@ export default function Training({
   const toggleFavorite = (id) => {
     setFavorites((prev) => {
       const updated = { ...prev, [id]: !prev[id] };
-      localStorage.setItem(
-        `gym_favorites_${storageKey}`,
-        JSON.stringify(updated),
-      );
+      writeSharedLocalJson("gym_favorites", updated);
       syncTrainingDataToCloud({ favorites: updated });
       return updated;
     });
@@ -980,50 +1424,111 @@ export default function Training({
   // Set hanya bisa diselesaikan ketika waktu sesi sedang aktif berjalan
   const canCompleteSet = isSessionRunning;
 
-  const handleStartWorkout = (workout, fromScheduleDay = null) => {
-    setSelectedWorkout(workout);
-    setActiveScheduleDay(fromScheduleDay);
-    setWorkoutNote("");
-    setOpenPhasePicker(null);
-    setIsPlayingVideo(false);
-    setVideoError(false);
-    setTimerWarning("");
+  // Verifikasi apakah user sudah melakukan Check-In hari ini sebelum memulai alat latihan
+  const verifyCheckedInToday = useCallback(async () => {
+    const todayStr = getLocalDateKey();
 
-    const mode = getWorkoutMode(workout);
-
-    if (mode === "cardio") {
-      setCardioTime(0);
-      setIsCardioRunning(false);
-      setLockedCalories(null);
-      setWarmupMins(5);
-      setMainMins(20);
-      setCooldownMins(5);
-      setCustomCardioIntensity("sedang");
-
-      if (workout.id === 1) {
-        setSpeedVal(1.0);
-        setInclineVal(2);
-      } else if (workout.id === 2) {
-        setSpeedVal(60);
-        setInclineVal(4);
-      } else if (workout.id === 20) {
-        setTwisterReps(0);
+    // 1. Cek cache lokal absensi terlebih dahulu
+    for (const k of getKeyVariants()) {
+      const cachedAtt = safeParseJson(
+        localStorage.getItem(`gym_attendance_${k}`),
+        [],
+      );
+      if (
+        Array.isArray(cachedAtt) &&
+        cachedAtt.some((item) => item.date === todayStr)
+      ) {
+        return true;
       }
-    } else if (mode === "other") {
-      setSessionTime(0);
-      setIsSessionRunning(false);
-      setOtherRounds(0);
-    } else {
-      setSessionTime(0);
-      setIsSessionRunning(false);
-      setRestTime(defaultRestTime);
-      setIsResting(false);
-      setSetsData([
-        { id: 1, weight: 40, reps: 12, completed: false },
-        { id: 2, weight: 40, reps: 12, completed: false },
-        { id: 3, weight: 40, reps: 12, completed: false },
-        { id: 4, weight: 40, reps: 12, completed: false },
-      ]);
+    }
+
+    // 2. Cek langsung ke database Supabase
+    const activeUid = authUserId || userId;
+    if (activeUid) {
+      const { data: todayRow } = await supabase
+        .from("gym_attendance_logs")
+        .select("id")
+        .eq("user_id", activeUid)
+        .eq("check_in_date", todayStr)
+        .limit(1)
+        .maybeSingle();
+
+      if (todayRow) {
+        return true;
+      }
+    }
+
+    return false;
+  }, [getKeyVariants, authUserId, userId]);
+
+  const handleStartWorkout = async (workout, fromScheduleDay = null) => {
+    if (!workout || startingWorkoutId === workout.id) return;
+    setStartingWorkoutId(workout.id);
+
+    try {
+      const hasCheckedIn = await verifyCheckedInToday();
+      if (!hasCheckedIn) {
+        sessionStorage.setItem(
+          "gym_checkin_required_notice",
+          "Kamu wajib melakukan Check-In QR atau Kode Harian di lokasi gym terlebih dahulu sebelum memulai latihan.",
+        );
+        if (setActiveMenu) {
+          setActiveMenu("Attendance");
+        }
+        return;
+      }
+
+      // Perbarui penanda aktivitas agar batas diam 2 jam tidak memutus sesi aktif
+      getKeyVariants().forEach((k) => {
+        localStorage.setItem(`gym_last_activity_${k}`, String(Date.now()));
+      });
+
+      setSelectedWorkout(workout);
+      setActiveScheduleDay(fromScheduleDay);
+      setWorkoutNote("");
+      setOpenPhasePicker(null);
+      setIsPlayingVideo(false);
+      setVideoError(false);
+      setTimerWarning("");
+
+      const mode = getWorkoutMode(workout);
+
+      if (mode === "cardio") {
+        setCardioTime(0);
+        setIsCardioRunning(false);
+        setLockedCalories(null);
+        setWarmupMins(5);
+        setMainMins(20);
+        setCooldownMins(5);
+        setCustomCardioIntensity("sedang");
+
+        if (workout.id === 1) {
+          setSpeedVal(1.0);
+          setInclineVal(2);
+        } else if (workout.id === 2) {
+          setSpeedVal(60);
+          setInclineVal(4);
+        } else if (workout.id === 20) {
+          setTwisterReps(0);
+        }
+      } else if (mode === "other") {
+        setSessionTime(0);
+        setIsSessionRunning(false);
+        setOtherRounds(0);
+      } else {
+        setSessionTime(0);
+        setIsSessionRunning(false);
+        setRestTime(defaultRestTime);
+        setIsResting(false);
+        setSetsData([
+          { id: 1, weight: 40, reps: 12, completed: false },
+          { id: 2, weight: 40, reps: 12, completed: false },
+          { id: 3, weight: 40, reps: 12, completed: false },
+          { id: 4, weight: 40, reps: 12, completed: false },
+        ]);
+      }
+    } finally {
+      setStartingWorkoutId(null);
     }
   };
 
@@ -1090,10 +1595,7 @@ export default function Training({
 
     const updatedCustom = [newWorkout, ...customWorkouts];
     setCustomWorkouts(updatedCustom);
-    localStorage.setItem(
-      `gym_custom_workouts_${storageKey}`,
-      JSON.stringify(updatedCustom),
-    );
+    writeSharedLocalJson("gym_custom_workouts", updatedCustom);
 
     let nextScheduleForCloud = userSchedule;
 
@@ -1111,10 +1613,7 @@ export default function Training({
       });
       setUserSchedule(nextSchedule);
       nextScheduleForCloud = nextSchedule;
-      localStorage.setItem(
-        `gym_user_schedule_${storageKey}`,
-        JSON.stringify(nextSchedule),
-      );
+      writeSharedLocalJson("gym_user_schedule", nextSchedule);
       setSelectedScheduleDay(customScheduleDays[0]);
       notifySyncEvents();
     }
@@ -1142,10 +1641,7 @@ export default function Training({
 
     const updatedCustom = customWorkouts.filter((w) => w.id !== workoutId);
     setCustomWorkouts(updatedCustom);
-    localStorage.setItem(
-      `gym_custom_workouts_${storageKey}`,
-      JSON.stringify(updatedCustom),
-    );
+    writeSharedLocalJson("gym_custom_workouts", updatedCustom);
 
     const updatedSchedule = createEmptySchedule();
     DAYS_OF_WEEK.forEach((day) => {
@@ -1154,10 +1650,7 @@ export default function Training({
       );
     });
     setUserSchedule(updatedSchedule);
-    localStorage.setItem(
-      `gym_user_schedule_${storageKey}`,
-      JSON.stringify(updatedSchedule),
-    );
+    writeSharedLocalJson("gym_user_schedule", updatedSchedule);
     notifySyncEvents();
 
     syncTrainingDataToCloud({
@@ -1274,10 +1767,7 @@ export default function Training({
         ...prev,
         [day]: updatedDayList,
       };
-      localStorage.setItem(
-        `gym_user_schedule_${storageKey}`,
-        JSON.stringify(updated),
-      );
+      writeSharedLocalJson("gym_user_schedule", updated);
       notifySyncEvents();
       syncTrainingDataToCloud({ user_schedule: updated });
       return updated;
@@ -1298,10 +1788,7 @@ export default function Training({
       [day]: updatedDayList,
     };
     setUserSchedule(updated);
-    localStorage.setItem(
-      `gym_user_schedule_${storageKey}`,
-      JSON.stringify(updated),
-    );
+    writeSharedLocalJson("gym_user_schedule", updated);
     notifySyncEvents();
     syncTrainingDataToCloud({ user_schedule: updated });
   };
@@ -1349,7 +1836,7 @@ export default function Training({
     return { day: targetDay, workout: dayList[0] };
   };
 
-  // INTI PENYIMPANAN SESI ALAT + SINKRON OTOMATIS KE PROGRES & RIWAYAT SUPABASE
+  // INTI PENYIMPANAN SESI ALAT + AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI KE-4, KE-5, KE-6
   const persistCurrentSession = async () => {
     if (!selectedWorkout) return;
 
@@ -1468,13 +1955,10 @@ export default function Training({
     // 1. Simpan ke riwayat lokal & sinkron ke user_training_data Supabase
     const updatedHistory = [recordData, ...workoutHistory];
     setWorkoutHistory(updatedHistory);
-    localStorage.setItem(
-      `gym_workout_history_${storageKey}`,
-      JSON.stringify(updatedHistory),
-    );
+    writeSharedLocalJson("gym_workout_history", updatedHistory);
     await syncTrainingDataToCloud({ workout_history: updatedHistory });
 
-    // 2. Simpan otomatis ke Progres & Statistik (localStorage + Supabase)
+    // 2. Simpan otomatis ke Progres & Statistik (localStorage + Supabase workout_progress_logs)
     const progressLogEntry = {
       id: recordData.id,
       date: isoDate,
@@ -1501,14 +1985,17 @@ export default function Training({
       console.error("Gagal menyimpan cache progres lokal:", e);
     }
 
+    let cloudTodayWorkoutCount = 0;
+
     try {
       const {
         data: { user },
       } = await supabase.auth.getUser();
+      const activeUid = user?.id || authUserId || userId;
 
-      if (user) {
+      if (activeUid) {
         await supabase.from("workout_progress_logs").insert({
-          user_id: user.id,
+          user_id: activeUid,
           workout_date: isoDate,
           category: progressCategory,
           exercise: selectedWorkout.title,
@@ -1518,13 +2005,43 @@ export default function Training({
           total_volume: progressVolume,
           duration_minutes: durationMinutes,
         });
+
+        const { count } = await supabase
+          .from("workout_progress_logs")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", activeUid)
+          .eq("workout_date", isoDate);
+
+        cloudTodayWorkoutCount = count || 0;
       }
     } catch (err) {
       console.error("Gagal sinkronisasi progres ke Supabase:", err);
     }
+
+    // 3. Otomatis tandai latihan hari ini selesai pada alat ke-3 dan perbarui durasi pada alat ke-4, ke-5, ke-6
+    const localTodayWorkoutCount = updatedHistory.filter(
+      (item) => item.isoDate === isoDate,
+    ).length;
+    const totalTodayWorkouts = Math.max(
+      localTodayWorkoutCount,
+      cloudTodayWorkoutCount,
+    );
+
+    if (!isRestDay && totalTodayWorkouts >= AUTO_COMPLETE_WORKOUT_THRESHOLD) {
+      await completeTodayWorkoutWorkflow(true, { fromDailyButton: false });
+      if (totalTodayWorkouts === AUTO_COMPLETE_WORKOUT_THRESHOLD) {
+        setAutoCompleteBanner(
+          `🎉 ${AUTO_COMPLETE_WORKOUT_THRESHOLD} latihan hari ini selesai! Status latihan otomatis ditandai selesai di Beranda & jam keluar absensi gym tercatat. Jika lanjut ke alat berikutnya, durasi akan terus diperbarui.`,
+        );
+      } else {
+        setAutoCompleteBanner(
+          `✓ Latihan ke-${totalTodayWorkouts} hari ini tercatat! Jam keluar & total durasi latihan di absensi otomatis diperbarui.`,
+        );
+      }
+    }
   };
 
-  // SIMPAN & SELESAI LATIHAN (HANYA MENYIMPAN LATIHAN YANG DILAKUKAN & KEMBALI KE KATALOG)
+  // SIMPAN & SELESAI LATIHAN (MENYIMPAN LATIHAN YANG DILAKUKAN & KEMBALI KE KATALOG)
   const handleSaveSession = async () => {
     await persistCurrentSession();
 
@@ -1544,7 +2061,7 @@ export default function Training({
     setIsSavingAndAdvancing(true);
     try {
       await persistCurrentSession();
-      handleStartWorkout(nextItem.workout, nextItem.day);
+      await handleStartWorkout(nextItem.workout, nextItem.day);
     } finally {
       setIsSavingAndAdvancing(false);
     }
@@ -2202,37 +2719,12 @@ export default function Training({
               </div>
             ) : (
               <>
-                <div className="w-full h-72 sm:h-80 rounded-3xl overflow-hidden bg-[#0e382b] relative flex items-center justify-center border border-emerald-950 shadow-md group">
+                <div className="w-full h-72 sm:h-80 rounded-3xl overflow-hidden bg-stone-950 border border-stone-200 shadow-md relative flex items-center justify-center group">
                   {isPlayingVideo ? (
-                    videoError ? (
-                      <div className="p-6 text-center space-y-3 max-w-md z-10">
-                        <span className="inline-block text-[10px] font-black text-amber-300 bg-amber-950/60 border border-amber-700/60 px-3 py-1 rounded-full uppercase tracking-widest">
-                          FILE VIDEO AI BELUM TERSEDIA
-                        </span>
-                        <h4 className="text-base font-serif font-bold text-white">
-                          Letakkan file video di folder public
-                        </h4>
-                        <p className="text-xs text-emerald-100/85 leading-relaxed">
-                          Simpan hasil video AI kamu pada jalur{" "}
-                          <code className="bg-black/40 text-emerald-300 px-2 py-0.5 rounded font-mono">
-                            public{selectedWorkout.videoUrl}
-                          </code>{" "}
-                          agar langsung terputar otomatis di sini.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsPlayingVideo(false);
-                            setVideoError(false);
-                          }}
-                          className="bg-white/90 hover:bg-white text-[#0e382b] text-xs font-bold px-4 py-2 rounded-full transition-all cursor-pointer"
-                        >
-                          Kembali ke Pratinjau
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="w-full h-full relative bg-black">
+                    <div className="w-full h-full relative bg-black flex flex-col items-center justify-center">
+                      {!videoError ? (
                         <video
+                          key={selectedWorkout.videoUrl}
                           src={selectedWorkout.videoUrl}
                           poster={selectedWorkout.image}
                           controls
@@ -2241,90 +2733,98 @@ export default function Training({
                           onError={() => setVideoError(true)}
                           className="w-full h-full object-contain bg-black"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setIsPlayingVideo(false)}
-                          className="absolute top-3 right-3 z-20 bg-black/70 hover:bg-black text-white text-[11px] font-bold px-3 py-1.5 rounded-full backdrop-blur-xs transition-all cursor-pointer"
-                        >
-                          ✕ Tutup Video
-                        </button>
-                      </div>
-                    )
+                      ) : (
+                        <div className="p-6 text-center text-white space-y-2 max-w-md">
+                          <span className="text-2xl">🎬</span>
+                          <p className="text-sm font-bold text-amber-300">
+                            File Video Belum Ditemukan
+                          </p>
+                          <p className="text-xs text-stone-300 leading-relaxed">
+                            Letakkan file video gerakan ke folder{" "}
+                            <code className="bg-stone-800 px-1.5 py-0.5 rounded text-emerald-300">
+                              public{selectedWorkout.videoUrl}
+                            </code>{" "}
+                            agar dapat diputar di sini.
+                          </p>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPlayingVideo(false);
+                          setVideoError(false);
+                        }}
+                        className="absolute top-3 right-3 z-20 bg-black/75 hover:bg-black text-white text-[11px] font-bold px-3 py-1.5 rounded-full border border-white/20 transition-all cursor-pointer"
+                      >
+                        ✕ Tutup Video
+                      </button>
+                    </div>
                   ) : (
                     <>
                       <img
                         src={selectedWorkout.image}
                         alt={selectedWorkout.title}
-                        className="w-full h-full object-cover opacity-35 mix-blend-luminosity scale-105 group-hover:scale-100 transition-transform duration-700"
+                        className="w-full h-full object-cover opacity-90 group-hover:scale-105 transition-transform duration-500"
                       />
-                      <div className="absolute inset-0 bg-gradient-to-t from-[#0e382b] via-[#0e382b]/40 to-transparent" />
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVideoError(false);
-                          setIsPlayingVideo(true);
-                        }}
-                        className="absolute inset-0 m-auto z-10 w-16 h-16 rounded-full bg-white/90 hover:bg-white text-[#0e382b] flex items-center justify-center shadow-xl transition-all transform hover:scale-110 cursor-pointer"
-                      >
-                        <span className="text-2xl ml-1">▶</span>
-                      </button>
-
-                      <span className="absolute bottom-4 left-5 text-[10px] font-black text-emerald-300 uppercase tracking-widest z-10">
-                        [VIDEO DEMO AI]
-                      </span>
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent flex flex-col items-center justify-center p-6 text-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVideoError(false);
+                            setIsPlayingVideo(true);
+                          }}
+                          className="w-16 h-16 rounded-full bg-white/95 hover:bg-emerald-500 text-stone-900 hover:text-white flex items-center justify-center shadow-xl hover:scale-110 transition-all cursor-pointer mb-2"
+                          title="Putar Video Panduan Gerakan AI"
+                        >
+                          <span className="text-2xl ml-1">▶</span>
+                        </button>
+                        <span className="text-white text-xs font-bold tracking-wide bg-black/55 px-3.5 py-1 rounded-full border border-white/15 backdrop-blur-xs">
+                          Putar Video Panduan Gerakan
+                        </span>
+                      </div>
                     </>
                   )}
                 </div>
 
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-                  <div>
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      CARA PAKAI
+                <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest">
+                      LANGKAH EKSEKUSI
                     </span>
-                    <h3 className="text-xl font-serif font-bold text-stone-900">
-                      Langkah demi langkah
-                    </h3>
+                    <h2 className="text-xl font-serif font-bold text-stone-900">
+                      Cara melakukan gerakan
+                    </h2>
                   </div>
 
-                  <div className="space-y-3.5">
+                  <ol className="space-y-4">
                     {(selectedWorkout.steps || []).map((step, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-start space-x-3 text-xs"
-                      >
-                        <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white flex items-center justify-center font-bold text-[11px] shrink-0 mt-0.5">
+                      <li key={idx} className="flex items-start space-x-3.5">
+                        <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
                           {idx + 1}
                         </span>
-                        <p className="text-stone-700 leading-relaxed font-medium pt-0.5">
+                        <p className="text-xs sm:text-sm text-stone-700 leading-relaxed font-medium">
                           {step}
                         </p>
-                      </div>
+                      </li>
                     ))}
-                  </div>
+                  </ol>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-2">
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      HINDARI
+                  <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1.5">
+                    <span className="text-[10px] font-bold text-amber-600 uppercase tracking-widest block">
+                      KESALAHAN UMUM
                     </span>
-                    <h4 className="text-base font-serif font-bold text-stone-900">
-                      Kesalahan umum
-                    </h4>
-                    <p className="text-xs text-stone-600 leading-relaxed">
+                    <p className="text-xs text-stone-600 leading-relaxed font-medium">
                       {selectedWorkout.mistakes}
                     </p>
                   </div>
 
-                  <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-2">
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      KESELAMATAN
+                  <div className="bg-[#EEF4F0] rounded-3xl p-5 border border-emerald-900/10 space-y-1.5">
+                    <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                      TIPS KESELAMATAN
                     </span>
-                    <h4 className="text-base font-serif font-bold text-stone-900">
-                      {isCardio ? "Pasang safety clip" : "Gunakan spotter"}
-                    </h4>
-                    <p className="text-xs text-stone-600 leading-relaxed">
+                    <p className="text-xs text-stone-700 leading-relaxed font-medium">
                       {selectedWorkout.safety}
                     </p>
                   </div>
@@ -2333,392 +2833,419 @@ export default function Training({
             )}
           </div>
 
-          {/* KOLOM KANAN (SESI SESUAI MODE) */}
-          <div className="lg:col-span-5 space-y-6">
+          {/* KOLOM KANAN: PENCATAT SESI */}
+          <div className="lg:col-span-5">
             {isCardio ? (
-              <>
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                        SESI KARDIO
-                      </span>
-                      <h3 className="text-xl font-serif font-bold text-stone-900">
-                        {cardioTime < warmupSeconds
-                          ? "Fase Pemanasan"
-                          : cardioTime < mainSeconds
-                            ? "Fase Inti"
-                            : "Fase Cool down"}
-                      </h3>
-                    </div>
-
-                    <span className="bg-emerald-50 text-[#0e4d35] border border-emerald-200 px-3 py-1 rounded-full text-xs font-bold">
-                      Target {warmupMins + mainMins + cooldownMins} mnt
+              <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-sm space-y-5 sticky top-20">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      PENCATAT SESI KARDIO
                     </span>
+                    <h2 className="text-xl font-serif font-bold text-stone-900">
+                      Timer &amp; fase latihan
+                    </h2>
                   </div>
-
-                  <div className="flex flex-col items-center justify-center my-2">
-                    <div className="relative w-36 h-36 flex items-center justify-center">
-                      <svg
-                        className="w-full h-full transform -rotate-90"
-                        viewBox="0 0 36 36"
-                      >
-                        <path
-                          className="text-stone-100"
-                          strokeWidth="3"
-                          stroke="currentColor"
-                          fill="none"
-                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                        />
-                        <path
-                          className="text-[#0e4d35] transition-all duration-1000 ease-linear"
-                          strokeDasharray={`${Math.min(
-                            100,
-                            totalTargetSeconds > 0
-                              ? (cardioTime / totalTargetSeconds) * 100
-                              : 0,
-                          )}, 100`}
-                          strokeWidth="3"
-                          strokeLinecap="round"
-                          stroke="currentColor"
-                          fill="none"
-                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                        />
-                      </svg>
-                      <div className="absolute text-center flex flex-col items-center">
-                        <span className="text-2xl font-serif font-bold text-stone-900">
-                          {formatTime(cardioTime)}
-                        </span>
-                        <span className="text-[10px] text-stone-400 font-bold">
-                          dari {warmupMins + mainMins + cooldownMins}:00
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        onClick={handleToggleCardio}
-                        className={`py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer ${
-                          isCardioRunning
-                            ? "bg-amber-500 text-white hover:bg-amber-600"
-                            : "bg-[#0e4d35] text-white hover:bg-[#093625]"
-                        }`}
-                      >
-                        {isCardioRunning ? "Jeda (Hitung)" : "Mulai"}
-                      </button>
-
-                      <button
-                        onClick={handleResetCardio}
-                        className="bg-stone-100 hover:bg-stone-200 text-stone-800 text-xs font-bold py-3 rounded-2xl transition-all cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    </div>
-
-                    <div className="space-y-2 pt-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                          PENGATURAN FASE (MENIT)
-                        </span>
-                        <span className="text-[10px] text-stone-400 font-medium">
-                          Klik angka (1–60)
-                        </span>
-                      </div>
-
-                      <div
-                        className={`p-3 rounded-2xl text-xs font-bold transition-all ${
-                          isWarmupDone
-                            ? "bg-emerald-50 border border-emerald-300 text-[#0e4d35]"
-                            : "bg-stone-50 text-stone-700"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center space-x-2">
-                            <span
-                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold ${
-                                isWarmupDone
-                                  ? "bg-[#0e4d35] text-white"
-                                  : "bg-stone-200 text-stone-600"
-                              }`}
-                            >
-                              {isWarmupDone ? "✓" : "1"}
-                            </span>
-                            <span>Pemanasan</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenPhasePicker((prev) =>
-                                prev === "warmup" ? null : "warmup",
-                              )
-                            }
-                            className={`min-w-[46px] px-3 py-1 rounded-xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 ${
-                              openPhasePicker === "warmup"
-                                ? "bg-[#0e4d35] text-white border-[#0e4d35]"
-                                : "bg-white text-stone-900 border-stone-200 hover:border-emerald-600"
-                            }`}
-                          >
-                            <span>{warmupMins}</span>
-                            <span className="text-[9px] opacity-70">
-                              {openPhasePicker === "warmup" ? "▲" : "▼"}
-                            </span>
-                          </button>
-                        </div>
-                        {renderNumberGridPicker(
-                          "warmup",
-                          warmupMins,
-                          setWarmupMins,
-                        )}
-                      </div>
-
-                      <div
-                        className={`p-3 rounded-2xl text-xs font-bold transition-all ${
-                          isMainDone
-                            ? "bg-emerald-50 border border-emerald-300 text-[#0e4d35]"
-                            : "bg-stone-50 text-stone-700"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center space-x-2">
-                            <span
-                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold ${
-                                isMainDone
-                                  ? "bg-[#0e4d35] text-white"
-                                  : "bg-stone-200 text-stone-600"
-                              }`}
-                            >
-                              {isMainDone ? "✓" : "2"}
-                            </span>
-                            <span>Inti</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenPhasePicker((prev) =>
-                                prev === "main" ? null : "main",
-                              )
-                            }
-                            className={`min-w-[46px] px-3 py-1 rounded-xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 ${
-                              openPhasePicker === "main"
-                                ? "bg-[#0e4d35] text-white border-[#0e4d35]"
-                                : "bg-white text-stone-900 border-stone-200 hover:border-emerald-600"
-                            }`}
-                          >
-                            <span>{mainMins}</span>
-                            <span className="text-[9px] opacity-70">
-                              {openPhasePicker === "main" ? "▲" : "▼"}
-                            </span>
-                          </button>
-                        </div>
-                        {renderNumberGridPicker("main", mainMins, setMainMins)}
-                      </div>
-
-                      <div
-                        className={`p-3 rounded-2xl text-xs font-bold transition-all ${
-                          isCooldownDone
-                            ? "bg-emerald-50 border border-emerald-300 text-[#0e4d35]"
-                            : "bg-stone-50 text-stone-700"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center space-x-2">
-                            <span
-                              className={`w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold ${
-                                isCooldownDone
-                                  ? "bg-[#0e4d35] text-white"
-                                  : "bg-stone-200 text-stone-600"
-                              }`}
-                            >
-                              {isCooldownDone ? "✓" : "3"}
-                            </span>
-                            <span>Cool down</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenPhasePicker((prev) =>
-                                prev === "cooldown" ? null : "cooldown",
-                              )
-                            }
-                            className={`min-w-[46px] px-3 py-1 rounded-xl border text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 ${
-                              openPhasePicker === "cooldown"
-                                ? "bg-[#0e4d35] text-white border-[#0e4d35]"
-                                : "bg-white text-stone-900 border-stone-200 hover:border-emerald-600"
-                            }`}
-                          >
-                            <span>{cooldownMins}</span>
-                            <span className="text-[9px] opacity-70">
-                              {openPhasePicker === "cooldown" ? "▲" : "▼"}
-                            </span>
-                          </button>
-                        </div>
-                        {renderNumberGridPicker(
-                          "cooldown",
-                          cooldownMins,
-                          setCooldownMins,
-                        )}
-                      </div>
-                    </div>
+                  <div className="text-right">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      TOTAL TARGET
+                    </span>
+                    <span className="text-sm font-serif font-bold text-stone-900">
+                      {warmupMins + mainMins + cooldownMins} mnt
+                    </span>
                   </div>
                 </div>
 
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
-                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                    PENGATURAN INTENSITAS
-                  </span>
+                <div className="bg-[#EEF4F0] rounded-2xl p-6 text-center space-y-3 border border-emerald-900/10">
+                  <div className="text-5xl font-serif font-bold text-stone-900 tracking-tight tabular-nums">
+                    {formatTime(cardioTime)}
+                  </div>
+                  <div className="text-xs text-stone-600 font-medium">
+                    Target sesi:{" "}
+                    <strong className="text-stone-900">
+                      {warmupMins + mainMins + cooldownMins} mnt
+                    </strong>{" "}
+                    · Perkiraan{" "}
+                    <strong className="text-stone-900">
+                      {displayCalories} kcal
+                    </strong>
+                    {lockedCalories !== null && (
+                      <span className="ml-1.5 text-[10px] font-bold text-[#0e4d35] bg-white px-2 py-0.5 rounded-full">
+                        Terkunci
+                      </span>
+                    )}
+                  </div>
 
-                  {selectedWorkout.id === 1 && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between bg-stone-50 p-3 rounded-2xl border border-stone-200/80">
-                        <span className="text-xs font-bold text-stone-700 uppercase">
-                          Kecepatan (km/jam)
+                  <div className="flex items-center justify-center gap-2.5 pt-1">
+                    <button
+                      onClick={handleToggleCardio}
+                      className={`px-7 py-2.5 rounded-xl font-bold text-xs text-white transition-all shadow-xs cursor-pointer ${
+                        isCardioRunning
+                          ? "bg-amber-600 hover:bg-amber-700"
+                          : "bg-[#0e4d35] hover:bg-[#093624]"
+                      }`}
+                    >
+                      {isCardioRunning
+                        ? "⏸ Jeda"
+                        : cardioTime > 0
+                          ? "▶ Lanjut"
+                          : "▶ Mulai"}
+                    </button>
+                    <button
+                      onClick={handleResetCardio}
+                      className="px-4 py-2.5 rounded-xl font-bold text-xs text-stone-600 bg-white hover:bg-stone-100 border border-stone-200 transition-all cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest">
+                      FASE LATIHAN (KLIK ANGKA UNTUK ATUR)
+                    </span>
+                  </div>
+
+                  {/* FASE 1: PEMANASAN */}
+                  <div
+                    className={`p-3.5 rounded-2xl border transition-all ${
+                      isWarmupDone
+                        ? "bg-emerald-50/80 border-emerald-300"
+                        : "bg-stone-50/70 border-stone-200/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center space-x-3">
+                        <span
+                          className={`w-6 h-6 rounded-full font-bold text-xs flex items-center justify-center shrink-0 transition-colors ${
+                            isWarmupDone
+                              ? "bg-[#0e4d35] text-white"
+                              : "bg-emerald-100 text-[#0e4d35]"
+                          }`}
+                        >
+                          {isWarmupDone ? "✓" : "1"}
                         </span>
-                        <div className="flex items-center space-x-3">
-                          <button
-                            onClick={() =>
-                              setSpeedVal((prev) =>
-                                Math.max(1.0, +(prev - 0.1).toFixed(1)),
-                              )
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
+                        <div>
+                          <h4
+                            className={`text-xs font-bold ${
+                              isWarmupDone ? "text-[#0e4d35]" : "text-stone-900"
+                            }`}
                           >
-                            -
-                          </button>
-                          <span className="text-sm font-bold text-stone-900 w-10 text-center">
-                            {speedVal.toFixed(1)}
-                          </span>
-                          <button
-                            onClick={() =>
-                              setSpeedVal((prev) =>
-                                Math.min(12.0, +(prev + 0.1).toFixed(1)),
-                              )
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            +
-                          </button>
+                            Pemanasan
+                          </h4>
+                          <p className="text-[11px] text-stone-500">
+                            {selectedWorkout.id === 1
+                              ? "Jalan santai 1.0–3.0 km/jam"
+                              : selectedWorkout.id === 2
+                                ? "Kayuhan ringan resistensi rendah"
+                                : "Gerakan ringan bertahap"}
+                          </p>
                         </div>
                       </div>
-
-                      <div className="flex items-center justify-between bg-stone-50 p-3 rounded-2xl border border-stone-200/80">
-                        <span className="text-xs font-bold text-stone-700 uppercase">
-                          Incline (%)
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenPhasePicker(
+                            openPhasePicker === "warmup" ? null : "warmup",
+                          )
+                        }
+                        className="flex items-center space-x-1 bg-white border border-stone-200 hover:border-[#0e4d35] rounded-xl px-2.5 py-1 shadow-2xs transition-colors cursor-pointer"
+                      >
+                        <span className="text-xs font-extrabold text-stone-900">
+                          {warmupMins}
                         </span>
-                        <div className="flex items-center space-x-3">
-                          <button
-                            onClick={() =>
-                              setInclineVal((prev) => Math.max(0, prev - 1))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
+                        <span className="text-[11px] text-stone-500 font-semibold">
+                          mnt
+                        </span>
+                      </button>
+                    </div>
+                    {renderNumberGridPicker(
+                      "warmup",
+                      warmupMins,
+                      setWarmupMins,
+                    )}
+                  </div>
+
+                  {/* FASE 2: INTI */}
+                  <div
+                    className={`p-3.5 rounded-2xl border transition-all ${
+                      isMainDone
+                        ? "bg-emerald-50/80 border-emerald-300"
+                        : "bg-stone-50/70 border-stone-200/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center space-x-3">
+                        <span
+                          className={`w-6 h-6 rounded-full font-bold text-xs flex items-center justify-center shrink-0 transition-colors ${
+                            isMainDone
+                              ? "bg-[#0e4d35] text-white"
+                              : "bg-emerald-100 text-[#0e4d35]"
+                          }`}
+                        >
+                          {isMainDone ? "✓" : "2"}
+                        </span>
+                        <div>
+                          <h4
+                            className={`text-xs font-bold ${
+                              isMainDone ? "text-[#0e4d35]" : "text-stone-900"
+                            }`}
                           >
-                            -
-                          </button>
-                          <span className="text-sm font-bold text-stone-900 w-10 text-center">
-                            {inclineVal}
-                          </span>
-                          <button
-                            onClick={() =>
-                              setInclineVal((prev) => Math.min(15, prev + 1))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            +
-                          </button>
+                            Inti
+                          </h4>
+                          <p className="text-[11px] text-stone-500">
+                            {selectedWorkout.id === 1
+                              ? "Jalan cepat / jogging incline"
+                              : selectedWorkout.id === 2
+                                ? "Interval sedang hingga sprint"
+                                : "Ritme stabil sesuai target"}
+                          </p>
                         </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenPhasePicker(
+                            openPhasePicker === "main" ? null : "main",
+                          )
+                        }
+                        className="flex items-center space-x-1 bg-white border border-stone-200 hover:border-[#0e4d35] rounded-xl px-2.5 py-1 shadow-2xs transition-colors cursor-pointer"
+                      >
+                        <span className="text-xs font-extrabold text-stone-900">
+                          {mainMins}
+                        </span>
+                        <span className="text-[11px] text-stone-500 font-semibold">
+                          mnt
+                        </span>
+                      </button>
+                    </div>
+                    {renderNumberGridPicker("main", mainMins, setMainMins)}
+                  </div>
+
+                  {/* FASE 3: PENDINGINAN */}
+                  <div
+                    className={`p-3.5 rounded-2xl border transition-all ${
+                      isCooldownDone
+                        ? "bg-emerald-50/80 border-emerald-300"
+                        : "bg-stone-50/70 border-stone-200/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center space-x-3">
+                        <span
+                          className={`w-6 h-6 rounded-full font-bold text-xs flex items-center justify-center shrink-0 transition-colors ${
+                            isCooldownDone
+                              ? "bg-[#0e4d35] text-white"
+                              : "bg-emerald-100 text-[#0e4d35]"
+                          }`}
+                        >
+                          {isCooldownDone ? "✓" : "3"}
+                        </span>
+                        <div>
+                          <h4
+                            className={`text-xs font-bold ${
+                              isCooldownDone
+                                ? "text-[#0e4d35]"
+                                : "text-stone-900"
+                            }`}
+                          >
+                            Pendinginan
+                          </h4>
+                          <p className="text-[11px] text-stone-500">
+                            Turunkan ritme bertahap
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenPhasePicker(
+                            openPhasePicker === "cooldown" ? null : "cooldown",
+                          )
+                        }
+                        className="flex items-center space-x-1 bg-white border border-stone-200 hover:border-[#0e4d35] rounded-xl px-2.5 py-1 shadow-2xs transition-colors cursor-pointer"
+                      >
+                        <span className="text-xs font-extrabold text-stone-900">
+                          {cooldownMins}
+                        </span>
+                        <span className="text-[11px] text-stone-500 font-semibold">
+                          mnt
+                        </span>
+                      </button>
+                    </div>
+                    {renderNumberGridPicker(
+                      "cooldown",
+                      cooldownMins,
+                      setCooldownMins,
+                    )}
+                  </div>
+                </div>
+
+                {/* PARAMETER PER ALAT */}
+                {selectedWorkout.id === 1 && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 space-y-2">
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                        KECEPATAN (KM/JAM)
+                      </span>
+                      <div className="flex items-center justify-between">
+                        <button
+                          onClick={() =>
+                            setSpeedVal(
+                              Math.max(
+                                0.5,
+                                Number((speedVal - 0.5).toFixed(1)),
+                              ),
+                            )
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="text-base font-serif font-bold text-stone-900">
+                          {speedVal.toFixed(1)}
+                        </span>
+                        <button
+                          onClick={() =>
+                            setSpeedVal(
+                              Math.min(
+                                20.0,
+                                Number((speedVal + 0.5).toFixed(1)),
+                              ),
+                            )
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          +
+                        </button>
                       </div>
                     </div>
-                  )}
 
-                  {selectedWorkout.id === 2 && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between bg-stone-50 p-3 rounded-2xl border border-stone-200/80">
-                        <span className="text-xs font-bold text-stone-700 uppercase">
-                          Kecepatan (RPM)
+                    <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 space-y-2">
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                        INCLINE (%)
+                      </span>
+                      <div className="flex items-center justify-between">
+                        <button
+                          onClick={() =>
+                            setInclineVal(Math.max(0, inclineVal - 1))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="text-base font-serif font-bold text-stone-900">
+                          {inclineVal}
                         </span>
-                        <div className="flex items-center space-x-3">
-                          <button
-                            onClick={() =>
-                              setSpeedVal((prev) => Math.max(20, prev - 5))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            -
-                          </button>
-                          <span className="text-sm font-bold text-stone-900 w-10 text-center">
-                            {speedVal}
-                          </span>
-                          <button
-                            onClick={() =>
-                              setSpeedVal((prev) => Math.min(150, prev + 5))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            +
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between bg-stone-50 p-3 rounded-2xl border border-stone-200/80">
-                        <span className="text-xs font-bold text-stone-700 uppercase">
-                          Resistensi (Level)
-                        </span>
-                        <div className="flex items-center space-x-3">
-                          <button
-                            onClick={() =>
-                              setInclineVal((prev) => Math.max(1, prev - 1))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            -
-                          </button>
-                          <span className="text-sm font-bold text-stone-900 w-10 text-center">
-                            {inclineVal}
-                          </span>
-                          <button
-                            onClick={() =>
-                              setInclineVal((prev) => Math.min(12, prev + 1))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            +
-                          </button>
-                        </div>
+                        <button
+                          onClick={() =>
+                            setInclineVal(Math.min(15, inclineVal + 1))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          +
+                        </button>
                       </div>
                     </div>
-                  )}
+                  </div>
+                )}
 
-                  {selectedWorkout.id === 20 && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between bg-stone-50 p-3 rounded-2xl border border-stone-200/80">
-                        <span className="text-xs font-bold text-stone-700 uppercase">
-                          Hitungan Putaran
+                {selectedWorkout.id === 2 && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 space-y-2">
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                        RPM KAYUHAN
+                      </span>
+                      <div className="flex items-center justify-between">
+                        <button
+                          onClick={() =>
+                            setSpeedVal(Math.max(20, speedVal - 5))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="text-base font-serif font-bold text-stone-900">
+                          {speedVal}
                         </span>
-                        <div className="flex items-center space-x-3">
-                          <button
-                            onClick={() =>
-                              setTwisterReps((prev) => Math.max(0, prev - 10))
-                            }
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            -
-                          </button>
-                          <span className="text-sm font-bold text-stone-900 w-12 text-center">
-                            {twisterReps}
-                          </span>
-                          <button
-                            onClick={() => setTwisterReps((prev) => prev + 10)}
-                            className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                          >
-                            +
-                          </button>
-                        </div>
+                        <button
+                          onClick={() =>
+                            setSpeedVal(Math.min(140, speedVal + 5))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          +
+                        </button>
                       </div>
                     </div>
-                  )}
 
-                  {selectedWorkout.isCustom && (
+                    <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 space-y-2">
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                        RESISTENSI (LVL)
+                      </span>
+                      <div className="flex items-center justify-between">
+                        <button
+                          onClick={() =>
+                            setInclineVal(Math.max(1, inclineVal - 1))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="text-base font-serif font-bold text-stone-900">
+                          {inclineVal}
+                        </span>
+                        <button
+                          onClick={() =>
+                            setInclineVal(Math.min(20, inclineVal + 1))
+                          }
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {selectedWorkout.id === 20 && (
+                  <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                        REPETISI PUTARAN PINGGANG
+                      </span>
+                      <span className="text-xs font-semibold text-stone-700">
+                        Total putaran dicatat
+                      </span>
+                    </div>
+                    <div className="flex items-center space-x-3">
+                      <button
+                        onClick={() =>
+                          setTwisterReps(Math.max(0, twisterReps - 5))
+                        }
+                        className="w-8 h-8 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="text-lg font-serif font-bold text-stone-900 w-10 text-center">
+                        {twisterReps}
+                      </span>
+                      <button
+                        onClick={() => setTwisterReps(twisterReps + 5)}
+                        className="w-8 h-8 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {selectedWorkout.isCustom && (
+                  <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3.5 space-y-2">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      INTENSITAS KARDIO (UNTUK PERKIRAAN KALORI)
+                    </span>
                     <div className="grid grid-cols-3 gap-2">
                       {[
                         { id: "ringan", label: "Ringan" },
@@ -2729,677 +3256,694 @@ export default function Training({
                           key={lvl.id}
                           type="button"
                           onClick={() => setCustomCardioIntensity(lvl.id)}
-                          className={`py-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                          className={`py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
                             customCardioIntensity === lvl.id
                               ? "bg-[#0e4d35] text-white border-[#0e4d35]"
-                              : "bg-stone-50 hover:bg-stone-100 text-stone-700 border-stone-200"
+                              : "bg-white text-stone-700 border-stone-200 hover:bg-stone-100"
                           }`}
                         >
                           {lvl.label}
                         </button>
                       ))}
                     </div>
-                  )}
+                  </div>
+                )}
 
-                  <div
-                    className={`p-4 rounded-2xl border text-center transition-colors ${
-                      lockedCalories !== null
-                        ? "bg-emerald-50 border-emerald-300"
-                        : "bg-stone-50 border-stone-200/80"
-                    }`}
-                  >
-                    <span
-                      className={`text-3xl font-bold block ${
-                        lockedCalories !== null
-                          ? "text-[#0e4d35]"
-                          : "text-stone-900"
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                    CATATAN SESI
+                  </span>
+                  <input
+                    type="text"
+                    value={workoutNote}
+                    onChange={(e) => setWorkoutNote(e.target.value)}
+                    placeholder="Mis. nafas stabil, tanpa nyeri..."
+                    className="w-full bg-stone-50 border border-stone-200/90 rounded-xl px-3.5 py-2.5 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-emerald-600 focus:bg-white transition-all"
+                  />
+                </div>
+
+                <button
+                  onClick={handleSaveSession}
+                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] text-white transition-all shadow-sm cursor-pointer"
+                >
+                  Simpan &amp; Selesai Latihan
+                </button>
+
+                {renderNextWorkoutFooter()}
+              </div>
+            ) : isOtherMode ? (
+              /* MODE LAINNYA (FLEKSIBEL / MANDIRI) */
+              <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-sm space-y-5 sticky top-20">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      PENCATAT SESI MANDIRI
+                    </span>
+                    <h2 className="text-xl font-serif font-bold text-stone-900">
+                      Timer &amp; catatan bebas
+                    </h2>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      KATEGORI
+                    </span>
+                    <span className="text-xs font-bold text-[#0e4d35]">
+                      {selectedWorkout.category}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-[#EEF4F0] rounded-2xl p-6 text-center space-y-3 border border-emerald-900/10">
+                  <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                    DURASI SESI BERJALAN
+                  </span>
+                  <div className="text-5xl font-serif font-bold text-stone-900 tracking-tight tabular-nums">
+                    {formatTime(sessionTime)}
+                  </div>
+                  <div className="flex items-center justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setIsSessionRunning(!isSessionRunning)}
+                      className={`px-7 py-2.5 rounded-xl font-bold text-xs text-white transition-all shadow-xs cursor-pointer ${
+                        isSessionRunning
+                          ? "bg-amber-600 hover:bg-amber-700"
+                          : "bg-[#0e4d35] hover:bg-[#093624]"
                       }`}
                     >
-                      {displayCalories} kkal
-                    </span>
-                    <span className="text-[10px] text-stone-400 font-bold uppercase block mt-1.5 leading-snug">
-                      {lockedCalories !== null
-                        ? "ESTIMASI AKHIR (HASIL ASLI DAPAT BERVARIASI)"
-                        : "ESTIMASI ALAT (TIDAK 100% AKURAT)"}
-                    </span>
+                      {isSessionRunning
+                        ? "⏸ Jeda"
+                        : sessionTime > 0
+                          ? "▶ Lanjut"
+                          : "▶ Mulai"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionTime(0);
+                        setIsSessionRunning(false);
+                      }}
+                      className="px-4 py-2.5 rounded-xl font-bold text-xs text-stone-600 bg-white hover:bg-stone-100 border border-stone-200 transition-all cursor-pointer"
+                    >
+                      Reset
+                    </button>
                   </div>
-
-                  <div>
-                    <input
-                      type="text"
-                      value={workoutNote}
-                      onChange={(e) => setWorkoutNote(e.target.value)}
-                      placeholder="Catatan: napas terasa ringan, naikkan durasi besok"
-                      className="w-full bg-stone-50 border border-stone-200 rounded-2xl px-4 py-3 text-xs text-stone-800 font-medium focus:outline-none focus:border-emerald-700"
-                    />
-                  </div>
-
-                  {renderNextWorkoutFooter()}
                 </div>
-              </>
-            ) : isOtherMode ? (
-              <>
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                        SESI LATIHAN BEBAS
-                      </span>
-                      <h3 className="text-xl font-serif font-bold text-stone-900">
-                        Timer & Ronde Mandiri
-                      </h3>
-                    </div>
 
-                    <span className="bg-emerald-50 text-[#0e4d35] border border-emerald-200 px-3 py-1 rounded-full text-xs font-bold">
-                      Fleksibel
+                <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-4 flex items-center justify-between">
+                  <div>
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      RONDE / PENGULANGAN (OPSIONAL)
+                    </span>
+                    <span className="text-xs font-semibold text-stone-700">
+                      Jumlah ronde atau set selesai
                     </span>
                   </div>
-
-                  <div className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 text-center space-y-3">
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      DURASI LATIHAN
+                  <div className="flex items-center space-x-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOtherRounds(Math.max(0, otherRounds - 1))
+                      }
+                      className="w-8 h-8 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <span className="text-lg font-serif font-bold text-stone-900 w-8 text-center">
+                      {otherRounds}
                     </span>
-                    <span className="text-4xl font-mono font-bold text-stone-900 block">
+                    <button
+                      type="button"
+                      onClick={() => setOtherRounds(otherRounds + 1)}
+                      className="w-8 h-8 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                    CATATAN LATIHAN
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={workoutNote}
+                    onChange={(e) => setWorkoutNote(e.target.value)}
+                    placeholder="Tulis rincian gerakan, durasi tahan (plank), atau catatan latihanmu..."
+                    className="w-full bg-stone-50 border border-stone-200/90 rounded-xl px-3.5 py-2.5 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-emerald-600 focus:bg-white transition-all resize-none"
+                  />
+                </div>
+
+                <button
+                  onClick={handleSaveSession}
+                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] text-white transition-all shadow-sm cursor-pointer"
+                >
+                  Simpan &amp; Selesai Latihan
+                </button>
+
+                {renderNextWorkoutFooter()}
+              </div>
+            ) : (
+              /* MODE NON-KARDIO (SET, BEBAN & REPS + STOPWATCH SESI + TIMER ISTIRAHAT) */
+              <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-sm space-y-4 sticky top-20">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      PENCATAT SESI
+                    </span>
+                    <h2 className="text-xl font-serif font-bold text-stone-900">
+                      Set, beban &amp; reps
+                    </h2>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      TOTAL VOLUME
+                    </span>
+                    <span className="text-base font-serif font-bold text-stone-900">
+                      {totalVolume.toLocaleString("id-ID")} kg
+                    </span>
+                  </div>
+                </div>
+
+                {/* WAKTU SESI NON-KARDIO */}
+                <div className="bg-[#EEF4F0] rounded-2xl px-4 py-3 border border-emerald-900/10 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                      WAKTU SESI{" "}
+                      {!isSessionRunning && (
+                        <span className="text-amber-700 font-extrabold">
+                          · KLIK MULAI DULU
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-2xl font-serif font-bold text-stone-900 tabular-nums">
                       {formatTime(sessionTime)}
                     </span>
-                    <div className="grid grid-cols-2 gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => setIsSessionRunning(!isSessionRunning)}
-                        className={`py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer ${
-                          isSessionRunning
-                            ? "bg-amber-500 text-white hover:bg-amber-600"
-                            : "bg-[#0e4d35] text-white hover:bg-[#093625]"
-                        }`}
-                      >
-                        {isSessionRunning ? "Jeda" : "Mulai Timer"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSessionTime(0);
-                          setIsSessionRunning(false);
-                        }}
-                        className="bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold py-3 rounded-2xl transition-all cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    </div>
                   </div>
-
-                  <div className="flex items-center justify-between bg-stone-50 p-4 rounded-2xl border border-stone-200/80">
-                    <div>
-                      <span className="text-xs font-bold text-stone-800 block">
-                        Hitungan Ronde / Set (Opsional)
-                      </span>
-                      <span className="text-[10px] text-stone-500">
-                        Catat jumlah putaran atau pengulangan gerakan
-                      </span>
-                    </div>
-                    <div className="flex items-center space-x-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setOtherRounds((prev) => Math.max(0, prev - 1))
-                        }
-                        className="w-8 h-8 rounded-xl bg-white border border-stone-200 text-stone-900 font-bold cursor-pointer hover:bg-stone-100"
-                      >
-                        -
-                      </button>
-                      <span className="text-base font-bold text-stone-900 w-8 text-center">
-                        {otherRounds}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setOtherRounds((prev) => prev + 1)}
-                        className="w-8 h-8 rounded-xl bg-[#0e4d35] text-white font-bold cursor-pointer hover:bg-[#093625]"
-                      >
-                        +
-                      </button>
-                    </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTimerWarning("");
+                        setIsSessionRunning(!isSessionRunning);
+                      }}
+                      className={`px-3.5 py-2 rounded-xl font-bold text-xs text-white transition-all cursor-pointer ${
+                        isSessionRunning
+                          ? "bg-amber-600 hover:bg-amber-700"
+                          : "bg-[#0e4d35] hover:bg-[#093624]"
+                      }`}
+                    >
+                      {isSessionRunning
+                        ? "⏸ Jeda"
+                        : sessionTime > 0
+                          ? "▶ Lanjut"
+                          : "▶ Mulai"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionTime(0);
+                        setIsSessionRunning(false);
+                        setTimerWarning("");
+                      }}
+                      className="px-3 py-2 rounded-xl font-bold text-xs text-stone-600 bg-white hover:bg-stone-100 border border-stone-200 transition-all cursor-pointer"
+                    >
+                      Reset
+                    </button>
                   </div>
                 </div>
 
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
-                  <div>
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      CATATAN LATIHAN
-                    </span>
-                    <input
-                      type="text"
-                      value={workoutNote}
-                      onChange={(e) => setWorkoutNote(e.target.value)}
-                      placeholder="Contoh: plank 3 × 60 detik, core terasa kencang"
-                      className="w-full bg-stone-50 border border-stone-200 rounded-2xl px-4 py-3 text-xs text-stone-800 font-medium focus:outline-none focus:border-emerald-700 mt-2"
-                    />
+                {/* PESAN PERINGATAN JIKA USER MENCOBA CENTANG SET SAAT WAKTU BELUM MULAI / DIJEDA */}
+                {timerWarning && (
+                  <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-3.5 py-2.5 text-[11px] font-bold flex items-center justify-between gap-2">
+                    <span>⚠️ {timerWarning}</span>
+                    <button
+                      type="button"
+                      onClick={() => setTimerWarning("")}
+                      className="text-amber-700 hover:text-amber-950 font-black cursor-pointer"
+                    >
+                      ✕
+                    </button>
                   </div>
+                )}
 
-                  {renderNextWorkoutFooter()}
+                <div className="flex items-center justify-between text-xs pt-0.5">
+                  <span className="font-bold text-stone-600">
+                    {completedSetsCount} / {setsData.length} set selesai
+                  </span>
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={handleApplyWeightToAllSets}
+                      title="Samakan semua set dengan berat Set 1"
+                      className="text-[11px] font-bold text-stone-600 hover:text-[#0e4d35] bg-stone-100 hover:bg-emerald-50 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Samakan beban
+                    </button>
+                    <button
+                      onClick={handleRemoveSet}
+                      disabled={setsData.length <= 1}
+                      className="text-stone-400 hover:text-stone-700 font-bold disabled:opacity-30 cursor-pointer"
+                    >
+                      - Set
+                    </button>
+                    <button
+                      onClick={handleAddSet}
+                      className="text-[#0e4d35] hover:underline font-bold cursor-pointer"
+                    >
+                      + Tambah set
+                    </button>
+                  </div>
                 </div>
-              </>
-            ) : (
-              <>
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                        SESI LATIHAN
-                      </span>
-                      <h3 className="text-xl font-serif font-bold text-stone-900">
-                        {allSetsCompleted
-                          ? `Semua set selesai (${setsData.length}/${setsData.length})`
-                          : `Set ${activeSetNumber} dari ${setsData.length}`}
-                      </h3>
-                    </div>
 
-                    <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
-                      <div className="bg-emerald-50 text-[#0e4d35] border border-emerald-200 px-3 py-1 rounded-full font-mono text-xs font-bold">
-                        {formatTime(sessionTime)}
-                      </div>
+                <div className="grid grid-cols-12 text-[10px] font-bold text-stone-400 uppercase tracking-wider px-2">
+                  <div className="col-span-2">SET</div>
+                  <div className="col-span-4 text-center">BEBAN (KG)</div>
+                  <div className="col-span-4 text-center">REPS</div>
+                  <div className="col-span-2 text-right">SELESAI</div>
+                </div>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextRunning = !isSessionRunning;
-                          setIsSessionRunning(nextRunning);
-                          if (nextRunning) setTimerWarning("");
-                        }}
-                        className={`text-[11px] font-bold px-3 py-1 rounded-full border transition-all cursor-pointer ${
-                          isSessionRunning
-                            ? "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
-                            : timerWarning
-                              ? "bg-[#0e4d35] text-white border-[#0e4d35] ring-2 ring-amber-400 animate-pulse"
-                              : "bg-[#0e4d35] text-white border-[#0e4d35] hover:bg-[#093625]"
-                        }`}
-                      >
-                        {isSessionRunning ? "Berhenti" : "Mulai"}
-                      </button>
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
+                  {setsData.map((set, index) => {
+                    const isActiveSet =
+                      !allSetsCompleted && index === firstUncompletedIndex;
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSessionTime(0);
-                          setIsSessionRunning(false);
-                        }}
-                        className="text-[11px] font-bold px-3 py-1 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 border border-stone-200 transition-all cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-50 px-3.5 py-2.5 rounded-2xl border border-stone-200/70">
-                    <div className="flex items-center space-x-1.5 text-[11px] font-semibold text-stone-600">
-                      <span>📌</span>
-                      <span>
-                        Sesi terakhir:{" "}
-                        <strong className="text-stone-900">
-                          {lastSessionHint || "Belum ada riwayat"}
-                        </strong>
-                      </span>
-                    </div>
-
-                    {setsData.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={handleApplyWeightToAllSets}
-                        className="text-[11px] font-bold text-[#0e4d35] bg-emerald-100/80 hover:bg-emerald-200/80 px-2.5 py-1 rounded-lg transition-all cursor-pointer"
-                      >
-                        Samakan beban Set 1 ({setsData[0]?.weight || 0} kg)
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-12 text-[10px] font-bold text-stone-400 uppercase tracking-wider text-center px-2">
-                      <span className="col-span-2 text-left">SET</span>
-                      <span className="col-span-5">BEBAN (KG)</span>
-                      <span className="col-span-3">REPS</span>
-                      <span className="col-span-2">✓</span>
-                    </div>
-
-                    {setsData.map((s, idx) => (
+                    return (
                       <div
-                        key={s.id}
-                        className={`grid grid-cols-12 items-center text-center p-2 rounded-2xl transition-all ${
-                          !allSetsCompleted && activeSetNumber === s.id
-                            ? "bg-emerald-50/60 ring-1 ring-emerald-200"
-                            : s.completed
-                              ? "bg-emerald-50/30"
-                              : "bg-stone-50"
+                        key={set.id}
+                        className={`grid grid-cols-12 items-center p-2.5 rounded-2xl border transition-all ${
+                          set.completed
+                            ? "bg-emerald-50/70 border-emerald-200/80"
+                            : isActiveSet
+                              ? "bg-[#F3F8F5] border-emerald-700/40 shadow-2xs"
+                              : "bg-stone-50/60 border-stone-200/70"
                         }`}
                       >
-                        <span className="col-span-2 text-left text-xs font-bold text-stone-800 pl-2">
-                          {s.id}
-                        </span>
-                        <div className="col-span-5 px-1">
-                          <input
-                            type="number"
-                            value={s.weight}
-                            onChange={(e) => {
-                              const updated = [...setsData];
-                              updated[idx].weight = Number(e.target.value);
-                              setSetsData(updated);
-                            }}
-                            className="w-full bg-white border border-stone-200 rounded-xl py-1.5 text-center text-xs font-bold text-stone-800 focus:outline-none focus:border-emerald-700"
-                          />
+                        <div className="col-span-2 flex items-center space-x-1">
+                          <span
+                            className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
+                              set.completed
+                                ? "bg-[#0e4d35] text-white"
+                                : isActiveSet
+                                  ? "bg-[#0e4d35] text-white"
+                                  : "bg-stone-200/70 text-stone-600"
+                            }`}
+                          >
+                            {set.id}
+                          </span>
+                          {isActiveSet && (
+                            <span className="text-[9px] font-bold text-[#0e4d35] hidden sm:inline">
+                              aktif
+                            </span>
+                          )}
                         </div>
-                        <div className="col-span-3 px-1">
-                          <input
-                            type="number"
-                            value={s.reps}
-                            onChange={(e) => {
-                              const updated = [...setsData];
-                              updated[idx].reps = Number(e.target.value);
-                              setSetsData(updated);
-                            }}
-                            className="w-full bg-white border border-stone-200 rounded-xl py-1.5 text-center text-xs font-bold text-stone-800 focus:outline-none focus:border-emerald-700"
-                          />
-                        </div>
-                        <div className="col-span-2 flex justify-center">
+
+                        <div className="col-span-4 flex items-center justify-center space-x-1">
                           <button
-                            type="button"
-                            onClick={() => handleToggleSet(idx)}
+                            onClick={() => {
+                              const u = [...setsData];
+                              u[index].weight = Math.max(
+                                0,
+                                u[index].weight - 5,
+                              );
+                              setSetsData(u);
+                            }}
+                            className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={set.weight === 0 ? "" : set.weight}
+                            placeholder="0"
+                            onChange={(e) => {
+                              const u = [...setsData];
+                              const rawVal = e.target.value;
+                              u[index].weight =
+                                rawVal === "" ? 0 : Math.max(0, Number(rawVal));
+                              setSetsData(u);
+                            }}
+                            className="w-12 text-center text-xs font-extrabold text-stone-900 bg-white border border-stone-200 rounded-lg py-1 focus:outline-none focus:border-[#0e4d35] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <button
+                            onClick={() => {
+                              const u = [...setsData];
+                              u[index].weight += 5;
+                              setSetsData(u);
+                            }}
+                            className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+
+                        <div className="col-span-4 flex items-center justify-center space-x-1">
+                          <button
+                            onClick={() => {
+                              const u = [...setsData];
+                              u[index].reps = Math.max(1, u[index].reps - 1);
+                              setSetsData(u);
+                            }}
+                            className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <input
+                            type="number"
+                            min="1"
+                            value={set.reps === 0 ? "" : set.reps}
+                            placeholder="1"
+                            onChange={(e) => {
+                              const u = [...setsData];
+                              const rawVal = e.target.value;
+                              u[index].reps =
+                                rawVal === ""
+                                  ? 1
+                                  : Math.max(1, Math.floor(Number(rawVal)));
+                              setSetsData(u);
+                            }}
+                            className="w-10 text-center text-xs font-extrabold text-stone-900 bg-white border border-stone-200 rounded-lg py-1 focus:outline-none focus:border-[#0e4d35] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <button
+                            onClick={() => {
+                              const u = [...setsData];
+                              u[index].reps += 1;
+                              setSetsData(u);
+                            }}
+                            className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+
+                        <div className="col-span-2 flex justify-end">
+                          <button
+                            onClick={() => handleToggleSet(index)}
                             title={
-                              !s.completed && !canCompleteSet
-                                ? "Waktu harus dalam keadaan berjalan (Mulai) untuk menyelesaikan set"
-                                : "Tandai set selesai"
-                            }
-                            className={`w-7 h-7 rounded-xl flex items-center justify-center text-xs font-bold transition-all ${
-                              s.completed
-                                ? "bg-[#0e4d35] text-white shadow-xs cursor-pointer"
+                              set.completed
+                                ? "Batalkan centang set"
                                 : !canCompleteSet
-                                  ? "bg-stone-100 border border-stone-200 text-transparent cursor-not-allowed opacity-65"
-                                  : "bg-white border border-stone-300 text-transparent hover:border-emerald-700 cursor-pointer"
+                                  ? "Klik Mulai pada Waktu Sesi terlebih dahulu"
+                                  : "Tandai set selesai"
+                            }
+                            className={`w-7 h-7 rounded-xl border flex items-center justify-center text-xs font-bold transition-all ${
+                              set.completed
+                                ? "bg-[#0e4d35] border-[#0e4d35] text-white cursor-pointer"
+                                : canCompleteSet
+                                  ? "bg-white border-stone-300 text-transparent hover:border-emerald-600 cursor-pointer"
+                                  : "bg-stone-100 border-stone-200 text-stone-300 cursor-not-allowed"
                             }`}
                           >
                             ✓
                           </button>
                         </div>
                       </div>
-                    ))}
-                  </div>
-
-                  {timerWarning && (
-                    <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <p className="text-[11px] font-semibold text-amber-900 leading-snug">
-                        ⏱️ {timerWarning}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsSessionRunning(true);
-                          setTimerWarning("");
-                        }}
-                        className="bg-[#0e4d35] hover:bg-[#093625] text-white text-[11px] font-bold px-3 py-1.5 rounded-xl transition-all cursor-pointer shrink-0"
-                      >
-                        ▶ Mulai Waktu Sekarang
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="space-y-2 pt-1">
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={handleAddSet}
-                        className="w-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-2xl transition-colors cursor-pointer"
-                      >
-                        + Tambah set
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleRemoveSet}
-                        disabled={setsData.length <= 1}
-                        className={`w-full font-bold text-xs py-3 rounded-2xl transition-colors cursor-pointer ${
-                          setsData.length <= 1
-                            ? "bg-stone-100 text-stone-300 cursor-not-allowed"
-                            : "bg-red-50 hover:bg-red-100 text-red-700 border border-red-200/60"
-                        }`}
-                      >
-                        - Hapus set
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handleCompleteCurrentSet}
-                      disabled={allSetsCompleted}
-                      className={`w-full font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all ${
-                        allSetsCompleted
-                          ? "bg-emerald-100 text-[#0e4d35] border border-emerald-300 cursor-default"
-                          : !canCompleteSet
-                            ? "bg-stone-200 hover:bg-stone-300 text-stone-600 cursor-pointer"
-                            : "bg-[#0e4d35] hover:bg-[#093625] text-white cursor-pointer"
-                      }`}
-                    >
-                      {allSetsCompleted
-                        ? "✓ Semua set selesai"
-                        : !canCompleteSet
-                          ? sessionTime > 0
-                            ? `⏸️ Waktu dijeda · Klik Mulai untuk selesaikan set ${activeSetNumber}`
-                            : `⏱️ Mulai waktu dulu · Selesaikan set ${activeSetNumber}`
-                          : `Selesaikan set ${activeSetNumber}`}
-                    </button>
-                  </div>
+                    );
+                  })}
                 </div>
 
-                {/* TIMER ISTIRAHAT DENGAN PRESET DURASI */}
-                <div className="bg-[#E6F0EC]/60 rounded-3xl p-6 border border-emerald-200/60 shadow-xs flex flex-col items-center justify-center space-y-4 text-center">
-                  <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest">
-                    TIMER ISTIRAHAT
-                  </span>
-
-                  <div className="relative w-28 h-28 flex items-center justify-center">
-                    <svg
-                      className="w-full h-full transform -rotate-90"
-                      viewBox="0 0 36 36"
-                    >
-                      <path
-                        className="text-stone-200"
-                        strokeWidth="3"
-                        stroke="currentColor"
-                        fill="none"
-                        d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                      />
-                      <path
-                        className="text-[#0e4d35] transition-all duration-1000 ease-linear"
-                        strokeDasharray={`${Math.min(
-                          100,
-                          (restTime / maxRestCircle) * 100,
-                        )}, 100`}
-                        strokeWidth="3"
-                        strokeLinecap="round"
-                        stroke="currentColor"
-                        fill="none"
-                        d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                      />
-                    </svg>
-                    <span className="absolute text-xl font-serif font-bold text-stone-900">
-                      {formatTime(restTime)}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-4 gap-1.5 w-full">
-                    {restPresets.map((sec) => (
-                      <button
-                        key={sec}
-                        type="button"
-                        onClick={() => {
-                          setDefaultRestTime(sec);
-                          setRestTime(sec);
-                          setIsResting(true);
-                        }}
-                        className={`py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
-                          defaultRestTime === sec
-                            ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-2xs"
-                            : "bg-white/90 hover:bg-white text-stone-700 border-emerald-200/80"
-                        }`}
-                      >
-                        {sec} dtk
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="space-y-2 w-full">
-                    <div className="grid grid-cols-2 gap-2 w-full">
-                      <button
-                        onClick={() =>
-                          setRestTime((prev) => Math.max(0, prev - 15))
-                        }
-                        className="bg-white hover:bg-stone-50 text-stone-800 text-xs font-bold py-2.5 rounded-xl border border-stone-200 transition-all cursor-pointer"
-                      >
-                        - 15 detik
-                      </button>
-                      <button
-                        onClick={() => {
-                          setRestTime((prev) => prev + 15);
-                          setIsResting(true);
-                        }}
-                        className="bg-white hover:bg-stone-50 text-stone-800 text-xs font-bold py-2.5 rounded-xl border border-stone-200 transition-all cursor-pointer"
-                      >
-                        + 15 detik
-                      </button>
+                {/* TIMER ISTIRAHAT */}
+                <div className="bg-[#EEF4F0] rounded-2xl p-4 space-y-2.5 border border-emerald-900/10">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center space-x-3">
+                      <div className="relative w-11 h-11 flex items-center justify-center shrink-0">
+                        <svg
+                          className="w-11 h-11 -rotate-90"
+                          viewBox="0 0 36 36"
+                        >
+                          <circle
+                            cx="18"
+                            cy="18"
+                            r="15"
+                            fill="none"
+                            stroke="#d1e2d9"
+                            strokeWidth="3"
+                          />
+                          <circle
+                            cx="18"
+                            cy="18"
+                            r="15"
+                            fill="none"
+                            stroke="#0e4d35"
+                            strokeWidth="3"
+                            strokeDasharray={`${(restTime / maxRestCircle) * 94.2} 94.2`}
+                          />
+                        </svg>
+                        <span className="absolute text-[9px] font-extrabold text-[#0e4d35]">
+                          {formatTime(restTime)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                          ISTIRAHAT ANTAR SET
+                        </span>
+                        <p className="text-[11px] font-medium text-stone-600">
+                          {isResting
+                            ? "Berjalan otomatis..."
+                            : "Otomatis saat set selesai"}
+                        </p>
+                      </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 w-full">
+                    <div className="flex items-center space-x-1">
                       <button
                         onClick={() => {
-                          setRestTime(0);
-                          setIsResting(false);
+                          setIsResting(true);
+                          setRestTime((prev) => prev + 30);
                         }}
-                        className="bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold py-2.5 rounded-xl border border-red-200/60 transition-all cursor-pointer"
+                        className="px-2 py-1.5 rounded-lg bg-white border border-stone-200 text-[10px] font-bold text-stone-700 hover:bg-stone-50 cursor-pointer"
                       >
-                        Lewati
+                        +30d
+                      </button>
+                      <button
+                        onClick={() => setIsResting(!isResting)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0e4d35] text-white text-[10px] font-bold hover:bg-[#093624] cursor-pointer"
+                      >
+                        {isResting ? "Jeda" : "Mulai"}
                       </button>
                       <button
                         onClick={() => {
+                          setIsResting(false);
                           setRestTime(defaultRestTime);
-                          setIsResting(true);
                         }}
-                        className="bg-white hover:bg-stone-50 text-stone-800 text-xs font-bold py-2.5 rounded-xl border border-stone-200 transition-all cursor-pointer"
+                        className="px-2 py-1.5 rounded-lg bg-white border border-stone-200 text-[10px] font-bold text-stone-600 hover:bg-stone-50 cursor-pointer"
                       >
                         Reset
                       </button>
                     </div>
                   </div>
-                </div>
 
-                <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
-                  <div>
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      CATATAN
+                  <div className="flex items-center justify-between pt-2 border-t border-emerald-900/10">
+                    <span className="text-[10px] font-bold text-stone-500">
+                      Durasi default:
                     </span>
-                    <input
-                      type="text"
-                      value={workoutNote}
-                      onChange={(e) => setWorkoutNote(e.target.value)}
-                      placeholder="Contoh: beban terasa ringan, naik 2,5 kg minggu depan"
-                      className="w-full bg-stone-50 border border-stone-200 rounded-2xl px-4 py-3 text-xs text-stone-800 font-medium focus:outline-none focus:border-emerald-700 mt-2"
-                    />
+                    <div className="flex items-center space-x-1">
+                      {restPresets.map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => {
+                            setDefaultRestTime(sec);
+                            if (!isResting) setRestTime(sec);
+                          }}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                            defaultRestTime === sec
+                              ? "bg-[#0e4d35] text-white"
+                              : "bg-white text-stone-600 border border-stone-200 hover:bg-stone-100"
+                          }`}
+                        >
+                          {sec >= 60 && sec % 60 === 0
+                            ? `${sec / 60}m`
+                            : `${sec}d`}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-
-                  {renderNextWorkoutFooter()}
                 </div>
-              </>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest">
+                      CATATAN SET
+                    </span>
+                    {lastSessionHint && (
+                      <span className="text-[10px] font-medium text-stone-400">
+                        Sesi terakhir: {lastSessionHint}
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={workoutNote}
+                    onChange={(e) => setWorkoutNote(e.target.value)}
+                    placeholder="Mis. bahu nyaman, siap naik 5 kg..."
+                    className="w-full bg-stone-50 border border-stone-200/90 rounded-xl px-3.5 py-2 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-emerald-600 focus:bg-white transition-all"
+                  />
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <button
+                    onClick={handleCompleteCurrentSet}
+                    disabled={allSetsCompleted}
+                    className={`w-full py-3 rounded-2xl font-bold text-xs transition-all shadow-xs ${
+                      allSetsCompleted
+                        ? "bg-stone-200 text-stone-500 cursor-not-allowed"
+                        : !canCompleteSet
+                          ? "bg-stone-200 text-stone-600 hover:bg-amber-100 hover:text-amber-900 cursor-pointer"
+                          : "bg-[#0e4d35] hover:bg-[#093624] text-white cursor-pointer"
+                    }`}
+                  >
+                    {allSetsCompleted
+                      ? "✓ Semua Set Selesai"
+                      : !canCompleteSet
+                        ? `▶ Mulai Waktu Sesi Dulu (Set ${activeSetNumber}/${setsData.length})`
+                        : `✓ Selesaikan Set ${activeSetNumber} dari ${setsData.length}`}
+                  </button>
+
+                  <button
+                    onClick={handleSaveSession}
+                    className="w-full py-3 rounded-2xl font-bold text-xs bg-white hover:bg-emerald-50 text-[#0e4d35] border-2 border-[#0e4d35] transition-all cursor-pointer"
+                  >
+                    Simpan &amp; Selesai Latihan
+                  </button>
+                </div>
+
+                {renderNextWorkoutFooter()}
+              </div>
             )}
-          </div>
-        </div>
-
-        {/* BANNER RANGKUMAN SESI (HANYA MENYIMPAN LATIHAN YANG DILAKUKAN) */}
-        <div className="bg-[#0e382b] text-white rounded-3xl p-6 border border-emerald-950 flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-xl">
-          <div className="space-y-1">
-            <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest block">
-              RANGKUMAN SESI
-            </span>
-            <h3 className="text-2xl font-serif font-bold text-white tracking-tight">
-              Selesai latihan? Lihat hasilmu.
-            </h3>
-            <p className="text-xs text-stone-300">
-              {isCardio
-                ? "Durasi dan perkiraan kalori terbakar tercatat otomatis ke Progres & Statistik."
-                : isOtherMode
-                  ? "Durasi sesi dan jumlah ronde mandiri tercatat otomatis ke Progres & Statistik."
-                  : "Beban angkatan, volume, dan durasi tercatat otomatis ke Progres & Statistik."}
-            </p>
-          </div>
-
-          <div className="flex flex-col sm:flex-row items-center gap-4">
-            <div className="grid grid-cols-2 gap-2 shrink-0">
-              {isCardio ? (
-                <>
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-white block">
-                      {formatTime(cardioTime)}
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Durasi
-                    </span>
-                  </div>
-
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-amber-400 block">
-                      {displayCalories} kkal
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Perkiraan
-                    </span>
-                  </div>
-                </>
-              ) : isOtherMode ? (
-                <>
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-white block">
-                      {formatTime(sessionTime)}
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Durasi
-                    </span>
-                  </div>
-
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-emerald-300 block">
-                      {otherRounds > 0 ? `${otherRounds} ronde` : "Bebas"}
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Target
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-white block">
-                      {totalVolume > 0 ? totalVolume.toLocaleString() : "0"} kg
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Total volume
-                    </span>
-                  </div>
-
-                  <div className="bg-emerald-950/80 border border-emerald-800/60 p-3 rounded-2xl text-center min-w-[90px]">
-                    <span className="text-base font-bold text-emerald-300 block">
-                      {completedSetsCount}/{setsData.length} set
-                    </span>
-                    <span className="text-[9px] text-emerald-300 font-medium block">
-                      Selesai
-                    </span>
-                  </div>
-                </>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={handleSaveSession}
-              className="w-full sm:w-auto bg-[#D4AF37] hover:bg-[#c29f30] text-stone-950 font-bold text-xs px-5 py-3.5 rounded-2xl shadow-md transition-all cursor-pointer whitespace-nowrap"
-            >
-              Simpan & Selesai Latihan
-            </button>
           </div>
         </div>
       </div>
     );
   }
 
-  // ==================== TAMPILAN KATALOG ALAT & LATIHAN ====================
+  // ==================== TAMPILAN KATALOG LATIHAN UTAMA ====================
   return (
-    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
+    <div className="space-y-6 font-sans text-stone-900 pb-12">
+      {/* NOTIFIKASI AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI */}
+      {autoCompleteBanner && (
+        <div className="bg-[#0e4d35] text-white rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-sm">
+          <span>{autoCompleteBanner}</span>
+          <button
+            type="button"
+            onClick={() => setAutoCompleteBanner("")}
+            className="text-white/80 hover:text-white font-black cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* HEADER UTAMA + TOMBOL JADWAL SAYA & RIWAYAT */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center space-x-2">
-            <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-              KATALOG PERALATAN & PROGRAM GYM
+            <span className="text-[10px] font-black text-emerald-700 uppercase tracking-widest">
+              KATALOG LATIHAN
             </span>
-            {authUserId && (
-              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                {isSyncingCloud ? "Menyinkronkan..." : "☁️ Tersinkron"}
+            {isSyncingCloud && (
+              <span className="text-[10px] font-bold text-stone-400">
+                • Menyinkronkan...
               </span>
             )}
           </div>
-          <h1 className="text-3xl sm:text-4xl font-serif font-medium text-stone-900 tracking-tight">
-            Katalog alat &{" "}
-            <span className="italic font-serif text-emerald-800">
-              latihan cerdas.
-            </span>
+          <h1 className="text-3xl sm:text-4xl font-serif font-bold text-stone-900 tracking-tight">
+            Semua <span className="italic font-serif text-[#0e4d35]">alat</span>{" "}
+            gym.
           </h1>
-          <p className="text-xs text-stone-500 font-medium">
-            Pilih alat tersedia atau tambahkan variasi gerakan & latihan lainnya
-            secara mandiri.
+          <p className="text-xs text-stone-500 max-w-lg">
+            Semua panduan alat dan latihan tersedia gratis untuk mendukung
+            progres kebugaranmu.
           </p>
         </div>
 
-        <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+          {/* TOMBOL SELESAIKAN LATIHAN HARI INI (TERKUNCI PER TANGGAL YYYY-MM-DD) */}
           <button
             type="button"
-            onClick={openCustomExerciseModal}
-            className="bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold px-4 py-2.5 rounded-full shadow-2xs transition-all shrink-0 cursor-pointer flex items-center space-x-1"
+            disabled={isRestDay || isUpdatingTodayStatus}
+            onClick={() => !isRestDay && setShowCompleteTodayModal(true)}
+            className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center space-x-2 border ${
+              isRestDay
+                ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed"
+                : isTodayCompleted
+                  ? "bg-emerald-50 text-[#0e4d35] border-emerald-300 hover:bg-emerald-100 cursor-pointer shadow-2xs"
+                  : "bg-[#0e4d35] hover:bg-[#093624] text-white border-[#0e4d35] cursor-pointer shadow-xs"
+            }`}
           >
-            <span>+</span>
-            <span>Latihan Lainnya</span>
+            <span>
+              {isRestDay
+                ? "Hari Istirahat (Minggu)"
+                : isTodayCompleted
+                  ? "✓ Latihan Hari Ini Selesai"
+                  : "Selesaikan Latihan Hari Ini"}
+            </span>
           </button>
 
           <button
             onClick={() => setShowScheduleModal(true)}
-            className="bg-emerald-50 hover:bg-emerald-100 text-[#0e4d35] border border-emerald-200 text-xs font-bold px-4 py-2.5 rounded-full shadow-2xs transition-all shrink-0 cursor-pointer flex items-center space-x-1"
+            className="bg-white hover:bg-stone-50 border border-stone-200/90 text-stone-800 px-4 py-2.5 rounded-2xl text-xs font-bold shadow-2xs transition-all flex items-center space-x-2 cursor-pointer"
           >
-            <span>📅</span>
-            <span>Jadwal Saya ({totalScheduledCount})</span>
+            <span>Jadwal Saya</span>
+            <span className="bg-emerald-100 text-[#0e4d35] px-2 py-0.5 rounded-full font-extrabold text-[11px]">
+              {totalScheduledCount}
+            </span>
           </button>
 
           <button
             onClick={() => setShowHistoryModal(true)}
-            className="bg-white hover:bg-stone-100 text-stone-800 border border-stone-200 text-xs font-bold px-4 py-2.5 rounded-full shadow-2xs transition-all shrink-0 cursor-pointer flex items-center space-x-1"
+            className="bg-white hover:bg-stone-50 border border-stone-200/90 text-stone-800 px-4 py-2.5 rounded-2xl text-xs font-bold shadow-2xs transition-all flex items-center space-x-2 cursor-pointer"
           >
-            <span>📜</span>
-            <span>Riwayat ({workoutHistory.length})</span>
+            <span>Riwayat</span>
+            <span className="bg-stone-100 text-stone-600 px-2 py-0.5 rounded-full font-extrabold text-[11px]">
+              {workoutHistory.length}
+            </span>
           </button>
-
-          <div className="relative w-full sm:w-52">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari alat / gerakan..."
-              className="w-full bg-white border border-stone-200/90 rounded-full px-4 py-2.5 text-xs text-stone-800 focus:outline-none focus:border-emerald-700 transition-all font-medium placeholder-stone-400 shadow-2xs"
-            />
-          </div>
         </div>
       </div>
 
-      {/* BARIS FILTER: DROPDOWN TIPE LATIHAN + TOMBOL FAVORIT TERPISAH + SELESAIKAN HARI INI */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pt-1">
-        <div className="flex items-center flex-wrap gap-2 w-full sm:w-auto">
-          <div className="relative" ref={typeDropdownRef}>
+      {/* BARIS FILTER: FAVORIT (TERPISAH) + DROPDOWN TIPE + LATIHAN LAINNYA + PENCARIAN */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center flex-wrap gap-2">
+          {/* TOMBOL FAVORIT */}
+          <button
+            type="button"
+            onClick={() => setIsFavoritesOnly((prev) => !prev)}
+            className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all cursor-pointer shrink-0 flex items-center space-x-1.5 ${
+              isFavoritesOnly
+                ? "bg-[#0e4d35] text-white shadow-xs"
+                : "bg-white text-stone-700 hover:bg-stone-100 border border-stone-200/80"
+            }`}
+          >
+            <span>{isFavoritesOnly ? "★" : "☆"}</span>
+            <span>Favorit</span>
+          </button>
+
+          {/* DROPDOWN TIPE / KATEGORI LATIHAN */}
+          <div ref={typeDropdownRef} className="relative">
             <button
               type="button"
               onClick={() => setIsTypeDropdownOpen((prev) => !prev)}
-              className={`px-4 py-2 rounded-full text-xs font-bold transition-all cursor-pointer flex items-center space-x-2 border ${
-                selectedTypeFilter !== "Semua" || isTypeDropdownOpen
-                  ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-2xs"
-                  : "bg-white text-stone-800 hover:bg-stone-100 border-stone-200/80"
+              className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all cursor-pointer shrink-0 flex items-center space-x-2 border ${
+                selectedTypeFilter !== "Semua"
+                  ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-xs"
+                  : "bg-white text-stone-700 hover:bg-stone-100 border-stone-200/80"
               }`}
             >
               <span>Tipe: {activeTypeOption.label}</span>
-              <svg
-                className={`w-3.5 h-3.5 transition-transform duration-200 ${
+              <span
+                className={`text-[10px] transition-transform ${
                   isTypeDropdownOpen ? "rotate-180" : ""
                 }`}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-                viewBox="0 0 24 24"
               >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
+                ▼
+              </span>
             </button>
 
             {isTypeDropdownOpen && (
-              <div className="absolute left-0 mt-2 w-64 bg-white border border-stone-200 rounded-2xl shadow-xl p-1.5 z-30 space-y-1">
+              <div className="absolute left-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-2xl shadow-xl p-1.5 space-y-1 z-30">
                 {TYPE_FILTER_OPTIONS.map((opt) => {
                   const isActive = selectedTypeFilter === opt.id;
                   return (
@@ -3410,25 +3954,25 @@ export default function Training({
                         setSelectedTypeFilter(opt.id);
                         setIsTypeDropdownOpen(false);
                       }}
-                      className={`w-full px-3 py-2 rounded-xl text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                      className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
                         isActive
                           ? "bg-[#0e4d35] text-white"
-                          : "hover:bg-emerald-50 text-stone-800"
+                          : "text-stone-700 hover:bg-stone-100"
                       }`}
                     >
-                      <div className="min-w-0">
-                        <span className="text-xs font-bold block truncate">
+                      <div>
+                        <span className="text-xs font-bold block">
                           {opt.label}
                         </span>
                         <span
-                          className={`text-[10px] block truncate ${
-                            isActive ? "text-emerald-200" : "text-stone-500"
+                          className={`text-[10px] block ${
+                            isActive ? "text-emerald-100" : "text-stone-400"
                           }`}
                         >
                           {opt.sub}
                         </span>
                       </div>
-                      {isActive && <span className="text-xs shrink-0">✓</span>}
+                      {isActive && <span className="text-xs font-bold">✓</span>}
                     </button>
                   );
                 })}
@@ -3436,422 +3980,398 @@ export default function Training({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsFavoritesOnly((prev) => !prev)}
-            className={`px-4 py-2 rounded-full text-xs font-bold transition-all cursor-pointer flex items-center space-x-1.5 border ${
-              isFavoritesOnly
-                ? "bg-rose-600 text-white border-rose-600 shadow-2xs"
-                : "bg-white text-stone-700 hover:bg-stone-100 border-stone-200/80"
-            }`}
-          >
-            <span>Favorit</span>
-            <span>{isFavoritesOnly ? "❤️" : "♡"}</span>
-          </button>
-
-          {(selectedTypeFilter !== "Semua" || isFavoritesOnly) && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedTypeFilter("Semua");
-                setIsFavoritesOnly(false);
-              }}
-              className="px-3 py-2 rounded-full text-[11px] font-bold text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 transition-colors cursor-pointer"
-            >
-              Reset Filter
-            </button>
-          )}
-        </div>
-
-        {isRestDay ? (
-          <span className="px-5 py-2 rounded-full text-xs font-bold bg-stone-100 text-stone-500 border border-stone-200 shrink-0">
-            🌿 Jadwal Libur (Minggu)
-          </span>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setShowCompleteTodayModal(true)}
-            className={`px-5 py-2 rounded-full text-xs font-bold transition-all shrink-0 cursor-pointer shadow-2xs ${
-              isTodayCompleted
-                ? "bg-emerald-100 text-[#0e4d35] border border-emerald-300 hover:bg-emerald-200/70"
-                : "bg-[#0e4d35] hover:bg-[#093625] text-white"
-            }`}
-          >
-            {isTodayCompleted
-              ? "✓ Latihan Hari Ini Selesai"
-              : "Selesaikan Latihan Hari Ini"}
-          </button>
-        )}
-      </div>
-
-      {filteredWorkouts.length === 0 ? (
-        <div className="bg-white rounded-3xl p-12 border border-stone-200/80 text-center space-y-3">
-          <span className="text-3xl block">
-            {isFavoritesOnly
-              ? "♡"
-              : selectedTypeFilter === "Latihan Lainnya"
-                ? "✍️"
-                : "🔍"}
-          </span>
-          <h3 className="text-base font-bold text-stone-900">
-            {isFavoritesOnly
-              ? "Belum ada alat favorit"
-              : selectedTypeFilter === "Latihan Lainnya"
-                ? "Belum ada latihan kustom yang ditambahkan"
-                : "Alat atau gerakan tidak ditemukan"}
-          </h3>
-          <p className="text-xs text-stone-500 max-w-md mx-auto">
-            {isFavoritesOnly
-              ? "Klik ikon hati (♡) di pojok kanan atas foto alat untuk menyimpannya ke daftar favorit Anda."
-              : "Pilih variasi gerakan baru berdasarkan kategori otot (Chest, Back, Shoulders, Arms, Legs, Core, Cardio) dari daftar siap pakai."}
-          </p>
+          {/* TOMBOL + LATIHAN LAINNYA */}
           <button
             type="button"
             onClick={openCustomExerciseModal}
-            className="inline-flex items-center space-x-1.5 bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold px-5 py-2.5 rounded-full transition-all cursor-pointer"
+            className="px-4 py-2.5 rounded-2xl text-xs font-bold transition-all cursor-pointer shrink-0 bg-[#E6F0EC] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white border border-emerald-900/15"
           >
-            <span>+ Tambah Latihan Lainnya</span>
+            + Latihan Lainnya
           </button>
         </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
-          {filteredWorkouts.map((workout) => {
-            const scheduledDays = getScheduledDaysForWorkout(workout.id);
-            const isScheduled = scheduledDays.length > 0;
-            const mode = getWorkoutMode(workout);
 
-            return (
-              <div
-                key={workout.id}
-                className="bg-white rounded-3xl p-4 border border-stone-200/80 shadow-xs hover:shadow-md transition-all flex flex-col justify-between group"
-              >
-                <div>
-                  <div className="w-full h-48 rounded-2xl overflow-hidden relative mb-4 bg-[#0e382b] flex items-center justify-center border border-emerald-900/20">
-                    {workout.isCustom ? (
-                      <div className="w-full h-full bg-gradient-to-br from-[#0e382b] via-[#134a39] to-[#08241b] flex flex-col items-center justify-center p-4 text-center">
-                        <span className="text-3xl mb-1.5">
-                          {mode === "cardio"
-                            ? "⚡"
-                            : mode === "other"
-                              ? "🎯"
-                              : "🏋️"}
-                        </span>
-                        <span className="text-[10px] font-black text-emerald-300 uppercase tracking-widest">
-                          LATIHAN KUSTOM ·{" "}
-                          {workout.sessionBadge || "Non-Kardio"}
-                        </span>
-                      </div>
-                    ) : (
-                      <>
-                        <img
-                          src={workout.image}
-                          alt={workout.title}
-                          onError={(e) => {
-                            e.target.style.display = "none";
-                            if (e.target.nextSibling) {
-                              e.target.nextSibling.style.display = "flex";
-                            }
-                          }}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 relative z-0"
-                        />
+        {/* KOLOM CARI ALAT / GERAKAN */}
+        <div className="relative w-full sm:w-64">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cari alat atau gerakan..."
+            className="w-full bg-white border border-stone-200/90 rounded-2xl px-4 py-2.5 text-xs text-stone-700 placeholder-stone-400 focus:outline-none focus:border-emerald-600 shadow-2xs"
+          />
+        </div>
+      </div>
 
-                        <div className="hidden absolute inset-0 bg-[#0e382b] text-emerald-200/60 font-black text-xs items-center justify-center tracking-widest uppercase">
-                          [FOTO ALAT]
-                        </div>
+      {/* GRID KARTU ALAT */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        {filteredWorkouts.map((item) => {
+          const isFav = favorites[item.id];
+          const scheduledDays = getScheduledDaysForWorkout(item.id);
+          const isScheduledAnyDay = scheduledDays.length > 0;
+          const isStartingThis = startingWorkoutId === item.id;
 
-                        <div className="absolute inset-0 bg-gradient-to-t from-[#0e382b]/60 via-transparent to-transparent pointer-events-none z-10" />
-                      </>
-                    )}
+          return (
+            <div
+              key={item.id}
+              className="bg-white rounded-3xl overflow-hidden border border-stone-200/80 shadow-xs hover:shadow-md transition-all flex flex-col justify-between group"
+            >
+              <div>
+                {item.isCustom ? (
+                  <div className="w-full bg-gradient-to-br from-[#103b2d] to-[#0a261d] text-white p-5 flex items-center justify-between">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="bg-emerald-400/20 text-emerald-200 border border-emerald-400/30 text-[10px] font-bold px-2.5 py-0.5 rounded-full">
+                        {item.category}
+                      </span>
+                      <span className="bg-white/10 text-white text-[10px] font-bold px-2.5 py-0.5 rounded-full">
+                        {item.sessionBadge || "Latihan Lainnya"}
+                      </span>
+                    </div>
 
-                    <span className="absolute top-3 left-3 bg-white text-stone-900 text-[10px] font-black px-3 py-1 rounded-full uppercase tracking-wider shadow-2xs z-20">
-                      {workout.category}
-                    </span>
-
-                    <div className="absolute top-3 right-3 flex items-center space-x-1.5 z-20">
-                      {workout.isCustom && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteCustomWorkout(workout.id)}
-                          title="Hapus latihan kustom"
-                          className="w-8 h-8 rounded-full bg-red-950/60 hover:bg-red-700 backdrop-blur-xs flex items-center justify-center text-white text-xs transition-colors cursor-pointer"
-                        >
-                          🗑️
-                        </button>
-                      )}
+                    <div className="flex items-center space-x-1.5">
                       <button
                         type="button"
-                        onClick={() => toggleFavorite(workout.id)}
-                        className="w-8 h-8 rounded-full bg-black/20 hover:bg-black/40 backdrop-blur-xs flex items-center justify-center text-white transition-colors cursor-pointer"
+                        onClick={() => toggleFavorite(item.id)}
+                        title="Simpan ke Favorit"
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center text-sm shadow-xs transition-all cursor-pointer"
                       >
-                        <span className="text-xs">
-                          {favorites[workout.id] ? "❤️" : "♡"}
+                        <span
+                          className={isFav ? "text-amber-400" : "text-white"}
+                        >
+                          {isFav ? "★" : "☆"}
                         </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomWorkout(item.id)}
+                        title="Hapus Latihan Kustom"
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-red-500 flex items-center justify-center text-xs font-bold text-white shadow-xs transition-all cursor-pointer"
+                      >
+                        ✕
                       </button>
                     </div>
                   </div>
+                ) : (
+                  <div className="relative h-48 w-full bg-stone-100 overflow-hidden">
+                    <img
+                      src={item.image}
+                      alt={item.title}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
 
-                  <div className="space-y-1 px-1">
-                    <h3 className="text-base font-bold text-stone-900 leading-snug">
-                      {workout.title}
-                    </h3>
-                    <div className="flex items-center space-x-3 text-xs font-medium text-stone-500">
-                      <span>{workout.duration}</span>
-                      <span>·</span>
-                      <span>{workout.target}</span>
+                    <div className="absolute top-3 left-3 flex flex-wrap gap-1.5">
+                      <span className="bg-white/95 backdrop-blur-xs text-stone-800 text-[10px] font-bold px-3 py-1 rounded-full shadow-2xs">
+                        {item.category}
+                      </span>
                     </div>
+
+                    <div className="absolute top-3 right-3 flex items-center space-x-1.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleFavorite(item.id)}
+                        title="Simpan ke Favorit"
+                        className="w-8 h-8 rounded-full bg-white/95 hover:bg-white flex items-center justify-center text-sm shadow-sm transition-all cursor-pointer"
+                      >
+                        <span
+                          className={
+                            isFav ? "text-amber-500" : "text-stone-400"
+                          }
+                        >
+                          {isFav ? "★" : "☆"}
+                        </span>
+                      </button>
+                    </div>
+
+                    <span className="absolute bottom-3 left-3 bg-stone-900/75 backdrop-blur-xs text-white text-[10px] font-bold px-2.5 py-1 rounded-lg">
+                      {item.level}
+                    </span>
                   </div>
-                </div>
+                )}
 
-                <div className="pt-4 mt-3 flex items-center justify-between gap-2 border-t border-stone-100 px-1">
-                  <span className="text-[11px] font-bold text-stone-600 bg-stone-100 px-3 py-1 rounded-full border border-stone-200/60 truncate">
-                    {workout.sets}
-                  </span>
-
-                  <div className="flex items-center space-x-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setScheduleTargetWorkout(workout)}
-                      className={`text-[11px] font-bold px-2.5 py-1.5 rounded-full border transition-all cursor-pointer ${
-                        isScheduled
-                          ? "bg-emerald-100 text-[#0e4d35] border-emerald-300"
-                          : "bg-stone-50 text-stone-600 border-stone-200 hover:bg-stone-100"
-                      }`}
-                    >
-                      {scheduledDays.length === 1
-                        ? `✓ ${scheduledDays[0]}`
-                        : scheduledDays.length > 1
-                          ? `✓ ${scheduledDays.length} Hari`
-                          : "+ Jadwal"}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleStartWorkout(workout)}
-                      className="text-xs font-bold px-3.5 py-2 rounded-full transition-all flex items-center space-x-1 cursor-pointer bg-[#0e4d35] hover:bg-[#093625] text-white shadow-2xs"
-                    >
-                      <span>Mulai</span>
-                      <span className="text-xs">↗</span>
-                    </button>
+                <div className="p-5 pb-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-stone-400">
+                      {item.duration} • {item.sets}
+                    </span>
+                    {isScheduledAnyDay && (
+                      <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded-full truncate max-w-[140px]">
+                        📅 {scheduledDays.map((d) => d.slice(0, 3)).join(", ")}
+                      </span>
+                    )}
                   </div>
+                  <h3 className="text-lg font-serif font-bold text-stone-900 leading-snug">
+                    {item.title}
+                  </h3>
+                  <p className="text-xs text-stone-500">
+                    Target:{" "}
+                    <span className="font-semibold text-stone-700">
+                      {item.target}
+                    </span>
+                  </p>
                 </div>
               </div>
-            );
-          })}
 
-          {/* KARTU KHUSUS TAMBAH LATIHAN LAINNYA */}
-          <button
-            type="button"
-            onClick={openCustomExerciseModal}
-            className="bg-stone-50/70 hover:bg-emerald-50/50 rounded-3xl p-6 border-2 border-dashed border-stone-300 hover:border-[#0e4d35] transition-all flex flex-col items-center justify-center text-center space-y-2.5 min-h-[290px] cursor-pointer group"
-          >
-            <span className="w-12 h-12 rounded-full bg-white group-hover:bg-[#0e4d35] text-[#0e4d35] group-hover:text-white border border-stone-200 flex items-center justify-center text-2xl font-bold shadow-2xs transition-colors">
-              +
-            </span>
-            <div className="space-y-1 max-w-xs">
-              <h3 className="text-base font-bold text-stone-900">
-                Latihan Lainnya
-              </h3>
-              <p className="text-xs text-stone-500 leading-relaxed">
-                Pilih variasi gerakan baru berdasarkan kategori otot (Chest,
-                Back, Shoulders, Arms, Legs, Core, Cardio) dari daftar siap
-                pakai.
-              </p>
+              <div className="px-5 pb-5 pt-2 flex items-center gap-2">
+                <button
+                  onClick={() => setScheduleTargetWorkout(item)}
+                  title="Atur Jadwal Latihan Senin - Sabtu"
+                  className={`px-3 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer border shrink-0 ${
+                    isScheduledAnyDay
+                      ? "bg-emerald-50 text-[#0e4d35] border-emerald-200 hover:bg-emerald-100"
+                      : "bg-stone-50 text-stone-600 border-stone-200/80 hover:bg-stone-100"
+                  }`}
+                >
+                  {isScheduledAnyDay ? "✓ Jadwal" : "+ Jadwal"}
+                </button>
+
+                <button
+                  disabled={isStartingThis}
+                  onClick={() => handleStartWorkout(item)}
+                  className="flex-1 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer shadow-2xs bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white"
+                >
+                  {isStartingThis ? "Memeriksa..." : "Mulai ➔"}
+                </button>
+              </div>
             </div>
-            <span className="text-xs font-bold text-[#0e4d35] pt-1">
-              + Tambah Latihan Lainnya ↗
-            </span>
-          </button>
-        </div>
-      )}
+          );
+        })}
+      </div>
 
-      {/* MODAL TAMBAH LATIHAN LAINNYA */}
-      {showCustomModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleCreateCustomWorkout}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[88vh] overflow-y-auto overscroll-contain [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-stone-300"
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-3">
+      {/* MODAL KONFIRMASI SELESAIKAN LATIHAN HARI INI */}
+      {showCompleteTodayModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between gap-3">
               <div>
-                <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-                  KATALOG GERAKAN TAMBAHAN
+                <span className="text-[10px] font-black text-[#0e4d35] uppercase tracking-widest block">
+                  KONFIRMASI SESI HARIAN
                 </span>
-                <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Tambah Latihan Lainnya
+                <h3 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
+                  {isTodayCompleted
+                    ? "Batalkan status latihan hari ini?"
+                    : "Selesaikan latihan hari ini?"}
                 </h3>
-                <p className="text-[11px] text-stone-500 mt-0.5">
-                  Pilih tipe sesi, kategori otot spesifik, dan nama gerakan.
-                </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setIsCategoryDropdownOpen(false);
-                  setIsExerciseDropdownOpen(false);
-                  setShowCustomModal(false);
-                }}
-                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold cursor-pointer shrink-0"
+                onClick={() => setShowCompleteTodayModal(false)}
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            <div className="space-y-3.5">
+            <div className="bg-[#EEF4F0] border border-emerald-900/10 rounded-2xl p-4 space-y-1.5 text-xs text-stone-700 leading-relaxed">
+              {isTodayCompleted ? (
+                <p>
+                  Status latihan untuk hari ini (
+                  <strong className="text-stone-900">
+                    {getLocalDateKey()}
+                  </strong>
+                  ) akan dikembalikan ke belum selesai.
+                </p>
+              ) : (
+                <p>
+                  Hari ini (
+                  <strong className="text-stone-900">
+                    {getLocalDateKey()}
+                  </strong>
+                  ) akan langsung ditandai sebagai{" "}
+                  <strong className="text-[#0e4d35]">Selesai</strong> di
+                  Beranda, dicatat ke grafik Progres, dan jam keluar absensi gym
+                  hari ini akan otomatis ditutup.
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowCompleteTodayModal(false)}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-stone-600 bg-stone-100 hover:bg-stone-200 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingTodayStatus}
+                onClick={handleConfirmToggleCompleteToday}
+                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#0e4d35] hover:bg-[#093624] text-white shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isUpdatingTodayStatus
+                  ? "Menyimpan..."
+                  : isTodayCompleted
+                    ? "Ya, Batalkan"
+                    : "Ya, Selesaikan Sekarang"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL TAMBAH LATIHAN LAINNYA */}
+      {showCustomModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
-                <label className="text-[11px] font-bold text-stone-700 block mb-1.5">
-                  Tipe Sesi Latihan *
+                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                  VARIASI GERAKAN MANDIRI
+                </span>
+                <h3 className="text-xl font-serif font-bold text-stone-900">
+                  Tambah Latihan Lainnya
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCustomModal(false)}
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateCustomWorkout} className="space-y-4">
+              {/* 1. PILIH TIPE SESI */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
+                  1. Pilih Tipe Pencatatan Sesi
                 </label>
                 <div className="grid grid-cols-3 gap-2">
                   {[
                     {
                       id: "non_cardio",
                       label: "Non-Kardio",
-                      desc: "Set, Beban & Reps",
+                      sub: "Set, Beban & Reps",
                     },
                     {
                       id: "cardio",
                       label: "Kardio",
-                      desc: "Timer & Kalori",
+                      sub: "Timer & Kalori",
                     },
                     {
                       id: "other",
                       label: "Lainnya",
-                      desc: "Timer & Ronde Bebas",
+                      sub: "Timer & Catatan",
                     },
-                  ].map((option) => {
-                    const active = customSessionType === option.id;
-                    return (
-                      <button
-                        key={option.id}
-                        type="button"
-                        onClick={() => {
-                          setCustomSessionType(option.id);
-                          let nextCat = customCategory;
-                          if (option.id === "cardio") {
-                            nextCat = "Cardio";
-                          } else if (
-                            option.id === "non_cardio" &&
-                            customCategory === "Cardio"
-                          ) {
-                            nextCat = "Chest";
-                          }
-                          setCustomCategory(nextCat);
-                          setCustomTitle("");
-                          setCustomTarget(getDefaultTargetByCategory(nextCat));
-                          setIsManualExerciseInput(false);
-                          setIsCategoryDropdownOpen(false);
-                          setIsExerciseDropdownOpen(false);
-                        }}
-                        className={`p-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
-                          active
-                            ? "bg-emerald-50 border-[#0e4d35] text-[#0e4d35] shadow-2xs"
-                            : "bg-stone-50 hover:bg-stone-100 border-stone-200 text-stone-700"
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setCustomSessionType(opt.id);
+                        setIsManualExerciseInput(false);
+                        setIsCategoryDropdownOpen(false);
+                        setIsExerciseDropdownOpen(false);
+                        setCustomTitle("");
+                        if (opt.id === "cardio") {
+                          setCustomCategory("Cardio");
+                          setCustomTarget(getDefaultTargetByCategory("Cardio"));
+                        } else if (
+                          opt.id === "non_cardio" &&
+                          customCategory === "Cardio"
+                        ) {
+                          setCustomCategory("Chest");
+                          setCustomTarget(getDefaultTargetByCategory("Chest"));
+                        } else {
+                          setCustomTarget(
+                            getDefaultTargetByCategory(customCategory),
+                          );
+                        }
+                      }}
+                      className={`p-2.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                        customSessionType === opt.id
+                          ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-xs"
+                          : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
+                      }`}
+                    >
+                      <span className="text-xs font-bold block">
+                        {opt.label}
+                      </span>
+                      <span
+                        className={`text-[10px] block mt-0.5 ${
+                          customSessionType === opt.id
+                            ? "text-emerald-100"
+                            : "text-stone-400"
                         }`}
                       >
-                        <span className="text-xs font-bold block">
-                          {option.label}
-                        </span>
-                        <span className="text-[9px] text-stone-500 block mt-0.5 leading-tight">
-                          {option.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
+                        {opt.sub}
+                      </span>
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              <div ref={categoryDropdownRef}>
-                <label className="text-[11px] font-bold text-stone-700 block mb-1">
-                  Kategori Otot
+              {/* 2. DROPDOWN KATEGORI OTOT */}
+              <div ref={categoryDropdownRef} className="space-y-1.5 relative">
+                <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
+                  2. Pilih Kategori Otot
                 </label>
+
                 <button
                   type="button"
                   onClick={() => {
-                    if (customSessionType === "cardio") return;
                     setIsCategoryDropdownOpen((prev) => !prev);
                     setIsExerciseDropdownOpen(false);
                   }}
-                  className={`w-full bg-stone-50 border rounded-2xl px-4 py-2.5 text-xs text-stone-900 font-semibold flex items-center justify-between transition-all ${
-                    customSessionType === "cardio"
-                      ? "border-emerald-300 bg-emerald-50/60 cursor-default"
-                      : isCategoryDropdownOpen
-                        ? "border-[#0e4d35] ring-2 ring-[#0e4d35]/15 bg-white cursor-pointer"
-                        : "border-stone-200 hover:border-emerald-700 cursor-pointer"
-                  }`}
+                  className="w-full bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-2xl px-3.5 py-3 text-xs text-left flex items-center justify-between transition-all cursor-pointer"
                 >
-                  <div className="flex items-center space-x-2 truncate">
-                    <span className="font-bold text-stone-900">
+                  <div>
+                    <span className="font-bold text-stone-900 block">
                       {activeCategoryMeta.label}
                     </span>
                     {activeCategoryMeta.sub && (
-                      <span className="text-[11px] text-stone-400 font-medium">
-                        · {activeCategoryMeta.sub}
+                      <span className="text-[10px] text-stone-500 block">
+                        {activeCategoryMeta.sub}
                       </span>
                     )}
                   </div>
-                  {customSessionType === "cardio" ? (
-                    <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-100 px-2 py-0.5 rounded-full shrink-0">
-                      Terpilih Otomatis
-                    </span>
-                  ) : (
-                    <svg
-                      className={`w-4 h-4 text-stone-500 shrink-0 transition-transform duration-200 ${
-                        isCategoryDropdownOpen
-                          ? "rotate-180 text-[#0e4d35]"
-                          : ""
-                      }`}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.2"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
-                  )}
+                  <span
+                    className={`text-[10px] text-stone-500 transition-transform ${
+                      isCategoryDropdownOpen ? "rotate-180" : ""
+                    }`}
+                  >
+                    ▼
+                  </span>
                 </button>
 
-                {isCategoryDropdownOpen && customSessionType !== "cardio" && (
-                  <div className="mt-2 bg-stone-50/90 border border-stone-200 rounded-2xl p-2 grid grid-cols-2 gap-1.5">
-                    {filteredMuscleCategories.map((catObj) => {
-                      const isSelected = customCategory === catObj.id;
+                {isCategoryDropdownOpen && (
+                  <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-56 overflow-y-auto z-30 p-1.5 space-y-1">
+                    {filteredMuscleCategories.map((cat) => {
+                      const isSelected = customCategory === cat.id;
                       return (
                         <button
-                          key={catObj.id}
+                          key={cat.id}
                           type="button"
                           onClick={() => {
-                            setCustomCategory(catObj.id);
+                            setCustomCategory(cat.id);
                             setCustomTitle("");
-                            setCustomTarget(
-                              getDefaultTargetByCategory(catObj.id),
-                            );
+                            setCustomTarget(getDefaultTargetByCategory(cat.id));
                             setIsManualExerciseInput(false);
                             setIsCategoryDropdownOpen(false);
-                            setIsExerciseDropdownOpen(true);
                           }}
-                          className={`px-3 py-2 rounded-xl text-left transition-colors cursor-pointer flex items-center justify-between gap-1 ${
+                          className={`w-full px-3 py-2.5 rounded-xl text-left transition-colors flex items-center justify-between cursor-pointer ${
                             isSelected
-                              ? "bg-[#0e4d35] text-white shadow-2xs"
-                              : "bg-white hover:bg-[#0e4d35] text-stone-800 hover:text-white border border-stone-200/70"
+                              ? "bg-[#0e4d35] text-white"
+                              : "hover:bg-stone-100 text-stone-800"
                           }`}
                         >
-                          <div className="min-w-0">
-                            <span className="text-xs font-bold block truncate">
-                              {catObj.label}
+                          <div>
+                            <span className="text-xs font-bold block">
+                              {cat.label}
                             </span>
                             <span
-                              className={`text-[9px] block truncate ${
-                                isSelected ? "text-emerald-200" : "opacity-70"
+                              className={`text-[10px] block ${
+                                isSelected
+                                  ? "text-emerald-100"
+                                  : "text-stone-400"
                               }`}
                             >
-                              {catObj.sub}
+                              {cat.sub}
                             </span>
                           </div>
                           {isSelected && (
-                            <span className="text-xs shrink-0">✓</span>
+                            <span className="text-xs font-bold">✓</span>
                           )}
                         </button>
                       );
@@ -3860,211 +4380,160 @@ export default function Training({
                 )}
               </div>
 
-              <div ref={exerciseDropdownRef}>
-                <label className="text-[11px] font-bold text-stone-700 block mb-1">
-                  Nama Gerakan atau Alat *
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsExerciseDropdownOpen((prev) => !prev);
-                    setIsCategoryDropdownOpen(false);
-                  }}
-                  className={`w-full bg-stone-50 border rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
-                    isExerciseDropdownOpen
-                      ? "border-[#0e4d35] ring-2 ring-[#0e4d35]/15 bg-white"
-                      : "border-stone-200 hover:border-emerald-700"
-                  }`}
-                >
-                  <span
-                    className={
-                      customTitle || isManualExerciseInput
-                        ? "text-stone-900 truncate"
-                        : "text-stone-400 font-medium"
-                    }
+              {/* 3. DROPDOWN PILIH GERAKAN ATAU KETIK MANUAL */}
+              <div ref={exerciseDropdownRef} className="space-y-1.5 relative">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider">
+                    3. Pilih Gerakan ({activeCategoryMeta.label})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsManualExerciseInput((prev) => !prev);
+                      setIsExerciseDropdownOpen(false);
+                      setIsCategoryDropdownOpen(false);
+                      setCustomTitle("");
+                      setCustomTarget(
+                        getDefaultTargetByCategory(customCategory),
+                      );
+                    }}
+                    className="text-[11px] font-bold text-[#0e4d35] hover:underline cursor-pointer"
                   >
                     {isManualExerciseInput
-                      ? "✍️ Ketik nama gerakan sendiri"
-                      : customTitle ||
-                        `Pilih gerakan ${activeCategoryMeta.label} (${currentPresetList.length} tersedia)...`}
-                  </span>
-                  <svg
-                    className={`w-4 h-4 text-stone-500 shrink-0 ml-2 transition-transform duration-200 ${
-                      isExerciseDropdownOpen ? "rotate-180 text-[#0e4d35]" : ""
-                    }`}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.2"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="M19 9l-7 7-7-7"
-                    />
-                  </svg>
-                </button>
+                      ? "← Pilih dari daftar"
+                      : "+ Ketik manual"}
+                  </button>
+                </div>
 
-                {isExerciseDropdownOpen && (
-                  <div className="mt-2 bg-stone-50/90 border border-stone-200 rounded-2xl p-1.5 space-y-1 max-h-56 overflow-y-auto overscroll-contain [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-stone-300">
-                    {currentPresetList.map((preset) => {
-                      const isSelected =
-                        !isManualExerciseInput && customTitle === preset.name;
-                      return (
-                        <button
-                          key={preset.name}
-                          type="button"
-                          onClick={() => {
-                            setIsManualExerciseInput(false);
-                            setCustomTitle(preset.name);
-                            setCustomTarget(
-                              preset.target ||
-                                getDefaultTargetByCategory(customCategory),
-                            );
-                            setIsExerciseDropdownOpen(false);
-                          }}
-                          className={`w-full px-3.5 py-2.5 rounded-xl text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
-                            isSelected
-                              ? "bg-[#0e4d35] text-white shadow-2xs"
-                              : "bg-white hover:bg-[#0e4d35] text-stone-800 hover:text-white border border-stone-200/60"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <span className="text-xs font-bold block truncate">
+                {isManualExerciseInput ? (
+                  <input
+                    type="text"
+                    required
+                    value={customTitle}
+                    onChange={(e) => setCustomTitle(e.target.value)}
+                    placeholder="Ketik nama gerakan kustom..."
+                    className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3.5 py-2.5 text-xs text-stone-900 focus:outline-none focus:border-[#0e4d35] focus:bg-white"
+                  />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsExerciseDropdownOpen((prev) => !prev);
+                        setIsCategoryDropdownOpen(false);
+                      }}
+                      className="w-full bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-2xl px-3.5 py-3 text-xs text-left flex items-center justify-between transition-all cursor-pointer"
+                    >
+                      <span
+                        className={
+                          customTitle
+                            ? "font-bold text-stone-900"
+                            : "text-stone-400 font-medium"
+                        }
+                      >
+                        {customTitle ||
+                          `-- Pilih gerakan ${activeCategoryMeta.label} (${currentPresetList.length} opsi) --`}
+                      </span>
+                      <span
+                        className={`text-[10px] text-stone-500 transition-transform ${
+                          isExerciseDropdownOpen ? "rotate-180" : ""
+                        }`}
+                      >
+                        ▼
+                      </span>
+                    </button>
+
+                    {isExerciseDropdownOpen && (
+                      <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-52 overflow-y-auto z-30 p-1.5 space-y-1">
+                        {currentPresetList.map((preset) => (
+                          <button
+                            key={preset.name}
+                            type="button"
+                            onClick={() => {
+                              setCustomTitle(preset.name);
+                              setCustomTarget(preset.target);
+                              setIsExerciseDropdownOpen(false);
+                            }}
+                            className={`w-full px-3 py-2 rounded-xl text-left transition-colors flex flex-col cursor-pointer ${
+                              customTitle === preset.name
+                                ? "bg-[#0e4d35] text-white"
+                                : "hover:bg-stone-100 text-stone-800"
+                            }`}
+                          >
+                            <span className="text-xs font-bold">
                               {preset.name}
                             </span>
                             <span
-                              className={`text-[10px] block truncate ${
-                                isSelected ? "text-emerald-200" : "opacity-75"
+                              className={`text-[10px] ${
+                                customTitle === preset.name
+                                  ? "text-emerald-100"
+                                  : "text-stone-400"
                               }`}
                             >
                               {preset.target}
                             </span>
-                          </div>
-                          {isSelected && (
-                            <span className="text-xs shrink-0">✓</span>
-                          )}
-                        </button>
-                      );
-                    })}
-
-                    <div className="pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsManualExerciseInput(true);
-                          setCustomTitle("");
-                          setCustomTarget(
-                            getDefaultTargetByCategory(customCategory),
-                          );
-                          setIsExerciseDropdownOpen(false);
-                        }}
-                        className="w-full px-3.5 py-2.5 rounded-xl text-xs font-bold bg-emerald-50 text-[#0e4d35] hover:bg-[#0e4d35] hover:text-white border border-emerald-200 flex items-center justify-between transition-colors cursor-pointer"
-                      >
-                        <span>+ Ketik nama gerakan sendiri...</span>
-                        <span>✍️</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {isManualExerciseInput && (
-                  <input
-                    type="text"
-                    required
-                    autoFocus
-                    value={customTitle}
-                    onChange={(e) => setCustomTitle(e.target.value)}
-                    placeholder="Ketik nama gerakan atau alat..."
-                    className="w-full mt-2 bg-white border border-[#0e4d35] rounded-2xl px-4 py-2.5 text-xs text-stone-900 font-semibold focus:outline-none"
-                  />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-bold text-stone-700">
-                    Target Otot / Keterangan
-                  </label>
-                  <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                    ✓ Otomatis dari Kategori Otot
-                  </span>
-                </div>
+              {/* 4. TARGET OTOT (TERISI OTOMATIS SESUAI KATEGORI & GERAKAN) */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
+                  4. Target Otot / Fokus Latihan
+                </label>
                 <input
                   type="text"
                   value={customTarget}
                   onChange={(e) => setCustomTarget(e.target.value)}
-                  placeholder="Terisi otomatis sesuai kategori otot..."
-                  className="w-full bg-emerald-50/40 border border-emerald-200 rounded-2xl px-4 py-2.5 text-xs text-stone-900 font-semibold focus:outline-none focus:border-[#0e4d35] focus:bg-white"
+                  placeholder="Otomatis terisi sesuai kategori otot..."
+                  className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3.5 py-2.5 text-xs text-stone-900 focus:outline-none focus:border-[#0e4d35] focus:bg-white"
                 />
               </div>
 
-              <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <span className="text-xs font-bold text-stone-900 block">
-                      Tambahkan Langsung ke Jadwal
-                    </span>
-                    <span className="text-[10px] text-stone-500 block">
-                      Pilih hari agar langsung masuk ke Jadwal Saya
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAddToScheduleDirect((prev) => !prev)}
-                    className={`w-10 h-5.5 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                      addToScheduleDirect ? "bg-[#0e4d35]" : "bg-stone-300"
-                    }`}
-                  >
-                    <div
-                      className={`w-4.5 h-4.5 rounded-full bg-white shadow-2xs transition-transform ${
-                        addToScheduleDirect
-                          ? "translate-x-4.5"
-                          : "translate-x-0"
-                      }`}
-                    />
-                  </button>
-                </div>
+              {/* 5. OPSI TAMBAH LANGSUNG KE JADWAL SAYA (PILIH HARI) */}
+              <div className="bg-[#EEF4F0] border border-emerald-900/10 rounded-2xl p-3.5 space-y-2.5">
+                <label className="flex items-center space-x-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={addToScheduleDirect}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAddToScheduleDirect(checked);
+                      if (checked && customScheduleDays.length === 0) {
+                        setCustomScheduleDays([selectedScheduleDay]);
+                      }
+                    }}
+                    className="w-4 h-4 accent-[#0e4d35] rounded cursor-pointer"
+                  />
+                  <span className="text-xs font-bold text-stone-800">
+                    Sekaligus masukkan ke Jadwal Saya
+                  </span>
+                </label>
 
                 {addToScheduleDirect && (
-                  <div className="pt-2 border-t border-stone-200/70 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold text-stone-500 uppercase">
-                        Pilih Hari ({customScheduleDays.length} dipilih)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCustomScheduleDays(
-                            customScheduleDays.length === DAYS_OF_WEEK.length
-                              ? []
-                              : [...DAYS_OF_WEEK],
-                          )
-                        }
-                        className="text-[10px] font-bold text-[#0e4d35] hover:underline cursor-pointer"
-                      >
-                        {customScheduleDays.length === DAYS_OF_WEEK.length
-                          ? "Reset Hari"
-                          : "Pilih Semua"}
-                      </button>
-                    </div>
-
+                  <div className="space-y-1.5 pt-1">
+                    <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider block">
+                      Pilih Hari Jadwal (bisa lebih dari 1 hari):
+                    </span>
                     <div className="grid grid-cols-3 gap-1.5">
                       {DAYS_OF_WEEK.map((day) => {
-                        const isPicked = customScheduleDays.includes(day);
+                        const isChecked = customScheduleDays.includes(day);
                         return (
                           <button
-                            key={`custom-day-${day}`}
+                            key={day}
                             type="button"
                             onClick={() => toggleCustomScheduleDay(day)}
-                            className={`py-1.5 px-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                              isPicked
+                            className={`py-2 px-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                              isChecked
                                 ? "bg-[#0e4d35] text-white border-[#0e4d35]"
-                                : "bg-white hover:bg-stone-100 text-stone-700 border-stone-200"
+                                : "bg-white text-stone-700 border-stone-200 hover:bg-stone-100"
                             }`}
                           >
-                            {day}
+                            {isChecked ? `✓ ${day}` : day}
                           </button>
                         );
                       })}
@@ -4072,63 +4541,53 @@ export default function Training({
                   </div>
                 )}
               </div>
-            </div>
 
-            <div className="pt-2 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsCategoryDropdownOpen(false);
-                  setIsExerciseDropdownOpen(false);
-                  setShowCustomModal(false);
-                }}
-                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="submit"
-                disabled={
-                  !customTitle.trim() ||
-                  (addToScheduleDirect && customScheduleDays.length === 0)
-                }
-                className={`flex-1 font-bold text-xs py-3 rounded-xl transition-all ${
-                  customTitle.trim() &&
-                  (!addToScheduleDirect || customScheduleDays.length > 0)
-                    ? "bg-[#0e4d35] hover:bg-[#093625] text-white cursor-pointer"
-                    : "bg-stone-200 text-stone-400 cursor-not-allowed"
-                }`}
-              >
-                {addToScheduleDirect && customScheduleDays.length > 0
-                  ? "Simpan & Jadwalkan"
-                  : "Simpan ke Katalog"}
-              </button>
-            </div>
-          </form>
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCustomModal(false)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-stone-600 bg-stone-100 hover:bg-stone-200 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    !customTitle.trim() ||
+                    (addToScheduleDirect && customScheduleDays.length === 0)
+                  }
+                  className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-40 text-white shadow-sm cursor-pointer"
+                >
+                  {addToScheduleDirect
+                    ? "Simpan & Masuk Jadwal"
+                    : "Simpan Latihan"}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
-      {/* MODAL PILIH HARI SAAT KLIK + JADWAL (SENIN - SABTU) */}
+      {/* MODAL PILIH HARI JADWAL UNTUK ALAT (SENIN - SABTU) */}
       {scheduleTargetWorkout && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-100">
-            <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-3">
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5">
+            <div className="flex items-start justify-between gap-2 border-b border-stone-100 pb-3">
               <div>
-                <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-                  ATUR HARI LATIHAN
+                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                  ATUR HARI JADWAL
                 </span>
-                <h3 className="text-lg font-serif font-bold text-stone-900 leading-snug">
+                <h3 className="text-lg font-serif font-bold text-stone-900">
                   {scheduleTargetWorkout.title}
                 </h3>
-                <p className="text-[11px] text-stone-500 mt-0.5">
-                  Pilih hari (Senin – Sabtu) untuk memasukkan latihan ini ke
-                  jadwalmu:
+                <p className="text-xs text-stone-500">
+                  Pilih hari latihan (Senin – Sabtu):
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setScheduleTargetWorkout(null)}
-                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold cursor-pointer shrink-0"
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer shrink-0"
               >
                 ✕
               </button>
@@ -4136,11 +4595,9 @@ export default function Training({
 
             <div className="grid grid-cols-2 gap-2.5">
               {DAYS_OF_WEEK.map((day) => {
-                const dayItems = userSchedule[day] || [];
-                const isSelectedOnDay = dayItems.some(
+                const isAdded = (userSchedule[day] || []).some(
                   (item) => item.id === scheduleTargetWorkout.id,
                 );
-
                 return (
                   <button
                     key={day}
@@ -4149,47 +4606,35 @@ export default function Training({
                       toggleWorkoutOnDay(day, scheduleTargetWorkout);
                       setSelectedScheduleDay(day);
                     }}
-                    className={`p-3 rounded-2xl border text-left transition-all cursor-pointer flex items-center justify-between ${
-                      isSelectedOnDay
-                        ? "bg-emerald-50 border-[#0e4d35] text-[#0e4d35] shadow-2xs"
-                        : "bg-stone-50 hover:bg-stone-100 border-stone-200/80 text-stone-700"
+                    className={`p-3 rounded-2xl border text-left flex items-center justify-between transition-all cursor-pointer ${
+                      isAdded
+                        ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-xs"
+                        : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
                     }`}
                   >
                     <div>
                       <span className="text-xs font-bold block">{day}</span>
-                      <span className="text-[10px] text-stone-400 font-medium block">
-                        {dayItems.length} latihan
+                      <span
+                        className={`text-[10px] ${
+                          isAdded ? "text-emerald-200" : "text-stone-400"
+                        }`}
+                      >
+                        {(userSchedule[day] || []).length} alat terjadwal
                       </span>
                     </div>
-                    <span
-                      className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
-                        isSelectedOnDay
-                          ? "bg-[#0e4d35] text-white"
-                          : "bg-white border border-stone-300 text-transparent"
-                      }`}
-                    >
-                      ✓
+                    <span className="text-sm font-bold">
+                      {isAdded ? "✓" : "+"}
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="pt-1 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setScheduleTargetWorkout(null);
-                  setShowScheduleModal(true);
-                }}
-                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
-              >
-                Lihat Jadwal Saya
-              </button>
+            <div className="flex justify-end pt-1">
               <button
                 type="button"
                 onClick={() => setScheduleTargetWorkout(null)}
-                className="flex-1 bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
+                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-[#0e4d35] text-white hover:bg-[#093624] cursor-pointer"
               >
                 Selesai
               </button>
@@ -4198,116 +4643,100 @@ export default function Training({
         </div>
       )}
 
-      {/* MODAL JADWAL LATIHAN SAYA PER HARI (SENIN - SABTU) */}
+      {/* MODAL JADWAL SAYA (PER HARI SENIN - SABTU) */}
       {showScheduleModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[85vh] flex flex-col">
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 border border-stone-200 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
-                <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Jadwal Latihan Saya
+                <h3 className="text-xl font-serif font-bold text-stone-900">
+                  Jadwal Saya ({totalScheduledCount})
                 </h3>
-                <span className="text-[10px] text-stone-400 font-bold uppercase">
-                  Pilih Hari (Senin – Sabtu) · Gunakan ↑ / ↓ untuk Mengurutkan
-                </span>
+                <p className="text-xs text-stone-500">
+                  Pilih hari Senin – Sabtu untuk melihat &amp; mengatur urutan
+                  alat
+                </p>
               </div>
               <button
                 onClick={() => setShowScheduleModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold cursor-pointer"
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
+            {/* TAB HARI SENIN - SABTU */}
             <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
               {DAYS_OF_WEEK.map((day) => {
                 const count = (userSchedule[day] || []).length;
-                const isActive = selectedScheduleDay === day;
-
+                const isSelected = selectedScheduleDay === day;
                 return (
                   <button
                     key={day}
                     type="button"
                     onClick={() => setSelectedScheduleDay(day)}
-                    className={`py-2 px-2 rounded-xl text-center border transition-all cursor-pointer ${
-                      isActive
+                    className={`py-2 px-2 rounded-xl text-center transition-all cursor-pointer border ${
+                      isSelected
                         ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-2xs"
-                        : "bg-stone-50 hover:bg-stone-100 text-stone-700 border-stone-200/80"
+                        : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
                     }`}
                   >
-                    <span className="text-xs font-bold block">{day}</span>
+                    <span className="text-[11px] font-bold block">{day}</span>
                     <span
-                      className={`text-[10px] font-semibold block ${
-                        isActive ? "text-emerald-200" : "text-stone-400"
+                      className={`text-[10px] font-extrabold ${
+                        isSelected ? "text-emerald-200" : "text-stone-400"
                       }`}
                     >
-                      {count} latihan
+                      {count} alat
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="overflow-y-auto space-y-2 pr-1 flex-1">
-              {(userSchedule[selectedScheduleDay] || []).length === 0 ? (
-                <div className="text-center py-8 space-y-2 bg-stone-50/70 rounded-2xl border border-dashed border-stone-200 px-4">
-                  <span className="text-3xl block">📅</span>
-                  <h4 className="text-xs font-bold text-stone-800">
-                    Jadwal hari {selectedScheduleDay} masih kosong
-                  </h4>
-                  <p className="text-[11px] text-stone-500 font-medium">
-                    Klik tombol "+ Jadwal" pada kartu alat atau latihan kustom
-                    lalu pilih hari {selectedScheduleDay}.
-                  </p>
-                </div>
-              ) : (
-                (userSchedule[selectedScheduleDay] || []).map((item, idx) => (
+            {(userSchedule[selectedScheduleDay] || []).length === 0 ? (
+              <div className="text-center py-8 space-y-2 bg-stone-50 rounded-2xl border border-stone-200/70 px-4">
+                <p className="text-sm font-bold text-stone-700">
+                  Belum ada jadwal di hari {selectedScheduleDay}
+                </p>
+                <p className="text-xs text-stone-400">
+                  Klik tombol &quot;+ Jadwal&quot; pada alat di katalog atau
+                  tambahkan lewat &quot;+ Latihan Lainnya&quot;.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {(userSchedule[selectedScheduleDay] || []).map((item, idx) => (
                   <div
                     key={item.id}
-                    className="flex items-center justify-between gap-2 bg-stone-50 p-3 rounded-2xl border border-stone-200/80"
+                    className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-between gap-2"
                   >
-                    <div className="flex items-center space-x-3 min-w-0">
-                      <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white flex items-center justify-center font-bold text-xs shrink-0">
+                    <div className="flex items-center space-x-3 truncate">
+                      <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white font-bold text-xs flex items-center justify-center shrink-0">
                         {idx + 1}
                       </span>
                       <div className="truncate">
-                        <h4 className="text-xs font-bold text-stone-900 truncate">
+                        <h4 className="font-bold text-sm text-stone-900 truncate">
                           {item.title}
                         </h4>
-                        <span className="text-[10px] text-stone-500 block truncate">
-                          {item.category} · {item.target}
+                        <span className="text-[11px] text-stone-500">
+                          {item.category} • {item.sets}
                         </span>
                       </div>
                     </div>
 
                     <div className="flex items-center space-x-1 shrink-0">
                       <button
-                        type="button"
-                        onClick={() => {
-                          setShowScheduleModal(false);
-                          handleStartWorkout(item, selectedScheduleDay);
-                        }}
-                        className="bg-[#0e4d35] hover:bg-[#093625] text-white text-[10px] font-bold px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer mr-0.5"
-                      >
-                        Mulai
-                      </button>
-                      <button
-                        type="button"
                         onClick={() =>
                           handleMoveSchedule(selectedScheduleDay, idx, -1)
                         }
                         disabled={idx === 0}
                         title="Geser ke atas"
-                        className={`w-7 h-7 rounded-lg border text-xs font-bold flex items-center justify-center transition-colors ${
-                          idx === 0
-                            ? "bg-stone-100 text-stone-300 border-stone-200/60 cursor-not-allowed"
-                            : "bg-white hover:bg-emerald-50 text-stone-700 border-stone-200 cursor-pointer"
-                        }`}
+                        className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
                       >
                         ↑
                       </button>
                       <button
-                        type="button"
                         onClick={() =>
                           handleMoveSchedule(selectedScheduleDay, idx, 1)
                         }
@@ -4316,222 +4745,116 @@ export default function Training({
                           (userSchedule[selectedScheduleDay] || []).length - 1
                         }
                         title="Geser ke bawah"
-                        className={`w-7 h-7 rounded-lg border text-xs font-bold flex items-center justify-center transition-colors ${
-                          idx ===
-                          (userSchedule[selectedScheduleDay] || []).length - 1
-                            ? "bg-stone-100 text-stone-300 border-stone-200/60 cursor-not-allowed"
-                            : "bg-white hover:bg-emerald-50 text-stone-700 border-stone-200 cursor-pointer"
-                        }`}
+                        className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
                       >
                         ↓
                       </button>
                       <button
-                        type="button"
+                        onClick={() => {
+                          setShowScheduleModal(false);
+                          handleStartWorkout(item, selectedScheduleDay);
+                        }}
+                        className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer ml-1"
+                      >
+                        Mulai
+                      </button>
+                      <button
                         onClick={() =>
                           toggleWorkoutOnDay(selectedScheduleDay, item)
                         }
-                        className="text-xs text-red-600 hover:text-red-800 font-bold px-2 py-1 cursor-pointer"
+                        title="Hapus dari hari ini"
+                        className="text-red-500 hover:bg-red-50 p-1.5 rounded-xl text-xs font-bold cursor-pointer"
                       >
-                        Hapus
+                        ✕
                       </button>
                     </div>
                   </div>
-                ))
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowScheduleModal(false)}
-              className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
-            >
-              Selesai & Tutup Jadwal
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL RIWAYAT SESI LATIHAN */}
-      {showHistoryModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[80vh] flex flex-col">
-            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-              <div>
-                <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Riwayat Sesi Latihan
-                </h3>
-                <span className="text-[10px] text-stone-400 font-bold uppercase">
-                  Tersimpan & Tersinkron ke Akun Pengguna
-                </span>
+                ))}
               </div>
-              <button
-                onClick={() => setShowHistoryModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="overflow-y-auto space-y-3 pr-1 flex-1">
-              {workoutHistory.length === 0 ? (
-                <div className="text-center py-10 space-y-2">
-                  <span className="text-3xl block">🏋️‍♂️</span>
-                  <p className="text-xs text-stone-500 font-medium">
-                    Belum ada riwayat latihan yang disimpan.
-                  </p>
-                </div>
-              ) : (
-                workoutHistory.map((item) => (
-                  <div
-                    key={item.id}
-                    className="bg-stone-50 rounded-2xl p-4 border border-stone-200/80 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-sm font-bold text-stone-900">
-                        {item.title}
-                      </h4>
-                      <span className="text-[10px] bg-emerald-100 text-emerald-900 font-bold px-2.5 py-0.5 rounded-full">
-                        {item.date}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center space-x-3 text-xs text-stone-600 font-semibold flex-wrap gap-y-1">
-                      <span>⏱️ {item.duration}</span>
-                      {item.calories > 0 && (
-                        <>
-                          <span>•</span>
-                          <span>{item.calories} kkal</span>
-                        </>
-                      )}
-                      {item.rounds > 0 && (
-                        <>
-                          <span>•</span>
-                          <span>🔁 {item.rounds} ronde</span>
-                        </>
-                      )}
-                      {item.totalVolume > 0 && (
-                        <>
-                          <span>•</span>
-                          <span>🏋️ {item.totalVolume.toLocaleString()} kg</span>
-                        </>
-                      )}
-                      {item.bestWeight !== undefined &&
-                        item.bestReps !== undefined && (
-                          <>
-                            <span>•</span>
-                            <span>
-                              🎯 Terbaik: {item.bestWeight} kg × {item.bestReps}{" "}
-                              reps
-                            </span>
-                          </>
-                        )}
-                      {item.totalSets > 1 && item.sessionMode !== "other" && (
-                        <>
-                          <span>•</span>
-                          <span>
-                            ✅ {item.setsCompleted}/{item.totalSets} set
-                          </span>
-                        </>
-                      )}
-                    </div>
-
-                    {item.note && (
-                      <p className="text-[11px] text-stone-500 bg-white p-2 rounded-xl border border-stone-100 font-medium italic">
-                        "{item.note}"
-                      </p>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-
-            {workoutHistory.length > 0 && (
-              <button
-                onClick={async () => {
-                  if (confirm("Hapus seluruh riwayat latihan tersimpan?")) {
-                    setWorkoutHistory([]);
-                    localStorage.removeItem(
-                      `gym_workout_history_${storageKey}`,
-                    );
-                    localStorage.removeItem(`gym_progress_logs_${storageKey}`);
-                    await syncTrainingDataToCloud({ workout_history: [] });
-                    try {
-                      const {
-                        data: { user },
-                      } = await supabase.auth.getUser();
-                      if (user) {
-                        await supabase
-                          .from("workout_progress_logs")
-                          .delete()
-                          .eq("user_id", user.id);
-                      }
-                    } catch (err) {
-                      console.error(
-                        "Gagal menghapus progres dari Supabase:",
-                        err,
-                      );
-                    }
-                  }
-                }}
-                className="w-full bg-red-50 hover:bg-red-100 text-red-700 font-bold text-xs py-2.5 rounded-xl border border-red-200 transition-colors cursor-pointer"
-              >
-                Hapus Semua Riwayat
-              </button>
             )}
           </div>
         </div>
       )}
 
-      {/* MODAL KONFIRMASI SELESAIKAN LATIHAN HARI INI */}
-      {showCompleteTodayModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-5 shadow-2xl border border-stone-100 text-center">
-            <div className="flex justify-end -mb-2">
+      {/* MODAL RIWAYAT */}
+      {showHistoryModal && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 border border-stone-200 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-xl font-serif font-bold text-stone-900">
+                  Riwayat Latihan
+                </h3>
+                <p className="text-xs text-stone-500">
+                  Catatan latihan yang telah kamu selesaikan
+                </p>
+              </div>
               <button
-                type="button"
-                onClick={() => setShowCompleteTodayModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold text-xs cursor-pointer"
+                onClick={() => setShowHistoryModal(false)}
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
               >
                 ✕
               </button>
             </div>
 
-            <div className="space-y-2">
-              <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-                KONFIRMASI SESI HARIAN
-              </span>
-              <h3 className="text-xl font-serif font-bold text-stone-900 leading-snug">
-                {isTodayCompleted
-                  ? "Batalkan status latihan hari ini?"
-                  : "Apakah Anda yakin selesaikan latihan hari ini?"}
-              </h3>
-              <p className="text-xs text-stone-500 leading-relaxed">
-                {isTodayCompleted
-                  ? "Tanda selesai hari ini pada kartu Konsistensi Latihan di Beranda akan dikembalikan menjadi belum selesai."
-                  : "Progres hari ini akan langsung ditandai selesai (✓) dan menambah hitungan hari beruntun di Beranda."}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowCompleteTodayModal(false)}
-                className="w-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-2xl transition-colors cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmToggleCompleteToday}
-                className={`w-full font-bold text-xs py-3 rounded-2xl shadow-sm transition-all cursor-pointer ${
-                  isTodayCompleted
-                    ? "bg-red-600 hover:bg-red-700 text-white"
-                    : "bg-[#0e4d35] hover:bg-[#093625] text-white"
-                }`}
-              >
-                {isTodayCompleted ? "Ya, Batalkan" : "Ya, Selesaikan"}
-              </button>
-            </div>
+            {workoutHistory.length === 0 ? (
+              <div className="text-center py-8 space-y-1">
+                <p className="text-sm font-bold text-stone-700">
+                  Belum ada riwayat sesi
+                </p>
+                <p className="text-xs text-stone-400">
+                  Pilih salah satu alat dan klik &quot;Simpan &amp; Selesai
+                  Latihan&quot;.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {workoutHistory.map((log) => (
+                  <div
+                    key={log.id}
+                    className="p-4 rounded-2xl bg-stone-50 border border-stone-200/80 space-y-2"
+                  >
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <span className="text-[10px] font-bold text-[#0e4d35] uppercase">
+                          {log.category}
+                        </span>
+                        <h4 className="font-bold text-sm text-stone-900">
+                          {log.title}
+                        </h4>
+                        <span className="text-[11px] text-stone-400">
+                          {log.date}
+                        </span>
+                      </div>
+                      <span className="bg-emerald-100 text-[#0e4d35] text-xs font-extrabold px-2.5 py-1 rounded-xl">
+                        {log.isCardio
+                          ? `${log.calories} kcal`
+                          : log.sessionMode === "other"
+                            ? log.rounds > 0
+                              ? `${log.rounds} ronde`
+                              : log.duration
+                            : `${(log.totalVolume || 0).toLocaleString("id-ID")} kg`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-stone-600 pt-1 border-t border-stone-200/60">
+                      <span>Durasi: {log.duration}</span>
+                      <span>
+                        {log.isCardio
+                          ? "Sesi Kardio"
+                          : log.sessionMode === "other"
+                            ? "Sesi Mandiri"
+                            : `Set: ${log.setsCompleted}/${log.totalSets}`}
+                      </span>
+                    </div>
+                    {log.note && (
+                      <p className="text-[11px] italic text-stone-500">
+                        Catatan: &quot;{log.note}&quot;
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

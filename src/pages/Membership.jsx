@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const GRACE_PERIOD_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari masa tenggang
@@ -69,7 +69,7 @@ const MEMBERSHIP_PLANS = [
   },
 ];
 
-// Hitung batas kedaluwarsa tepat pukul 00:00 WIB (menyambung jika paket bulanan masih aktif)
+// Hitung batas kedaluwarsa tepat pukul 00:00 WIB (menyambung jika paket masih aktif)
 const getMidnightExpiryIso = (daysToAdd = 1, currentExpiryIso = null) => {
   const now = new Date();
   const baseDate =
@@ -103,7 +103,15 @@ const formatExpiryIndo = (isoString) => {
   return `00:00 WIB (${datePart})`;
 };
 
+const getRemainingDays = (isoString) => {
+  if (!isoString) return 0;
+  const diffMs = new Date(isoString).getTime() - Date.now();
+  if (Number.isNaN(diffMs) || diffMs <= 0) return 0;
+  return Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
+};
+
 export default function Membership({
+  userId = "",
   isVip = false,
   setIsVip,
   accountKey = "guest",
@@ -111,6 +119,7 @@ export default function Membership({
   const membershipStorageKey = `gym_membership_${accountKey}`;
   const vipStorageKey = `gym_vip_${accountKey}`;
 
+  const [authUserId, setAuthUserId] = useState(userId || null);
   const [membershipInfo, setMembershipInfo] = useState(null);
   const [isReturningMember, setIsReturningMember] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
@@ -119,6 +128,12 @@ export default function Membership({
   const [showTermsModal, setShowTermsModal] = useState(false);
   const [paymentSuccessBanner, setPaymentSuccessBanner] = useState(null);
   const [paymentErrorBanner, setPaymentErrorBanner] = useState(null);
+
+  useEffect(() => {
+    if (userId) {
+      setAuthUserId(userId);
+    }
+  }, [userId]);
 
   // Sinkronkan status VIP & deteksi otomatis Member Baru vs Member Lama
   const syncMembershipState = useCallback(async () => {
@@ -138,23 +153,32 @@ export default function Membership({
     }
 
     try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      let activeUid = userId || authUserId;
+      if (!activeUid) {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        activeUid = user?.id || null;
+        if (activeUid) setAuthUserId(activeUid);
+      }
 
-      if (user) {
-        await supabase.rpc("check_my_vip_status");
+      if (activeUid) {
+        try {
+          await supabase.rpc("check_my_vip_status");
+        } catch {
+          // Abaikan jika RPC belum tersedia
+        }
 
         const [profileRes, monthlyHistoryRes] = await Promise.all([
           supabase
             .from("profiles")
             .select("is_vip, vip_until, is_registered_member")
-            .eq("id", user.id)
+            .eq("id", activeUid)
             .maybeSingle(),
           supabase
             .from("gym_payments")
             .select("plan_name, vip_until")
-            .eq("user_id", user.id)
+            .eq("user_id", activeUid)
             .in("plan_name", ["Member Baru", "Member Lama"])
             .order("vip_until", { ascending: false })
             .limit(1),
@@ -183,7 +207,7 @@ export default function Membership({
           await supabase
             .from("profiles")
             .update({ is_registered_member: false })
-            .eq("id", user.id);
+            .eq("id", activeUid);
         }
 
         setIsReturningMember(eligibleForRenewal);
@@ -232,11 +256,38 @@ export default function Membership({
     }
 
     setMembershipInfo(validLocal);
-  }, [membershipStorageKey, vipStorageKey, isVip, setIsVip]);
+  }, [
+    userId,
+    authUserId,
+    membershipStorageKey,
+    vipStorageKey,
+    isVip,
+    setIsVip,
+  ]);
 
   useEffect(() => {
     syncMembershipState();
   }, [syncMembershipState]);
+
+  const remainingDays = useMemo(
+    () =>
+      isVip && membershipInfo?.expiresAt
+        ? getRemainingDays(membershipInfo.expiresAt)
+        : 0,
+    [isVip, membershipInfo],
+  );
+
+  // Cek apakah user sedang memiliki paket bulanan aktif (untuk mencegah tertimpa paket harian)
+  const hasActiveMonthlyPlan = useMemo(() => {
+    if (!isVip || !membershipInfo?.expiresAt) return false;
+    if (new Date(membershipInfo.expiresAt).getTime() <= Date.now())
+      return false;
+    return (
+      membershipInfo.planId === "new_member" ||
+      membershipInfo.planId === "renewal" ||
+      remainingDays > 1
+    );
+  }, [isVip, membershipInfo, remainingDays]);
 
   const formatRupiah = (amount) =>
     new Intl.NumberFormat("id-ID", {
@@ -263,7 +314,8 @@ export default function Membership({
         data: { user },
       } = await supabase.auth.getUser();
 
-      if (!user) {
+      const activeUid = user?.id || authUserId || userId;
+      if (!activeUid) {
         throw new Error(
           "Sesi login tidak ditemukan. Silakan login ulang terlebih dahulu.",
         );
@@ -283,7 +335,7 @@ export default function Membership({
             order_id: orderId,
             gross_amount: selectedPlan.price,
             plan_name: selectedPlan.name,
-            customer_email: user.email || "member@gymplatform.id",
+            customer_email: user?.email || "member@gymplatform.id",
           },
         });
 
@@ -335,11 +387,11 @@ export default function Membership({
               vip_until: expiredDateIso,
               is_registered_member: becomesRegisteredMember,
             })
-            .eq("id", user.id);
+            .eq("id", activeUid);
 
           try {
             await supabase.from("gym_payments").insert({
-              user_id: user.id,
+              user_id: activeUid,
               order_id: result?.order_id || orderId,
               plan_name: planToActivate.name,
               amount: planToActivate.price,
@@ -375,6 +427,8 @@ export default function Membership({
             setIsVip(true);
           }
           window.dispatchEvent(new Event("gym_home_local_change"));
+          window.dispatchEvent(new Event("gym_home_sync"));
+          window.dispatchEvent(new Event("gym_membership_updated"));
 
           setPaymentSuccessBanner(
             `Pembayaran ${planToActivate.name} (${currentInvoice}) berhasil! Akun aktif sebagai Member VIP hingga ${formatExpiryIndo(expiredDateIso)}.`,
@@ -406,13 +460,22 @@ export default function Membership({
     }
   };
 
+  // Estimasi tanggal kedaluwarsa baru saat modal checkout terbuka
+  const projectedExpiryIso = useMemo(() => {
+    if (!selectedPlan) return null;
+    return getMidnightExpiryIso(
+      selectedPlan.durationDays,
+      membershipInfo?.expiresAt,
+    );
+  }, [selectedPlan, membershipInfo]);
+
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
       {/* HEADER HALAMAN */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-            MEMBERSHIP VIP & HARGA
+            MEMBERSHIP VIP &amp; HARGA
           </span>
           <h1 className="text-3xl sm:text-4xl font-serif font-bold text-stone-900 tracking-tight">
             Pilih paket yang{" "}
@@ -452,6 +515,12 @@ export default function Membership({
               {isVip && membershipInfo ? (
                 <>
                   {membershipInfo.planName}
+                  {remainingDays > 0 && (
+                    <span className="text-[#0e4d35] font-bold">
+                      {" "}
+                      ({remainingDays} hari tersisa)
+                    </span>
+                  )}
                   {membershipInfo.expiresAt && (
                     <span className="text-stone-500 font-medium">
                       {" "}
@@ -510,7 +579,8 @@ export default function Membership({
 
           const isLockedByTier =
             (plan.id === "renewal" && !isReturningMember) ||
-            (plan.id === "new_member" && isReturningMember);
+            (plan.id === "new_member" && isReturningMember) ||
+            (plan.id === "daily" && hasActiveMonthlyPlan);
 
           const isDisabled =
             isProcessing ||
@@ -522,6 +592,14 @@ export default function Membership({
             buttonLabel = "Khusus Member Terdaftar";
           } else if (plan.id === "new_member" && isReturningMember) {
             buttonLabel = "Sudah Terdaftar Member";
+          } else if (plan.id === "daily" && hasActiveMonthlyPlan) {
+            buttonLabel = "Termasuk Paket Bulanan";
+          } else if (
+            plan.id === "renewal" &&
+            isReturningMember &&
+            hasActiveMonthlyPlan
+          ) {
+            buttonLabel = "Perpanjang (+30 Hari)";
           } else if (isCurrentActivePlan) {
             buttonLabel =
               plan.id === "daily"
@@ -700,7 +778,7 @@ export default function Membership({
           onClick={() => setShowTermsModal(true)}
           className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3 rounded-2xl transition-all cursor-pointer shrink-0"
         >
-          Lihat syarat & ketentuan
+          Lihat syarat &amp; ketentuan
         </button>
       </div>
 
@@ -749,6 +827,15 @@ export default function Membership({
                 </div>
               )}
 
+              {projectedExpiryIso && (
+                <div className="flex justify-between text-stone-600">
+                  <span>Masa Aktif Baru</span>
+                  <span className="font-bold text-[#0e4d35]">
+                    s.d. {formatExpiryIndo(projectedExpiryIso)}
+                  </span>
+                </div>
+              )}
+
               <div className="pt-2 border-t border-stone-200 flex justify-between items-center">
                 <span className="font-bold text-stone-900">Total Tagihan</span>
                 <span className="text-base font-serif font-bold text-[#0e4d35]">
@@ -756,6 +843,14 @@ export default function Membership({
                 </span>
               </div>
             </div>
+
+            {selectedPlan.durationDays >= 30 && remainingDays > 0 && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-3.5 py-2.5 text-[11px] text-[#0e4d35] font-medium">
+                Sisa masa aktif saat ini (<strong>{remainingDays} hari</strong>)
+                tidak akan hangus — durasi <strong>+30 hari</strong> akan
+                langsung ditambahkan ke tanggal kedaluwarsa Anda.
+              </div>
+            )}
 
             <p className="text-[11px] text-stone-500 leading-relaxed">
               Klik tombol di bawah untuk membuka jendela pembayaran resmi{" "}
@@ -795,7 +890,7 @@ export default function Membership({
                   INFORMASI KEANGGOTAAN
                 </span>
                 <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Syarat & Ketentuan Paket
+                  Syarat &amp; Ketentuan Paket
                 </h3>
               </div>
               <button

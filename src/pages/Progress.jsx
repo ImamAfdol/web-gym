@@ -1,49 +1,23 @@
-import React, {
-  useState,
-  useEffect,
-  useMemo,
-  useRef,
-  useCallback,
-} from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { supabase } from "../lib/supabaseClient";
 
-const WORKOUT_CATEGORIES = [
-  "Semua Jenis",
+const PROGRESS_CATEGORIES = [
+  "Semua Kategori",
   "Dada (Chest)",
   "Punggung (Back)",
-  "Kaki (Legs)",
   "Bahu (Shoulders)",
   "Lengan (Arms)",
+  "Kaki (Legs)",
   "Core & Perut",
   "Kardio",
   "Non-Beban / Bodyweight",
+  "Full Body / Sesi Harian",
 ];
 
-const TIMEFRAME_OPTIONS = [
-  { id: "daily", label: "Harian (7 Hari)" },
-  { id: "monthly", label: "Bulanan" },
-  { id: "yearly", label: "Tahunan" },
-];
-
-const NON_WEIGHT_CATEGORIES = [
+const DURATION_ONLY_CATEGORIES = [
   "Kardio",
-  "Core & Perut",
   "Non-Beban / Bodyweight",
-];
-
-const MONTH_SHORT_ID = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "Mei",
-  "Jun",
-  "Jul",
-  "Agu",
-  "Sep",
-  "Okt",
-  "Nov",
-  "Des",
+  "Full Body / Sesi Harian",
 ];
 
 const getLocalDateKey = (dateObj = new Date()) => {
@@ -53,81 +27,46 @@ const getLocalDateKey = (dateObj = new Date()) => {
   return `${year}-${month}-${day}`;
 };
 
-const formatIndoShortDate = (dateStr) => {
+const formatShortIndoDate = (dateStr) => {
   if (!dateStr) return "-";
-  const cleanDate = String(dateStr).split("T")[0];
-  const parts = cleanDate.split("-").map(Number);
-
-  const dateObj =
-    parts.length === 3
-      ? new Date(parts[0], parts[1] - 1, parts[2])
-      : new Date(dateStr);
-
-  if (Number.isNaN(dateObj.getTime())) return dateStr;
-
+  const parts = dateStr.split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dateStr;
+  const [y, m, d] = parts;
+  const dateObj = new Date(y, m - 1, d);
   return dateObj.toLocaleDateString("id-ID", {
-    weekday: "long",
+    day: "numeric",
+    month: "short",
+  });
+};
+
+const formatFullIndoDate = (dateStr) => {
+  if (!dateStr) return "-";
+  const parts = dateStr.split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dateStr;
+  const [y, m, d] = parts;
+  const dateObj = new Date(y, m - 1, d);
+  return dateObj.toLocaleDateString("id-ID", {
+    weekday: "short",
     day: "numeric",
     month: "short",
     year: "numeric",
   });
 };
 
-const mapHistoryItemToProgress = (item) => {
-  const titleLower = (item.title || "").toLowerCase();
-  let category = item.progressCategory || "Dada (Chest)";
-
-  if (!item.progressCategory) {
-    if (item.sessionMode === "cardio" || item.category === "Cardio") {
-      category = "Kardio";
-    } else if (item.sessionMode === "other") {
-      category = "Non-Beban / Bodyweight";
-    } else if (item.category === "Core" || titleLower.includes("twister")) {
-      category = "Core & Perut";
-    } else if (item.category === "Chest") {
-      category = "Dada (Chest)";
-    } else if (item.category === "Back") {
-      category = "Punggung (Back)";
-    } else if (item.category === "Shoulders") {
-      category = "Bahu (Shoulders)";
-    } else if (item.category === "Arms") {
-      category = "Lengan (Arms)";
-    } else if (item.category === "Legs" || item.category === "Lower Body") {
-      category = "Kaki (Legs)";
-    } else if (titleLower.includes("pulldown") || titleLower.includes("row")) {
-      category = "Punggung (Back)";
-    } else if (titleLower.includes("single cable")) {
-      category = "Bahu (Shoulders)";
-    } else if (titleLower.includes("dumbbell")) {
-      category = "Lengan (Arms)";
-    }
+const safeParseJson = (raw, fallback) => {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
   }
-
-  let durationMins = Number(item.durationMinutes) || 0;
-  if (!durationMins && typeof item.duration === "string") {
-    const [m, s] = item.duration.split(":").map(Number);
-    const totalSecs = (m || 0) * 60 + (s || 0);
-    durationMins = Math.max(1, Math.round(totalSecs / 60));
-  }
-
-  return {
-    id: String(item.id || `${item.isoDate || getLocalDateKey()}-${item.title}`),
-    date: item.isoDate || getLocalDateKey(),
-    category,
-    exercise: item.title || "Latihan",
-    weight: Number(item.bestWeight) || 0,
-    sets: Number(item.totalSets) || 1,
-    reps: Number(item.bestReps) || 1,
-    totalVolume: Number(item.totalVolume) || 0,
-    duration: durationMins || 1,
-  };
 };
 
-const mapRowToProgress = (row) => ({
+const mapRowToProgressLog = (row) => ({
   id: row.id,
-  date: String(row.workout_date).split("T")[0],
-  category: row.category,
-  exercise: row.exercise,
+  date: row.workout_date || getLocalDateKey(),
+  category: row.category || "Dada (Chest)",
+  exercise: row.exercise || "Sesi Latihan",
   weight: Number(row.weight) || 0,
   sets: Number(row.sets) || 1,
   reps: Number(row.reps) || 1,
@@ -135,751 +74,774 @@ const mapRowToProgress = (row) => ({
   duration: Number(row.duration_minutes) || 0,
 });
 
-const readLocalBackupLogs = (storageKey, historyStorageKey) => {
-  const collected = [];
-  const seenIds = new Set();
-
-  const keysToCheck = [
-    storageKey,
-    historyStorageKey,
-    "gym_progress_logs_guest",
-    "gym_workout_history_guest",
-  ];
-
-  keysToCheck.forEach((key) => {
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-
-      parsed.forEach((entry) => {
-        const normalized = entry.exercise
-          ? {
-              id: String(entry.id || `${entry.date}-${entry.exercise}`),
-              date: entry.date || getLocalDateKey(),
-              category: entry.category || "Dada (Chest)",
-              exercise: entry.exercise || "Latihan",
-              weight: Number(entry.weight) || 0,
-              sets: Number(entry.sets) || 1,
-              reps: Number(entry.reps) || 1,
-              totalVolume: Number(entry.totalVolume) || 0,
-              duration: Number(entry.duration) || 1,
-            }
-          : mapHistoryItemToProgress(entry);
-
-        if (!seenIds.has(normalized.id)) {
-          seenIds.add(normalized.id);
-          collected.push(normalized);
-        }
-      });
-    } catch {
-      // Abaikan JSON lokal yang rusak
-    }
-  });
-
-  return collected;
-};
-
-export default function Progress({ accountKey = "guest", setActiveMenu }) {
-  const storageKey = `gym_progress_logs_${accountKey}`;
-  const historyStorageKey = `gym_workout_history_${accountKey}`;
-
+export default function Progress({
+  userId = "",
+  accountKey = "guest",
+  setActiveMenu,
+}) {
+  const [authUserId, setAuthUserId] = useState(userId || null);
   const [logs, setLogs] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [syncStatus, setSyncStatus] = useState("checking"); // "synced" | "local" | "checking"
-  const [timeframe, setTimeframe] = useState("daily");
-  const [selectedCategory, setSelectedCategory] = useState("Semua Jenis");
+  const [deletingId, setDeletingId] = useState(null);
 
-  const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
-  const [isTimeframeDropdownOpen, setIsTimeframeDropdownOpen] = useState(false);
-  const categoryDropdownRef = useRef(null);
-  const timeframeDropdownRef = useRef(null);
+  const [selectedCategory, setSelectedCategory] = useState("Semua Kategori");
+  const [chartMetric, setChartMetric] = useState("weight"); // "weight" | "volume" | "duration"
+  const [searchQuery, setSearchQuery] = useState("");
+  const [hoveredPointIdx, setHoveredPointIdx] = useState(null);
 
   useEffect(() => {
-    const handleClickOutside = (event) => {
-      if (
-        categoryDropdownRef.current &&
-        !categoryDropdownRef.current.contains(event.target)
-      ) {
-        setIsCategoryDropdownOpen(false);
-      }
-      if (
-        timeframeDropdownRef.current &&
-        !timeframeDropdownRef.current.contains(event.target)
-      ) {
-        setIsTimeframeDropdownOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+    if (userId) {
+      setAuthUserId(userId);
+    }
+  }, [userId]);
 
-  const isNonWeightCategory = NON_WEIGHT_CATEGORIES.includes(selectedCategory);
+  const storageKey = (
+    authUserId ||
+    userId ||
+    accountKey ||
+    "guest"
+  ).toLowerCase();
 
-  const loadLogs = useCallback(async () => {
+  const persistLocalLogs = useCallback(
+    (nextLogs) => {
+      const serialized = JSON.stringify(nextLogs);
+      try {
+        localStorage.setItem(`gym_progress_logs_${storageKey}`, serialized);
+        const fallbackKey = (accountKey || "guest").toLowerCase();
+        if (fallbackKey !== storageKey) {
+          localStorage.setItem(`gym_progress_logs_${fallbackKey}`, serialized);
+        }
+      } catch {
+        // Abaikan jika penyimpanan penuh
+      }
+    },
+    [storageKey, accountKey],
+  );
+
+  const readLocalLogs = useCallback(() => {
+    const primary = safeParseJson(
+      localStorage.getItem(`gym_progress_logs_${storageKey}`),
+      null,
+    );
+    if (Array.isArray(primary)) return primary;
+
+    const fallbackKey = (accountKey || "guest").toLowerCase();
+    const fallback = safeParseJson(
+      localStorage.getItem(`gym_progress_logs_${fallbackKey}`),
+      [],
+    );
+    return Array.isArray(fallback) ? fallback : [];
+  }, [storageKey, accountKey]);
+
+  const syncProgressLogs = useCallback(async () => {
     setIsLoading(true);
-    const localBackup = readLocalBackupLogs(storageKey, historyStorageKey);
+    const cached = readLocalLogs();
+    if (cached.length > 0) {
+      setLogs(cached);
+    }
 
     try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      let activeUid = userId || authUserId;
+      if (!activeUid) {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        activeUid = user?.id || null;
+        if (activeUid) {
+          setAuthUserId(activeUid);
+        }
+      }
 
-      if (user) {
+      if (activeUid) {
         const { data, error } = await supabase
           .from("workout_progress_logs")
           .select("*")
-          .eq("user_id", user.id)
+          .eq("user_id", activeUid)
           .order("workout_date", { ascending: false })
-          .order("created_at", { ascending: false });
+          .order("id", { ascending: false });
 
         if (!error && Array.isArray(data)) {
-          if (data.length === 0 && localBackup.length > 0) {
-            const rowsToMigrate = localBackup.map((item) => ({
-              user_id: user.id,
-              workout_date: item.date,
-              category: item.category,
-              exercise: item.exercise,
-              weight: item.weight,
-              sets: item.sets,
-              reps: item.reps,
-              total_volume: item.totalVolume,
-              duration_minutes: item.duration,
-              client_ref_id: String(item.id),
-            }));
-
-            const { data: migratedData, error: migrateError } = await supabase
-              .from("workout_progress_logs")
-              .upsert(rowsToMigrate, {
-                onConflict: "user_id,client_ref_id",
-                ignoreDuplicates: true,
-              })
-              .select("*");
-
-            if (!migrateError && Array.isArray(migratedData)) {
-              const mappedMigrated = migratedData.map(mapRowToProgress);
-              setLogs(mappedMigrated);
-              localStorage.setItem(storageKey, JSON.stringify(mappedMigrated));
-              localStorage.removeItem("gym_progress_logs_guest");
-              localStorage.removeItem("gym_workout_history_guest");
-              setSyncStatus("synced");
-              setIsLoading(false);
-              return;
-            }
-          }
-
-          const dbMapped = data.map(mapRowToProgress);
-          setLogs(dbMapped);
-          localStorage.setItem(storageKey, JSON.stringify(dbMapped));
-          setSyncStatus("synced");
+          const mapped = data.map(mapRowToProgressLog);
+          setLogs(mapped);
+          persistLocalLogs(mapped);
           setIsLoading(false);
           return;
         }
       }
     } catch (err) {
-      console.error("Gagal memuat progres dari Supabase:", err);
+      console.error("Gagal menyinkronkan progres latihan:", err);
+    } finally {
+      setIsLoading(false);
     }
-
-    setLogs(localBackup);
-    setSyncStatus("local");
-    setIsLoading(false);
-  }, [storageKey, historyStorageKey]);
+  }, [userId, authUserId, readLocalLogs, persistLocalLogs]);
 
   useEffect(() => {
-    loadLogs();
+    syncProgressLogs();
+
+    const handleRealtimeRefresh = () => {
+      syncProgressLogs();
+    };
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(() => {
-      loadLogs();
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "TOKEN_REFRESHED") return;
+      if (event === "SIGNED_OUT" || !session?.user?.id) {
+        setAuthUserId(null);
+        setLogs([]);
+        return;
+      }
+      setAuthUserId(session.user.id);
+      syncProgressLogs();
     });
+
+    window.addEventListener("gym_workout_completed", handleRealtimeRefresh);
+    window.addEventListener("gym_home_sync", handleRealtimeRefresh);
+    window.addEventListener("storage", handleRealtimeRefresh);
+    window.addEventListener("focus", handleRealtimeRefresh);
 
     return () => {
       subscription?.unsubscribe();
+      window.removeEventListener(
+        "gym_workout_completed",
+        handleRealtimeRefresh,
+      );
+      window.removeEventListener("gym_home_sync", handleRealtimeRefresh);
+      window.removeEventListener("storage", handleRealtimeRefresh);
+      window.removeEventListener("focus", handleRealtimeRefresh);
     };
-  }, [loadLogs]);
+  }, [syncProgressLogs]);
 
-  const filteredByCategory = useMemo(() => {
-    if (selectedCategory === "Semua Jenis") return logs;
-    return logs.filter((item) => item.category === selectedCategory);
-  }, [logs, selectedCategory]);
+  // Otomatis sesuaikan metrik grafik jika kategori non-beban dipilih
+  const handleSelectCategory = (cat) => {
+    setSelectedCategory(cat);
+    setHoveredPointIdx(null);
+    if (DURATION_ONLY_CATEGORIES.includes(cat)) {
+      setChartMetric("duration");
+    } else if (chartMetric === "duration") {
+      setChartMetric("weight");
+    }
+  };
 
-  const chartData = useMemo(() => {
-    const now = new Date();
+  // Hapus satu catatan progres dari Supabase & cache lokal
+  const handleDeleteLog = async (logId) => {
+    if (!logId || deletingId === logId) return;
+    if (!confirm("Hapus catatan progres latihan ini?")) return;
 
-    if (timeframe === "daily") {
-      const buckets = [];
-      for (let i = 6; i >= 0; i--) {
-        const d = new Date(now);
-        d.setDate(now.getDate() - i);
-        const key = getLocalDateKey(d);
-        const label = d.toLocaleDateString("id-ID", {
-          day: "2-digit",
-          month: "short",
-        });
-        const dayLogs = filteredByCategory.filter((item) => item.date === key);
-        const maxLoad = dayLogs.reduce(
-          (max, item) => Math.max(max, Number(item.weight) || 0),
-          0,
-        );
-        const totalDuration = dayLogs.reduce(
-          (sum, item) => sum + (Number(item.duration) || 0),
-          0,
-        );
-
-        buckets.push({
-          key,
-          label,
-          fullLabel: d.toLocaleDateString("id-ID", {
-            weekday: "long",
-            day: "numeric",
-            month: "long",
-            year: "numeric",
-          }),
-          weight: maxLoad,
-          duration: totalDuration,
-        });
+    setDeletingId(logId);
+    try {
+      const activeUid = authUserId || userId;
+      if (activeUid) {
+        await supabase
+          .from("workout_progress_logs")
+          .delete()
+          .eq("id", logId)
+          .eq("user_id", activeUid);
       }
-      return buckets;
+
+      const updated = logs.filter((item) => item.id !== logId);
+      setLogs(updated);
+      persistLocalLogs(updated);
+    } catch (err) {
+      console.error("Gagal menghapus log progres:", err);
+    } finally {
+      setDeletingId(null);
     }
+  };
 
-    if (timeframe === "monthly") {
-      const currentYear = now.getFullYear();
-      return MONTH_SHORT_ID.map((monthName, idx) => {
-        const prefix = `${currentYear}-${String(idx + 1).padStart(2, "0")}`;
-        const monthLogs = filteredByCategory.filter((item) =>
-          item.date.startsWith(prefix),
-        );
-        const maxLoad = monthLogs.reduce(
-          (max, item) => Math.max(max, Number(item.weight) || 0),
-          0,
-        );
-        const totalDuration = monthLogs.reduce(
-          (sum, item) => sum + (Number(item.duration) || 0),
-          0,
-        );
+  // ==================== KALKULASI KPI RINGKASAN ====================
+  const stats = useMemo(() => {
+    const todayStr = getLocalDateKey();
+    const currentMonthPrefix = todayStr.slice(0, 7);
 
-        return {
-          key: prefix,
-          label: monthName,
-          fullLabel: `${monthName} ${currentYear}`,
-          weight: maxLoad,
-          duration: totalDuration,
-        };
-      });
-    }
+    const totalSessions = logs.length;
+    const monthSessions = logs.filter((l) =>
+      String(l.date || "").startsWith(currentMonthPrefix),
+    ).length;
 
-    const currentYear = now.getFullYear();
-    const years = [];
-    for (let y = currentYear - 4; y <= currentYear; y++) {
-      const yearStr = String(y);
-      const yearLogs = filteredByCategory.filter((item) =>
-        item.date.startsWith(yearStr),
-      );
-      const maxLoad = yearLogs.reduce(
-        (max, item) => Math.max(max, Number(item.weight) || 0),
-        0,
-      );
-      const totalDuration = yearLogs.reduce(
-        (sum, item) => sum + (Number(item.duration) || 0),
-        0,
-      );
-
-      years.push({
-        key: yearStr,
-        label: yearStr,
-        fullLabel: `Tahun ${yearStr}`,
-        weight: maxLoad,
-        duration: totalDuration,
-      });
-    }
-    return years;
-  }, [filteredByCategory, timeframe]);
-
-  const summaryStats = useMemo(() => {
-    const highestWeight = filteredByCategory.reduce(
-      (max, item) => Math.max(max, Number(item.weight) || 0),
+    const totalVolume = logs.reduce(
+      (sum, l) => sum + (Number(l.totalVolume) || 0),
       0,
     );
-    const totalDuration = filteredByCategory.reduce(
-      (sum, item) => sum + (Number(item.duration) || 0),
+
+    const totalDuration = logs.reduce(
+      (sum, l) => sum + (Number(l.duration) || 0),
       0,
     );
-    const totalVolume = filteredByCategory.reduce(
-      (sum, item) => sum + (Number(item.totalVolume) || 0),
-      0,
+
+    const uniqueDays = new Set(logs.map((l) => l.date).filter(Boolean)).size;
+
+    const weightedLogs = logs.filter((l) => Number(l.weight) > 0);
+    const topLiftLog = weightedLogs.reduce(
+      (best, curr) => (!best || curr.weight > best.weight ? curr : best),
+      null,
     );
+
     return {
-      highestWeight,
-      totalDuration,
+      totalSessions,
+      monthSessions,
       totalVolume,
-      totalSessions: filteredByCategory.length,
+      totalDuration,
+      uniqueDays,
+      topLiftLog,
     };
-  }, [filteredByCategory]);
+  }, [logs]);
 
-  const maxChartWeight = Math.max(
-    10,
-    ...chartData.map((d) => Number(d.weight) || 0),
-  );
-  const maxChartDuration = Math.max(
-    15,
-    ...chartData.map((d) => Number(d.duration) || 0),
-  );
+  // ==================== FILTER LOG & DATA GRAFIK ====================
+  const categoryFilteredLogs = useMemo(() => {
+    return logs.filter((item) => {
+      const matchesCat =
+        selectedCategory === "Semua Kategori" ||
+        item.category === selectedCategory;
+      const matchesQuery =
+        !searchQuery.trim() ||
+        item.exercise.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        item.category.toLowerCase().includes(searchQuery.toLowerCase());
+      return matchesCat && matchesQuery;
+    });
+  }, [logs, selectedCategory, searchQuery]);
 
-  const activeTimeframeObj =
-    TIMEFRAME_OPTIONS.find((opt) => opt.id === timeframe) ||
-    TIMEFRAME_OPTIONS[0];
+  // Titik grafik dikelompokkan per tanggal (maksimal 12 tanggal terakhir, urut kronologis)
+  const chartPoints = useMemo(() => {
+    const sourceLogs =
+      selectedCategory === "Semua Kategori"
+        ? logs
+        : logs.filter((l) => l.category === selectedCategory);
 
-  const periodBadgeLabel =
-    timeframe === "daily"
-      ? "7 Hari Terakhir"
-      : timeframe === "monthly"
-        ? "Per Bulan"
-        : "Per Tahun";
+    const byDateMap = new Map();
+    sourceLogs.forEach((log) => {
+      if (!log.date) return;
+      const prev = byDateMap.get(log.date) || {
+        date: log.date,
+        maxWeight: 0,
+        totalVolume: 0,
+        totalDuration: 0,
+        exercises: [],
+      };
+
+      prev.maxWeight = Math.max(prev.maxWeight, Number(log.weight) || 0);
+      prev.totalVolume += Number(log.totalVolume) || 0;
+      prev.totalDuration += Number(log.duration) || 0;
+      if (log.exercise && !prev.exercises.includes(log.exercise)) {
+        prev.exercises.push(log.exercise);
+      }
+      byDateMap.set(log.date, prev);
+    });
+
+    const sortedChronological = Array.from(byDateMap.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-12);
+
+    return sortedChronological.map((entry) => {
+      const value =
+        chartMetric === "volume"
+          ? entry.totalVolume
+          : chartMetric === "duration"
+            ? entry.totalDuration
+            : entry.maxWeight;
+      return {
+        ...entry,
+        value,
+      };
+    });
+  }, [logs, selectedCategory, chartMetric]);
+
+  const chartGeometry = useMemo(() => {
+    const width = 680;
+    const height = 220;
+    const padLeft = 44;
+    const padRight = 22;
+    const padTop = 22;
+    const padBottom = 34;
+    const innerW = width - padLeft - padRight;
+    const innerH = height - padTop - padBottom;
+
+    if (chartPoints.length === 0) {
+      return {
+        width,
+        height,
+        padLeft,
+        padRight,
+        padTop,
+        padBottom,
+        maxVal: 100,
+        coords: [],
+        linePath: "",
+        areaPath: "",
+      };
+    }
+
+    const rawMax = Math.max(...chartPoints.map((p) => p.value), 0);
+    const maxVal = rawMax > 0 ? Math.ceil(rawMax * 1.15) : 10;
+
+    const coords = chartPoints.map((pt, idx) => {
+      const x =
+        chartPoints.length === 1
+          ? padLeft + innerW / 2
+          : padLeft + (idx / (chartPoints.length - 1)) * innerW;
+      const ratio = Math.min(Math.max(pt.value / maxVal, 0), 1);
+      const y = padTop + innerH - ratio * innerH;
+      return {
+        ...pt,
+        x,
+        y,
+      };
+    });
+
+    const linePath = coords
+      .map(
+        (c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`,
+      )
+      .join(" ");
+
+    const baselineY = padTop + innerH;
+    const areaPath =
+      coords.length > 1
+        ? `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${baselineY} L ${coords[0].x.toFixed(1)} ${baselineY} Z`
+        : "";
+
+    return {
+      width,
+      height,
+      padLeft,
+      padRight,
+      padTop,
+      padBottom,
+      maxVal,
+      coords,
+      linePath,
+      areaPath,
+    };
+  }, [chartPoints]);
+
+  const metricUnit = chartMetric === "duration" ? "mnt" : "kg";
+  const metricLabel =
+    chartMetric === "volume"
+      ? "Total Volume Harian (kg)"
+      : chartMetric === "duration"
+        ? "Durasi Latihan Harian (menit)"
+        : "Beban Angkatan Tertinggi (kg)";
+
+  const activePoint =
+    hoveredPointIdx !== null && chartGeometry.coords[hoveredPointIdx]
+      ? chartGeometry.coords[hoveredPointIdx]
+      : chartGeometry.coords[chartGeometry.coords.length - 1] || null;
 
   return (
-    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
+    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
       {/* HEADER HALAMAN */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <span className="text-[10px] font-black text-[#047857] uppercase tracking-widest block">
-            PROGRES & STATISTIK
+            PROGRES &amp; STATISTIK
           </span>
           <h1 className="text-3xl sm:text-4xl font-serif font-bold text-stone-900 tracking-tight">
             Perkembangan{" "}
-            <span className="italic font-serif text-[#047857]">Latihan.</span>
+            <span className="italic font-serif text-[#047857]">latihanmu.</span>
           </h1>
           <p className="text-xs sm:text-sm text-stone-500 max-w-xl">
-            Statistik otomatis dari setiap sesi yang kamu selesaikan di menu
-            Latihan—tersinkron di seluruh perangkatmu.
+            Setiap sesi yang selesai di menu Latihan otomatis tercatat di sini
+            untuk memantau kenaikan beban, volume angkatan, dan durasi aktifmu.
           </p>
         </div>
 
         <button
           type="button"
           onClick={() => setActiveMenu && setActiveMenu("Training")}
-          className="bg-[#E3F2ED] hover:bg-[#047857] text-[#047857] hover:text-white font-bold text-xs px-4 py-2.5 rounded-2xl transition-colors cursor-pointer self-start sm:self-auto"
+          className="bg-[#047857] hover:bg-[#065f46] text-white text-xs font-bold px-5 py-3 rounded-2xl shadow-xs transition-all cursor-pointer self-start sm:self-end shrink-0"
         >
-          Ke Menu Latihan ➔
+          Mulai Latihan Baru ➔
         </button>
       </div>
 
-      {/* FILTER CUSTOM DROPDOWN */}
-      <div className="bg-white rounded-3xl p-4 sm:p-5 border border-stone-200/80 shadow-xs flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-          <div
-            ref={categoryDropdownRef}
-            className="relative flex-1 sm:flex-initial min-w-[220px]"
-          >
-            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block mb-1.5">
-              Jenis Latihan
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setIsCategoryDropdownOpen((prev) => !prev);
-                setIsTimeframeDropdownOpen(false);
-              }}
-              className={`w-full px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center justify-between space-x-2 cursor-pointer border ${
-                isCategoryDropdownOpen
-                  ? "bg-[#E3F2ED] text-[#047857] border-emerald-300 font-extrabold shadow-2xs"
-                  : "bg-stone-50 text-stone-800 border-stone-200/90 hover:bg-stone-100/80"
-              }`}
-            >
-              <span className="truncate">{selectedCategory}</span>
-              <svg
-                className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
-                  isCategoryDropdownOpen ? "rotate-180" : ""
-                }`}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
-            </button>
-
-            {isCategoryDropdownOpen && (
-              <div className="absolute left-0 mt-2 w-64 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50 max-h-72 overflow-y-auto">
-                {WORKOUT_CATEGORIES.map((cat) => {
-                  const isSubActive = selectedCategory === cat;
-                  return (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => {
-                        setSelectedCategory(cat);
-                        setIsCategoryDropdownOpen(false);
-                      }}
-                      className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
-                        isSubActive
-                          ? "bg-[#E3F2ED] text-[#047857] hover:bg-[#047857] hover:text-white"
-                          : "text-stone-700 hover:bg-[#047857] hover:text-white"
-                      }`}
-                    >
-                      <span className="text-xs font-bold block truncate">
-                        {cat}
-                      </span>
-                      {isSubActive && (
-                        <span className="text-[11px] font-black shrink-0 ml-2">
-                          ✓
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div
-            ref={timeframeDropdownRef}
-            className="relative flex-1 sm:flex-initial min-w-[180px]"
-          >
-            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block mb-1.5">
-              Periode Waktu
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setIsTimeframeDropdownOpen((prev) => !prev);
-                setIsCategoryDropdownOpen(false);
-              }}
-              className={`w-full px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center justify-between space-x-2 cursor-pointer border ${
-                isTimeframeDropdownOpen
-                  ? "bg-[#E3F2ED] text-[#047857] border-emerald-300 font-extrabold shadow-2xs"
-                  : "bg-stone-50 text-stone-800 border-stone-200/90 hover:bg-stone-100/80"
-              }`}
-            >
-              <span className="truncate">{activeTimeframeObj.label}</span>
-              <svg
-                className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${
-                  isTimeframeDropdownOpen ? "rotate-180" : ""
-                }`}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
-            </button>
-
-            {isTimeframeDropdownOpen && (
-              <div className="absolute left-0 mt-2 w-52 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
-                {TIMEFRAME_OPTIONS.map((opt) => {
-                  const isSubActive = timeframe === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        setTimeframe(opt.id);
-                        setIsTimeframeDropdownOpen(false);
-                      }}
-                      className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
-                        isSubActive
-                          ? "bg-[#E3F2ED] text-[#047857] hover:bg-[#047857] hover:text-white"
-                          : "text-stone-700 hover:bg-[#047857] hover:text-white"
-                      }`}
-                    >
-                      <span className="text-xs font-bold block truncate">
-                        {opt.label}
-                      </span>
-                      {isSubActive && (
-                        <span className="text-[11px] font-black shrink-0 ml-2">
-                          ✓
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] font-semibold text-stone-500 bg-[#F9F8F3] border border-stone-200/70 px-3.5 py-2.5 rounded-2xl self-start sm:self-end">
-          <span
-            className={`w-2 h-2 rounded-full ${
-              syncStatus === "synced" ? "bg-emerald-500" : "bg-amber-400"
-            }`}
-          ></span>
-          <span>
-            {syncStatus === "synced"
-              ? "Tersinkron ke Cloud Supabase"
-              : "Tersimpan di Perangkat (Login untuk Sync)"}
+      {/* 4 KARTU KPI RINGKASAN */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
+          <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+            TOTAL SESI TERCATAT
           </span>
-        </div>
-      </div>
-
-      {/* KARTU RINGKASAN */}
-      <div
-        className={`grid grid-cols-1 ${
-          isNonWeightCategory ? "sm:grid-cols-2" : "sm:grid-cols-3"
-        } gap-4`}
-      >
-        {!isNonWeightCategory && (
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs">
-            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-              BEBAN TERTINGGI (PR)
+          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+            {stats.totalSessions}{" "}
+            <span className="text-xs font-sans font-semibold text-stone-500">
+              sesi
             </span>
-            <p className="text-3xl font-serif font-bold text-stone-900 mt-1">
-              {summaryStats.highestWeight.toLocaleString("id-ID")}{" "}
-              <span className="text-xs font-sans font-semibold text-[#047857]">
-                kg
-              </span>
-            </p>
-            <p className="text-[11px] text-stone-500 mt-1">
-              Total volume: {summaryStats.totalVolume.toLocaleString("id-ID")}{" "}
-              kg
-            </p>
-          </div>
-        )}
+          </p>
+          <p className="text-[11px] font-semibold text-[#047857]">
+            {stats.monthSessions} sesi pada bulan ini
+          </p>
+        </div>
 
-        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs">
+        <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
+          <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+            TOTAL VOLUME BEBAN
+          </span>
+          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+            {stats.totalVolume.toLocaleString("id-ID")}{" "}
+            <span className="text-xs font-sans font-semibold text-stone-500">
+              kg
+            </span>
+          </p>
+          <p className="text-[11px] text-stone-500 font-medium">
+            {stats.topLiftLog
+              ? `Rekor: ${stats.topLiftLog.weight} kg (${stats.topLiftLog.exercise})`
+              : "Akumulasi beban × set × reps"}
+          </p>
+        </div>
+
+        <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
           <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
             TOTAL DURASI LATIHAN
           </span>
-          <p className="text-3xl font-serif font-bold text-stone-900 mt-1">
-            {summaryStats.totalDuration.toLocaleString("id-ID")}{" "}
-            <span className="text-xs font-sans font-semibold text-[#047857]">
-              menit
+          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+            {stats.totalDuration.toLocaleString("id-ID")}{" "}
+            <span className="text-xs font-sans font-semibold text-stone-500">
+              mnt
             </span>
           </p>
-          <p className="text-[11px] text-stone-500 mt-1">
-            Setara {(summaryStats.totalDuration / 60).toFixed(1)} jam latihan
+          <p className="text-[11px] text-stone-500 font-medium">
+            Setara ±{(stats.totalDuration / 60).toFixed(1)} jam latihan aktif
           </p>
         </div>
 
-        <div className="bg-[#E6F0EC]/75 rounded-3xl p-6 border border-emerald-200/70">
-          <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-            SESI TERCATAT
+        <div className="bg-[#E3F2ED]/80 rounded-3xl p-5 border border-emerald-200/80 space-y-1">
+          <span className="text-[10px] font-bold text-[#047857] uppercase tracking-widest block">
+            HARI AKTIF BERLATIH
           </span>
-          <p className="text-3xl font-serif font-bold text-stone-900 mt-1">
-            {summaryStats.totalSessions}{" "}
+          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+            {stats.uniqueDays}{" "}
             <span className="text-xs font-sans font-semibold text-stone-600">
-              latihan
+              hari
             </span>
           </p>
-          <p className="text-[11px] text-emerald-900/75 mt-1">
-            Kategori: {selectedCategory}
+          <p className="text-[11px] font-semibold text-[#047857]">
+            Tersinkron otomatis lintas perangkat
           </p>
         </div>
       </div>
 
-      {/* GRAFIK STATISTIK */}
-      <div
-        className={`grid grid-cols-1 ${
-          isNonWeightCategory ? "" : "lg:grid-cols-2"
-        } gap-6`}
-      >
-        {!isNonWeightCategory && (
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                  STATISTIK BEBAN
-                </span>
-                <h2 className="text-lg font-serif font-bold text-stone-900">
-                  Beban Angkatan Tertinggi (kg)
-                </h2>
-              </div>
-              <span className="bg-[#E3F2ED] text-[#047857] text-[10px] font-extrabold px-2.5 py-1 rounded-full">
-                {periodBadgeLabel}
+      {/* GRAFIK PERKEMBANGAN LATIHAN */}
+      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-stone-100 pb-4">
+          <div>
+            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+              GRAFIK TREN PERFORMA
+            </span>
+            <h2 className="text-xl font-serif font-bold text-stone-900">
+              {metricLabel}
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* PILIHAN METRIK GRAFIK */}
+            <div className="inline-flex bg-stone-100 p-1 rounded-2xl border border-stone-200/70">
+              {[
+                { id: "weight", label: "Beban (kg)" },
+                { id: "volume", label: "Volume (kg)" },
+                { id: "duration", label: "Durasi (mnt)" },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setChartMetric(m.id);
+                    setHoveredPointIdx(null);
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    chartMetric === m.id
+                      ? "bg-white text-[#047857] shadow-2xs"
+                      : "text-stone-500 hover:text-stone-800"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {/* DROPDOWN KATEGORI */}
+            <select
+              value={selectedCategory}
+              onChange={(e) => handleSelectCategory(e.target.value)}
+              className="bg-stone-50 border border-stone-200 rounded-2xl px-3.5 py-2 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#047857] cursor-pointer"
+            >
+              {PROGRESS_CATEGORIES.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* PANEL INFO TITIK AKTIF */}
+        {activePoint && (
+          <div className="bg-[#EEF4F0] border border-emerald-900/10 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div>
+              <span className="text-[10px] font-bold text-[#047857] uppercase tracking-wider block">
+                SOROTAN SESI ({formatFullIndoDate(activePoint.date)})
+              </span>
+              <span className="font-bold text-stone-900">
+                {activePoint.exercises.join(", ") || "Sesi Latihan"}
               </span>
             </div>
-
-            <div className="h-52 pt-6 flex items-end justify-between gap-2 border-b border-stone-100 pb-2">
-              {chartData.map((bar) => {
-                const heightPct =
-                  bar.weight > 0
-                    ? Math.max(
-                        10,
-                        Math.round((bar.weight / maxChartWeight) * 100),
-                      )
-                    : 4;
-                return (
-                  <div
-                    key={bar.key}
-                    title={`${bar.fullLabel}: ${bar.weight} kg`}
-                    className="flex-1 flex flex-col items-center justify-end h-full group"
-                  >
-                    <span className="text-[10px] font-extrabold text-[#047857] mb-1.5 opacity-80 group-hover:opacity-100">
-                      {bar.weight > 0 ? `${bar.weight}` : ""}
-                    </span>
-                    <div
-                      style={{ height: `${heightPct}%` }}
-                      className={`w-full max-w-[34px] rounded-t-xl transition-all duration-300 ${
-                        bar.weight > 0
-                          ? "bg-[#047857] group-hover:bg-[#065f46]"
-                          : "bg-stone-100"
-                      }`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-center">
-              {chartData.map((bar) => (
-                <span
-                  key={`lbl-w-${bar.key}`}
-                  className="flex-1 text-[10px] font-bold text-stone-500 truncate"
-                >
-                  {bar.label}
+            <div className="flex items-center gap-4 shrink-0">
+              <div>
+                <span className="text-[10px] text-stone-500 block">
+                  Nilai Grafik
                 </span>
-              ))}
+                <span className="font-serif font-bold text-base text-[#047857]">
+                  {activePoint.value.toLocaleString("id-ID")} {metricUnit}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-stone-500 block">Durasi</span>
+                <span className="font-bold text-stone-800">
+                  {activePoint.totalDuration} mnt
+                </span>
+              </div>
             </div>
           </div>
         )}
 
-        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-5">
-          <div className="flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                STATISTIK WAKTU
-              </span>
-              <h2 className="text-lg font-serif font-bold text-stone-900">
-                Durasi Latihan (Menit)
-              </h2>
-            </div>
-            <span className="bg-stone-100 text-stone-700 text-[10px] font-extrabold px-2.5 py-1 rounded-full">
-              {periodBadgeLabel}
-            </span>
+        {/* AREA SVG CHART */}
+        {isLoading && logs.length === 0 ? (
+          <div className="py-16 text-center text-xs font-bold text-stone-400">
+            Memuat grafik progres latihan...
           </div>
-
-          <div className="h-52 pt-6 flex items-end justify-between gap-2 border-b border-stone-100 pb-2">
-            {chartData.map((bar) => {
-              const heightPct =
-                bar.duration > 0
-                  ? Math.max(
-                      10,
-                      Math.round((bar.duration / maxChartDuration) * 100),
-                    )
-                  : 4;
-              return (
-                <div
-                  key={`dur-${bar.key}`}
-                  title={`${bar.fullLabel}: ${bar.duration} menit`}
-                  className="flex-1 flex flex-col items-center justify-end h-full group"
-                >
-                  <span className="text-[10px] font-extrabold text-stone-700 mb-1.5 opacity-80 group-hover:opacity-100">
-                    {bar.duration > 0 ? `${bar.duration}m` : ""}
-                  </span>
-                  <div
-                    style={{ height: `${heightPct}%` }}
-                    className={`w-full max-w-[34px] rounded-t-xl transition-all duration-300 ${
-                      bar.duration > 0
-                        ? "bg-emerald-500 group-hover:bg-[#047857]"
-                        : "bg-stone-100"
-                    }`}
-                  />
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center justify-between gap-2 text-center">
-            {chartData.map((bar) => (
-              <span
-                key={`lbl-d-${bar.key}`}
-                className="flex-1 text-[10px] font-bold text-stone-500 truncate"
-              >
-                {bar.label}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* LOG LATIHAN OTOMATIS */}
-      <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-              LOG LATIHAN OTOMATIS
-            </span>
-            <h3 className="text-lg font-serif font-bold text-stone-900">
-              Riwayat Aktivitas Latihan
-            </h3>
-          </div>
-          <span className="text-xs font-bold text-stone-500">
-            {filteredByCategory.length} catatan
-          </span>
-        </div>
-
-        {isLoading ? (
-          <div className="py-8 text-center text-xs font-bold text-stone-400">
-            Menyinkronkan riwayat progres akun...
-          </div>
-        ) : filteredByCategory.length > 0 ? (
-          <div className="divide-y divide-stone-100">
-            {filteredByCategory.map((item) => {
-              const showWeightBadge =
-                !isNonWeightCategory &&
-                !NON_WEIGHT_CATEGORIES.includes(item.category) &&
-                item.weight > 0;
-
-              return (
-                <div
-                  key={item.id}
-                  className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="bg-[#E3F2ED] text-[#047857] text-[10px] font-extrabold px-2.5 py-0.5 rounded-full">
-                        {item.category}
-                      </span>
-                      <span className="text-[11px] text-stone-400 font-medium">
-                        {formatIndoShortDate(item.date)}
-                      </span>
-                    </div>
-                    <h4 className="text-sm font-bold text-stone-900">
-                      {item.exercise}
-                    </h4>
-                  </div>
-
-                  <div className="flex items-center gap-2.5 self-start sm:self-center">
-                    <div className="bg-stone-50 border border-stone-200/80 px-3 py-1.5 rounded-xl text-xs font-bold text-stone-800">
-                      {showWeightBadge
-                        ? `${item.weight} kg · ${item.sets}×${item.reps}`
-                        : `${item.sets} set · ${item.reps} rep`}
-                    </div>
-                    <div className="bg-emerald-50 border border-emerald-200/70 px-3 py-1.5 rounded-xl text-xs font-bold text-[#047857]">
-                      {item.duration} menit
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+        ) : chartGeometry.coords.length === 0 ? (
+          <div className="bg-stone-50 border border-stone-200/70 rounded-3xl py-12 px-6 text-center space-y-2">
+            <p className="text-sm font-bold text-stone-700">
+              Belum ada data untuk kategori &quot;{selectedCategory}&quot;
+            </p>
+            <p className="text-xs text-stone-400 max-w-md mx-auto">
+              Selesaikan latihan di halaman Latihan atau pilih kategori lain
+              untuk melihat grafik perkembangan.
+            </p>
           </div>
         ) : (
-          <div className="bg-stone-50 border border-dashed border-stone-200 rounded-2xl p-8 text-center space-y-3">
-            <p className="text-xs font-bold text-stone-700">
-              Belum ada sesi latihan tercatat untuk kategori ini.
-            </p>
-            <p className="text-[11px] text-stone-500 max-w-md mx-auto">
-              Selesaikan sesi latihanmu di menu Latihan agar durasi dan beban
-              angkatan otomatis muncul di sini.
-            </p>
-            <button
-              type="button"
-              onClick={() => setActiveMenu && setActiveMenu("Training")}
-              className="inline-flex items-center bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-5 py-2.5 rounded-2xl transition-colors cursor-pointer"
+          <div className="w-full overflow-x-auto">
+            <svg
+              viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
+              className="w-full h-56 min-w-[480px] select-none"
             >
-              Mulai Latihan Sekarang ➔
-            </button>
+              <defs>
+                <linearGradient
+                  id="gymProgressArea"
+                  x1="0"
+                  y1="0"
+                  x2="0"
+                  y2="1"
+                >
+                  <stop offset="0%" stopColor="#047857" stopOpacity="0.24" />
+                  <stop offset="100%" stopColor="#047857" stopOpacity="0.01" />
+                </linearGradient>
+              </defs>
+
+              {/* GARIS GRID HORIZONTAL */}
+              {[0, 0.25, 0.5, 0.75, 1].map((step) => {
+                const innerH =
+                  chartGeometry.height -
+                  chartGeometry.padTop -
+                  chartGeometry.padBottom;
+                const y = chartGeometry.padTop + innerH * (1 - step);
+                const labelVal = Math.round(chartGeometry.maxVal * step);
+                return (
+                  <g key={step}>
+                    <line
+                      x1={chartGeometry.padLeft}
+                      y1={y}
+                      x2={chartGeometry.width - chartGeometry.padRight}
+                      y2={y}
+                      stroke="#e7e5e4"
+                      strokeDasharray="4 4"
+                      strokeWidth="1"
+                    />
+                    <text
+                      x={chartGeometry.padLeft - 8}
+                      y={y + 3.5}
+                      textAnchor="end"
+                      className="fill-stone-400 text-[10px] font-semibold"
+                    >
+                      {labelVal}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* AREA GRADIENT & GARIS UTAMA */}
+              {chartGeometry.areaPath && (
+                <path d={chartGeometry.areaPath} fill="url(#gymProgressArea)" />
+              )}
+              {chartGeometry.coords.length > 1 && (
+                <path
+                  d={chartGeometry.linePath}
+                  fill="none"
+                  stroke="#047857"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+
+              {/* TITIK DATA & LABEL TANGGAL */}
+              {chartGeometry.coords.map((pt, idx) => {
+                const isSelected =
+                  hoveredPointIdx !== null
+                    ? hoveredPointIdx === idx
+                    : idx === chartGeometry.coords.length - 1;
+                return (
+                  <g
+                    key={pt.date}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredPointIdx(idx)}
+                    onClick={() => setHoveredPointIdx(idx)}
+                  >
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={isSelected ? 7 : 5}
+                      fill={isSelected ? "#047857" : "#ffffff"}
+                      stroke="#047857"
+                      strokeWidth="2.5"
+                    />
+                    <text
+                      x={pt.x}
+                      y={pt.y - 11}
+                      textAnchor="middle"
+                      className={`text-[10px] font-bold ${
+                        isSelected ? "fill-[#047857]" : "fill-stone-500"
+                      }`}
+                    >
+                      {pt.value}
+                    </text>
+                    <text
+                      x={pt.x}
+                      y={chartGeometry.height - 10}
+                      textAnchor="middle"
+                      className="fill-stone-500 text-[10px] font-semibold"
+                    >
+                      {formatShortIndoDate(pt.date)}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+        )}
+      </div>
+
+      {/* TABEL RINCIAN LOG LATIHAN */}
+      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-100 pb-4">
+          <div>
+            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+              LOG LATIHAN TERCATAT
+            </span>
+            <h2 className="text-xl font-serif font-bold text-stone-900">
+              Riwayat &amp; rincian sesi ({categoryFilteredLogs.length})
+            </h2>
+          </div>
+
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Cari nama alat atau kategori..."
+            className="w-full sm:w-64 bg-stone-50 border border-stone-200 rounded-2xl px-4 py-2 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#047857] focus:bg-white"
+          />
+        </div>
+
+        {categoryFilteredLogs.length === 0 ? (
+          <div className="text-center py-10 space-y-2">
+            <p className="text-sm font-bold text-stone-700">
+              Belum ada catatan latihan yang cocok
+            </p>
+            <p className="text-xs text-stone-400">
+              Gunakan alat di halaman Latihan lalu klik &quot;Simpan &amp;
+              Selesai Latihan&quot; untuk menambahkan progres otomatis.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-stone-200/80 text-[10px] font-black text-stone-400 uppercase tracking-wider">
+                  <th className="py-3 pr-4">TANGGAL</th>
+                  <th className="py-3 px-4">ALAT / GERAKAN</th>
+                  <th className="py-3 px-4">KATEGORI</th>
+                  <th className="py-3 px-4">BEBAN / RINCIAN</th>
+                  <th className="py-3 px-4">DURASI</th>
+                  <th className="py-3 pl-4 text-right">AKSI</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100 text-xs">
+                {categoryFilteredLogs.map((item) => {
+                  const isDailySummary =
+                    item.exercise === "Sesi Latihan Harian Selesai";
+                  const hasWeight = Number(item.weight) > 0;
+
+                  return (
+                    <tr
+                      key={item.id}
+                      className="hover:bg-stone-50/80 transition-colors"
+                    >
+                      <td className="py-3.5 pr-4 font-semibold text-stone-700 whitespace-nowrap">
+                        {formatFullIndoDate(item.date)}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <span className="font-bold text-stone-900 block">
+                          {item.exercise}
+                        </span>
+                        {isDailySummary && (
+                          <span className="text-[10px] font-bold text-[#047857]">
+                            Konfirmasi Sesi Harian
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <span className="bg-[#E3F2ED] text-[#047857] text-[10px] font-bold px-2.5 py-1 rounded-full">
+                          {item.category}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        {hasWeight ? (
+                          <div>
+                            <span className="font-extrabold text-stone-900">
+                              {item.weight} kg
+                            </span>
+                            <span className="text-stone-500 ml-1.5">
+                              ({item.sets} set × {item.reps} reps ·{" "}
+                              {item.totalVolume.toLocaleString("id-ID")} kg)
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-stone-500 font-medium">
+                            {isDailySummary
+                              ? "Sesi harian selesai"
+                              : item.category === "Kardio"
+                                ? "Sesi Kardio"
+                                : `${item.sets} ronde / mandiri`}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 font-bold text-stone-700 whitespace-nowrap">
+                        {item.duration} mnt
+                      </td>
+                      <td className="py-3.5 pl-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={deletingId === item.id}
+                          onClick={() => handleDeleteLog(item.id)}
+                          title="Hapus catatan ini"
+                          className="text-red-500 hover:bg-red-50 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40"
+                        >
+                          {deletingId === item.id ? "..." : "Hapus"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

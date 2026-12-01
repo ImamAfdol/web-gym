@@ -143,10 +143,11 @@ export default function App() {
   const [isVip, setIsVip] = useState(false);
   const [vipUntil, setVipUntil] = useState(null);
   const [showModal, setShowModal] = useState(false);
+  const [membershipLockBanner, setMembershipLockBanner] = useState("");
 
   const [activeMenu, setActiveMenu] = useState(() => {
     const savedMenu = sessionStorage.getItem("gym_active_menu");
-    return VALID_MENUS.includes(savedMenu) ? savedMenu : "Home";
+    return VALID_MENUS.includes(savedMenu) ? savedMenu : "Membership";
   });
 
   useEffect(() => {
@@ -193,7 +194,7 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // ==================== VERIFIKASI ROLE ADMIN / MEMBER (AMAN DARI TOKEN REFRESH) ====================
+  // ==================== VERIFIKASI ROLE ADMIN / MEMBER ====================
   useEffect(() => {
     if (!user.id) {
       setIsAdmin(false);
@@ -274,6 +275,7 @@ export default function App() {
         }
         setIsVip(false);
         setVipUntil(null);
+        setActiveMenu("Membership");
         if (accountKey && accountKey !== "guest") {
           localStorage.setItem(`gym_vip_${accountKey}`, "false");
           localStorage.removeItem(`gym_membership_${accountKey}`);
@@ -441,6 +443,58 @@ export default function App() {
     [user.id, accountKey, isAdmin, pushHomeStateToCloud],
   );
 
+  // ==================== REFRESH STATUS MEMBERSHIP DARI SUPABASE ====================
+  const refreshMembershipStatus = useCallback(async () => {
+    if (!user.id || isAdmin) return;
+    try {
+      try {
+        await supabase.rpc("check_my_vip_status");
+      } catch {
+        // Abaikan jika RPC belum tersedia
+      }
+
+      const { data: adminProfileRes } = await supabase
+        .from("profiles")
+        .select("is_vip, vip_until")
+        .eq("id", user.id)
+        .maybeSingle();
+
+      if (adminProfileRes) {
+        const rawUntil = adminProfileRes.vip_until || null;
+        const isStillBeforeExpiry =
+          !rawUntil || new Date(rawUntil) > new Date();
+        const serverVip =
+          Boolean(adminProfileRes.is_vip) && isStillBeforeExpiry;
+
+        localStorage.setItem(
+          `gym_vip_${accountKey}`,
+          serverVip ? "true" : "false",
+        );
+        setIsVip(serverVip);
+        setVipUntil(serverVip ? rawUntil : null);
+        if (serverVip) {
+          setMembershipLockBanner("");
+        }
+      }
+    } catch (err) {
+      console.error("Gagal menyegarkan status membership:", err);
+    }
+  }, [user.id, isAdmin, accountKey]);
+
+  useEffect(() => {
+    const handleMembershipUpdated = () => {
+      setIsVip(true);
+      setMembershipLockBanner("");
+      refreshMembershipStatus();
+    };
+    window.addEventListener("gym_membership_updated", handleMembershipUpdated);
+    return () =>
+      window.removeEventListener(
+        "gym_membership_updated",
+        handleMembershipUpdated,
+      );
+  }, [refreshMembershipStatus]);
+
   // ==================== STATE NUTRISI & HOME TERSIMPAN PER AKUN ====================
   useEffect(() => {
     if (isAdmin) return;
@@ -468,8 +522,11 @@ export default function App() {
 
       if (user.id) {
         try {
-          // Reset otomatis jika masa aktif VIP sudah melewati pukul 00:00 WIB
-          await supabase.rpc("check_my_vip_status");
+          try {
+            await supabase.rpc("check_my_vip_status");
+          } catch {
+            // Lanjutkan membaca tabel profiles
+          }
 
           const todayStr = getTodayDateString();
           const [profileRes, logsRes, homeRes, adminProfileRes] =
@@ -564,6 +621,10 @@ export default function App() {
           setIsVip(serverVip);
           setVipUntil(serverVip ? rawUntil : null);
 
+          if (!serverVip) {
+            setActiveMenu("Membership");
+          }
+
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
 
@@ -601,6 +662,10 @@ export default function App() {
             if (Array.isArray(h.workout_dates)) {
               localStorage.setItem(
                 `gym_workout_dates_${accountKey}`,
+                JSON.stringify(h.workout_dates),
+              );
+              localStorage.setItem(
+                `gym_completed_dates_${accountKey}`,
                 JSON.stringify(h.workout_dates),
               );
             }
@@ -643,6 +708,30 @@ export default function App() {
       }
     };
   }, [user.id, accountKey, isAdmin, pushHomeStateToCloud]);
+
+  // Kunci otomatis ke menu Membership jika akun belum memiliki paket aktif
+  useEffect(() => {
+    if (
+      currentView === "app" &&
+      !loading &&
+      !isCheckingRole &&
+      loadedAccountKey === accountKey &&
+      !isAdmin &&
+      !isVip &&
+      activeMenu !== "Membership"
+    ) {
+      setActiveMenu("Membership");
+    }
+  }, [
+    currentView,
+    loading,
+    isCheckingRole,
+    loadedAccountKey,
+    accountKey,
+    isAdmin,
+    isVip,
+    activeMenu,
+  ]);
 
   useEffect(() => {
     if (!user.id || accountKey === "guest" || isAdmin) return;
@@ -769,7 +858,7 @@ export default function App() {
   }, []);
 
   const handleRestrictedClick = () => {
-    if (!isVip) {
+    if (!isVip && !isAdmin) {
       setShowModal(true);
     }
   };
@@ -787,7 +876,7 @@ export default function App() {
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
     setIsAdmin(false);
-    setActiveMenu("Home");
+    setActiveMenu("Membership");
     setCurrentView("landing");
   };
 
@@ -840,6 +929,9 @@ export default function App() {
     );
   }
 
+  const isMembershipLocked = !isAdmin && !isVip;
+  const effectiveActiveMenu = isMembershipLocked ? "Membership" : activeMenu;
+
   const primaryMenuItems = [
     { id: "Home", label: "Home" },
     { id: "Training", label: "Latihan" },
@@ -847,17 +939,42 @@ export default function App() {
   ];
 
   const isMoreMenuActive = MORE_MENU_ITEMS.some(
-    (item) => item.id === activeMenu,
+    (item) => item.id === effectiveActiveMenu,
   );
-  const activeMoreItem = MORE_MENU_ITEMS.find((item) => item.id === activeMenu);
+  const activeMoreItem = MORE_MENU_ITEMS.find(
+    (item) => item.id === effectiveActiveMenu,
+  );
 
   const handleSelectMenu = (id) => {
-    setActiveMenu(id);
     setIsMoreDropdownOpen(false);
+    if (isMembershipLocked && id !== "Membership") {
+      setActiveMenu("Membership");
+      setMembershipLockBanner(
+        "Menu terkunci. Silakan pilih dan aktifkan paket Membership terlebih dahulu untuk membuka seluruh fitur gym.",
+      );
+      return;
+    }
+    setMembershipLockBanner("");
+    setActiveMenu(id);
   };
 
   const renderMiddleContent = () => {
-    switch (activeMenu) {
+    if (isMembershipLocked) {
+      return (
+        <Membership
+          isVip={isVip}
+          setIsVip={setIsVip}
+          accountKey={accountKey}
+          onActivated={() => {
+            setIsVip(true);
+            setMembershipLockBanner("");
+            refreshMembershipStatus();
+          }}
+        />
+      );
+    }
+
+    switch (effectiveActiveMenu) {
       case "Home":
         return (
           <Home
@@ -867,7 +984,7 @@ export default function App() {
             nutritionData={nutritionData}
             setNutritionData={setNutritionData}
             onRestrictedClick={handleRestrictedClick}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
             onUpdateUser={(updatedData) =>
               setUser((prev) => ({ ...prev, ...updatedData }))
             }
@@ -882,32 +999,34 @@ export default function App() {
             nutritionData={nutritionData}
             setNutritionData={setNutritionData}
             onRestrictedClick={handleRestrictedClick}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
           />
         );
       case "Training":
         return (
           <Training
             isVip={isVip}
+            userId={user.id}
             accountKey={accountKey}
             onRestrictedClick={handleRestrictedClick}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
           />
         );
       case "Attendance":
         return (
           <Attendance
             isVip={isVip}
+            userId={user.id}
             userName={user.fullName}
             accountKey={accountKey}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
           />
         );
       case "AttendanceHistory":
         return (
           <AttendanceHistory
             accountKey={accountKey}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
           />
         );
       case "AICoach":
@@ -922,7 +1041,11 @@ export default function App() {
         return <Contact />;
       case "Progress":
         return (
-          <Progress accountKey={accountKey} setActiveMenu={setActiveMenu} />
+          <Progress
+            userId={user.id}
+            accountKey={accountKey}
+            setActiveMenu={handleSelectMenu}
+          />
         );
       case "Membership":
         return (
@@ -930,12 +1053,17 @@ export default function App() {
             isVip={isVip}
             setIsVip={setIsVip}
             accountKey={accountKey}
+            onActivated={() => {
+              setIsVip(true);
+              setMembershipLockBanner("");
+              refreshMembershipStatus();
+            }}
           />
         );
       case "Facilities":
         return <Facilities accountKey={accountKey} />;
       case "Rules":
-        return <Rules setActiveMenu={setActiveMenu} />;
+        return <Rules setActiveMenu={handleSelectMenu} />;
       default:
         return (
           <Home
@@ -945,7 +1073,7 @@ export default function App() {
             nutritionData={nutritionData}
             setNutritionData={setNutritionData}
             onRestrictedClick={handleRestrictedClick}
-            setActiveMenu={setActiveMenu}
+            setActiveMenu={handleSelectMenu}
             onUpdateUser={(updatedData) =>
               setUser((prev) => ({ ...prev, ...updatedData }))
             }
@@ -978,18 +1106,23 @@ export default function App() {
 
           <nav className="hidden md:flex items-center space-x-1.5">
             {primaryMenuItems.map((item) => {
-              const isActive = activeMenu === item.id;
+              const isActive = effectiveActiveMenu === item.id;
               return (
                 <button
                   key={item.id}
                   onClick={() => handleSelectMenu(item.id)}
-                  className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all flex items-center cursor-pointer ${
-                    isActive
-                      ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
-                      : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
+                  className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer ${
+                    isMembershipLocked
+                      ? "text-stone-400 bg-stone-50/80 hover:bg-stone-100"
+                      : isActive
+                        ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
+                        : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
                   }`}
                 >
                   <span>{item.label}</span>
+                  {isMembershipLocked && (
+                    <span className="text-[10px]">🔒</span>
+                  )}
                 </button>
               );
             })}
@@ -1024,27 +1157,35 @@ export default function App() {
               </button>
 
               {isMoreDropdownOpen && (
-                <div className="absolute left-0 mt-2 w-60 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
+                <div className="absolute left-0 mt-2 w-64 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
                   {MORE_MENU_ITEMS.map((subItem) => {
-                    const isSubActive = activeMenu === subItem.id;
+                    const isSubActive = effectiveActiveMenu === subItem.id;
+                    const isSubLocked =
+                      isMembershipLocked && subItem.id !== "Membership";
                     return (
                       <button
                         key={subItem.id}
                         type="button"
                         onClick={() => handleSelectMenu(subItem.id)}
                         className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
-                          isSubActive
-                            ? "bg-[#E3F2ED] text-[#047857] hover:bg-[#047857] hover:text-white"
-                            : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                          isSubLocked
+                            ? "text-stone-400 hover:bg-stone-50"
+                            : isSubActive
+                              ? "bg-[#E3F2ED] text-[#047857] hover:bg-[#047857] hover:text-white"
+                              : "text-stone-700 hover:bg-[#047857] hover:text-white"
                         }`}
                       >
                         <span className="text-xs font-bold block truncate">
                           {subItem.label}
                         </span>
-                        {isSubActive && (
-                          <span className="text-[11px] font-black shrink-0 ml-2">
-                            ✓
-                          </span>
+                        {isSubLocked ? (
+                          <span className="text-[10px] shrink-0 ml-2">🔒</span>
+                        ) : (
+                          isSubActive && (
+                            <span className="text-[11px] font-black shrink-0 ml-2">
+                              ✓
+                            </span>
+                          )
                         )}
                       </button>
                     );
@@ -1099,7 +1240,7 @@ export default function App() {
                 {user.fullName}
               </h4>
               <p className="text-[9px] text-stone-500 font-medium">
-                {isVip ? "Anggota Pro" : "Member"}
+                {isVip ? "Member Aktif" : "Belum Aktif"}
               </p>
             </div>
             <span className="text-stone-400 text-xs font-bold group-hover:translate-x-0.5 transition-transform">
@@ -1112,18 +1253,22 @@ export default function App() {
       {/* MOBILE BOTTOM NAV BAR + POPUP MENU LAINNYA */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-stone-200 py-2.5 px-4 flex items-center justify-around shadow-lg">
         {primaryMenuItems.map((item) => {
-          const isActive = activeMenu === item.id;
+          const isActive = effectiveActiveMenu === item.id;
           return (
             <button
               key={item.id}
               onClick={() => handleSelectMenu(item.id)}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                isActive
-                  ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
-                  : "text-stone-500 hover:text-stone-900"
+                isMembershipLocked
+                  ? "text-stone-400"
+                  : isActive
+                    ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
+                    : "text-stone-500 hover:text-stone-900"
               }`}
             >
-              <span>{item.label}</span>
+              <span>
+                {item.label} {isMembershipLocked ? "🔒" : ""}
+              </span>
             </button>
           );
         })}
@@ -1158,20 +1303,28 @@ export default function App() {
         {isMoreDropdownOpen && (
           <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
             {MORE_MENU_ITEMS.map((subItem) => {
-              const isSubActive = activeMenu === subItem.id;
+              const isSubActive = effectiveActiveMenu === subItem.id;
+              const isSubLocked =
+                isMembershipLocked && subItem.id !== "Membership";
               return (
                 <button
                   key={subItem.id}
                   type="button"
                   onClick={() => handleSelectMenu(subItem.id)}
                   className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold transition-colors cursor-pointer ${
-                    isSubActive
-                      ? "bg-[#E3F2ED] text-[#047857]"
-                      : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                    isSubLocked
+                      ? "text-stone-400"
+                      : isSubActive
+                        ? "bg-[#E3F2ED] text-[#047857]"
+                        : "text-stone-700 hover:bg-[#047857] hover:text-white"
                   }`}
                 >
                   <span>{subItem.label}</span>
-                  {isSubActive && <span>✓</span>}
+                  {isSubLocked ? (
+                    <span>🔒</span>
+                  ) : (
+                    isSubActive && <span>✓</span>
+                  )}
                 </button>
               );
             })}
@@ -1180,98 +1333,119 @@ export default function App() {
       </div>
 
       {/* ==================== KONTEN UTAMA DASHBOARD ==================== */}
-      <main className="flex-1 p-6 sm:p-8 max-w-7xl mx-auto w-full font-sans-clean mb-12 md:mb-0">
+      <main className="flex-1 p-6 sm:p-8 max-w-7xl mx-auto w-full font-sans-clean mb-12 md:mb-0 space-y-5">
+        {isMembershipLocked && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-2xs">
+            <span>
+              🔒{" "}
+              {membershipLockBanner ||
+                "Akses fitur aplikasi terkunci. Aktifkan salah satu paket Membership di bawah ini untuk mulai check-in, latihan, dan memantau progres."}
+            </span>
+            {membershipLockBanner && (
+              <button
+                type="button"
+                onClick={() => setMembershipLockBanner("")}
+                className="text-xs font-black opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        )}
+
         {renderMiddleContent()}
       </main>
 
       {/* ==================== WIDGET CHATBOT MELAYANG GLOBAL (N8N) ==================== */}
-      <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
-        {!isChatOpen && (
-          <button
-            onClick={() => setIsChatOpen(true)}
-            className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
-            title="Tanya GYM AI Coach"
-          >
-            🤖
-          </button>
-        )}
+      {!isMembershipLocked && (
+        <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
+          {!isChatOpen && (
+            <button
+              onClick={() => setIsChatOpen(true)}
+              className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
+              title="Tanya GYM AI Coach"
+            >
+              🤖
+            </button>
+          )}
 
-        {isChatOpen && (
-          <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
-            <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
-              <div className="flex items-center space-x-2.5">
-                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
-                  🤖
+          {isChatOpen && (
+            <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
+              <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
+                <div className="flex items-center space-x-2.5">
+                  <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
+                    🤖
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-black tracking-wide">
+                      GYM AI COACH
+                    </h4>
+                    <p className="text-[10px] text-emerald-100 font-medium">
+                      Online • Siap membantu
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h4 className="text-xs font-black tracking-wide">
-                    GYM AI COACH
-                  </h4>
-                  <p className="text-[10px] text-emerald-100 font-medium">
-                    Online • Siap membantu
-                  </p>
-                </div>
-              </div>
-              <button
-                onClick={() => setIsChatOpen(false)}
-                className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
-              {chatMessages.map((msg, index) => (
-                <div
-                  key={index}
-                  className={`flex ${
-                    msg.sender === "user" ? "justify-end" : "justify-start"
-                  }`}
+                <button
+                  onClick={() => setIsChatOpen(false)}
+                  className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
                 >
+                  ✕
+                </button>
+              </div>
+
+              <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
+                {chatMessages.map((msg, index) => (
                   <div
-                    className={`max-w-[85%] p-3 rounded-2xl ${
-                      msg.sender === "user"
-                        ? "bg-[#047857] text-white rounded-br-none font-medium"
-                        : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
+                    key={index}
+                    className={`flex ${
+                      msg.sender === "user" ? "justify-end" : "justify-start"
                     }`}
                   >
-                    {msg.text}
+                    <div
+                      className={`max-w-[85%] p-3 rounded-2xl ${
+                        msg.sender === "user"
+                          ? "bg-[#047857] text-white rounded-br-none font-medium"
+                          : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
+                      }`}
+                    >
+                      {msg.text}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
 
-              {isChatLoading && (
-                <div className="flex justify-start">
-                  <div className="bg-white border border-stone-200 text-stone-400 p-2.5 rounded-2xl text-xs animate-pulse">
-                    AI sedang mengetik...
+                {isChatLoading && (
+                  <div className="flex justify-start">
+                    <div className="bg-white border border-stone-200 text-stone-400 p-2.5 rounded-2xl text-xs animate-pulse">
+                      AI sedang mengetik...
+                    </div>
                   </div>
-                </div>
-              )}
-              <div ref={globalChatEndRef} />
-            </div>
+                )}
+                <div ref={globalChatEndRef} />
+              </div>
 
-            <form
-              onSubmit={handleSendGlobalChatMessage}
-              className="p-3 bg-white border-t border-stone-100 flex gap-2"
-            >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Tanyakan jadwal gym, gerakan..."
-                className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
-              />
-              <button
-                type="submit"
-                disabled={isChatLoading || !chatInput.trim()}
-                className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+              <form
+                onSubmit={handleSendGlobalChatMessage}
+                className="p-3 bg-white border-t border-stone-100 flex gap-2"
               >
-                ➔
-              </button>
-            </form>
-          </div>
-        )}
-      </div>
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Tanyakan jadwal gym, gerakan..."
+                  className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
+                />
+                <button
+                  type="submit"
+                  disabled={isChatLoading || !chatInput.trim()}
+                  className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  ➔
+                </button>
+              </form>
+            </div>
+          )}
+        </div>
+      )}
 
       <UpgradeModal
         isOpen={showModal}
