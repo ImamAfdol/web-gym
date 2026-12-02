@@ -110,6 +110,14 @@ const getRemainingDays = (isoString) => {
   return Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
 };
 
+const resolvePlanIdFromName = (planName) => {
+  const lower = String(planName || "").toLowerCase();
+  if (lower.includes("member lama")) return "renewal";
+  if (lower.includes("member baru")) return "new_member";
+  if (lower.includes("harian")) return "daily";
+  return "vip";
+};
+
 export default function Membership({
   userId = "",
   isVip = false,
@@ -120,8 +128,10 @@ export default function Membership({
   const vipStorageKey = `gym_vip_${accountKey}`;
 
   const [authUserId, setAuthUserId] = useState(userId || null);
+  const [memberFullName, setMemberFullName] = useState("");
   const [membershipInfo, setMembershipInfo] = useState(null);
   const [isReturningMember, setIsReturningMember] = useState(false);
+  const [hasPurchasedRenewal, setHasPurchasedRenewal] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
   const [invoiceCode, setInvoiceCode] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -135,7 +145,7 @@ export default function Membership({
     }
   }, [userId]);
 
-  // Sinkronkan status VIP & deteksi otomatis Member Baru vs Member Lama
+  // Sinkronkan status VIP & deteksi otomatis paket yang dibeli user
   const syncMembershipState = useCallback(async () => {
     let validLocal = null;
     try {
@@ -169,23 +179,42 @@ export default function Membership({
           // Abaikan jika RPC belum tersedia
         }
 
-        const [profileRes, monthlyHistoryRes] = await Promise.all([
+        const [profileRes, paymentHistoryRes] = await Promise.all([
           supabase
             .from("profiles")
-            .select("is_vip, vip_until, is_registered_member")
+            .select("full_name, is_vip, vip_until, is_registered_member")
             .eq("id", activeUid)
             .maybeSingle(),
           supabase
             .from("gym_payments")
-            .select("plan_name, vip_until")
+            .select("plan_name, vip_until, created_at")
             .eq("user_id", activeUid)
-            .in("plan_name", ["Member Baru", "Member Lama"])
-            .order("vip_until", { ascending: false })
-            .limit(1),
+            .in("status", ["verified", "settlement", "capture", "paid"])
+            .order("created_at", { ascending: false })
+            .limit(10),
         ]);
 
         const profile = profileRes?.data;
-        const latestMonthlyTx = monthlyHistoryRes?.data?.[0] || null;
+        if (profile?.full_name) {
+          setMemberFullName(profile.full_name);
+        }
+
+        const paidList = Array.isArray(paymentHistoryRes?.data)
+          ? paymentHistoryRes.data
+          : [];
+        const latestAnyTx = paidList[0] || null;
+        const latestMonthlyTx =
+          paidList.find(
+            (tx) =>
+              tx.plan_name === "Member Baru" || tx.plan_name === "Member Lama",
+          ) || null;
+        const boughtRenewalBefore = paidList.some(
+          (tx) => tx.plan_name === "Member Lama",
+        );
+
+        setHasPurchasedRenewal(
+          boughtRenewalBefore || validLocal?.planId === "renewal",
+        );
 
         const hasMonthlyRecord =
           Boolean(profile?.is_registered_member) || Boolean(latestMonthlyTx);
@@ -219,18 +248,18 @@ export default function Membership({
             (!validUntil || new Date(validUntil) > new Date());
 
           if (isStillActive) {
+            const resolvedPlanName =
+              latestAnyTx?.plan_name ||
+              validLocal?.planName ||
+              (profile.is_registered_member ? "Member Baru" : "Member VIP");
+            const resolvedPlanId = latestAnyTx?.plan_name
+              ? resolvePlanIdFromName(latestAnyTx.plan_name)
+              : validLocal?.planId ||
+                (profile.is_registered_member ? "new_member" : "vip");
+
             const syncedData = {
-              planId:
-                validLocal?.planId ||
-                (latestMonthlyTx?.plan_name === "Member Lama"
-                  ? "renewal"
-                  : latestMonthlyTx?.plan_name === "Member Baru"
-                    ? "new_member"
-                    : "vip"),
-              planName:
-                validLocal?.planName ||
-                latestMonthlyTx?.plan_name ||
-                "Member VIP",
+              planId: resolvedPlanId,
+              planName: resolvedPlanName,
               expiresAt: validUntil,
               isVipActive: true,
             };
@@ -276,6 +305,28 @@ export default function Membership({
         : 0,
     [isVip, membershipInfo],
   );
+
+  // Label kategori status di kartu kanan atas sesuai paket yang dibeli user
+  const accountStatusLabel = useMemo(() => {
+    if (isVip && membershipInfo) {
+      if (
+        membershipInfo.planId === "renewal" ||
+        membershipInfo.planName === "Member Lama"
+      ) {
+        return "MEMBER LAMA";
+      }
+      if (
+        membershipInfo.planId === "daily" ||
+        membershipInfo.planName === "Harian (Visit)"
+      ) {
+        return "HARIAN (VISIT)";
+      }
+      return "MEMBER BARU";
+    }
+    if (hasPurchasedRenewal) return "MEMBER LAMA";
+    if (isReturningMember) return "MEMBER BARU";
+    return "BELUM TERDAFTAR";
+  }, [isVip, membershipInfo, hasPurchasedRenewal, isReturningMember]);
 
   // Cek apakah user sedang memiliki paket bulanan aktif (untuk mencegah tertimpa paket harian)
   const hasActiveMonthlyPlan = useMemo(() => {
@@ -386,21 +437,31 @@ export default function Membership({
               is_vip: true,
               vip_until: expiredDateIso,
               is_registered_member: becomesRegisteredMember,
+              updated_at: now.toISOString(),
             })
             .eq("id", activeUid);
 
-          try {
-            await supabase.from("gym_payments").insert({
+          const { error: payLogError } = await supabase
+            .from("gym_payments")
+            .insert({
               user_id: activeUid,
               order_id: result?.order_id || orderId,
+              member_name:
+                memberFullName ||
+                user?.user_metadata?.full_name ||
+                user?.email ||
+                "Member Gym",
               plan_name: planToActivate.name,
+              duration_days: planToActivate.durationDays,
               amount: planToActivate.price,
               status: result?.transaction_status || "settlement",
               payment_type: result?.payment_type || "midtrans_snap",
+              payment_method: result?.payment_type || "Midtrans",
               vip_until: expiredDateIso,
             });
-          } catch {
-            // Abaikan jika tabel riwayat pembayaran belum aktif
+
+          if (payLogError) {
+            console.error("Gagal mencatat riwayat pembayaran:", payLogError);
           }
 
           const newMembershipData = {
@@ -422,6 +483,7 @@ export default function Membership({
           localStorage.setItem(vipStorageKey, "true");
           setMembershipInfo(newMembershipData);
           if (becomesRegisteredMember) setIsReturningMember(true);
+          if (planToActivate.id === "renewal") setHasPurchasedRenewal(true);
 
           if (typeof setIsVip === "function") {
             setIsVip(true);
@@ -507,9 +569,7 @@ export default function Membership({
           <div>
             <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
               STATUS AKUN ·{" "}
-              <span className="text-[#0e4d35]">
-                {isReturningMember ? "MEMBER LAMA" : "MEMBER BARU"}
-              </span>
+              <span className="text-[#0e4d35]">{accountStatusLabel}</span>
             </span>
             <span className="text-xs font-bold text-stone-900">
               {isVip && membershipInfo ? (

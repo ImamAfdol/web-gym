@@ -1,13 +1,83 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "../lib/supabaseClient";
 
-const PERMANENT_QR_CODES = ["GYM-OFFICIAL-CHECKIN-QR", "GYM-CHECKIN-MAIN"];
-const IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1000; // Batas diam otomatis 2 jam
+const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
 
-const getLocalDateKey = (dateObj = new Date()) => {
-  const year = dateObj.getFullYear();
-  const month = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const day = String(dateObj.getDate()).padStart(2, "0");
+const JSQR_CDNS = [
+  "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js",
+  "https://unpkg.com/jsqr@1.4.0/dist/jsQR.js",
+];
+
+const ensureJsQrLoaded = () => {
+  if (typeof window === "undefined") return Promise.resolve(null);
+  if (window.jsQR) return Promise.resolve(window.jsQR);
+
+  return new Promise((resolve) => {
+    const loadFromIndex = (idx) => {
+      if (idx >= JSQR_CDNS.length) {
+        resolve(null);
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = JSQR_CDNS[idx];
+      script.async = true;
+      script.dataset.jsqr = "true";
+      script.onload = () => {
+        if (window.jsQR) {
+          resolve(window.jsQR);
+        } else {
+          loadFromIndex(idx + 1);
+        }
+      };
+      script.onerror = () => loadFromIndex(idx + 1);
+      document.head.appendChild(script);
+    };
+
+    loadFromIndex(0);
+  });
+};
+
+// Tingkatkan kontras grayscale agar QR hijau/redup di layar HP menjadi hitam-putih tajam
+const buildHighContrastImageData = (sourceImageData) => {
+  const { width, height, data } = sourceImageData;
+  const output = new ImageData(width, height);
+  const dst = output.data;
+  const lum = new Uint8Array(width * height);
+
+  let minLum = 255;
+  let maxLum = 0;
+
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    const gray = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+    lum[p] = gray;
+    if (gray < minLum) minLum = gray;
+    if (gray > maxLum) maxLum = gray;
+  }
+
+  const range = Math.max(1, maxLum - minLum);
+  for (let p = 0, i = 0; p < lum.length; p += 1, i += 4) {
+    const stretched = Math.min(
+      255,
+      Math.max(0, Math.round(((lum[p] - minLum) * 255) / range)),
+    );
+    const boosted =
+      stretched < 115
+        ? Math.max(0, stretched - 35)
+        : Math.min(255, stretched + 35);
+    dst[i] = boosted;
+    dst[i + 1] = boosted;
+    dst[i + 2] = boosted;
+    dst[i + 3] = 255;
+  }
+
+  return output;
+};
+
+const getTodayDateString = () => {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 };
 
@@ -21,41 +91,54 @@ const getDeterministicDailyCode = (dateStr, salt = 0) => {
   return `GYM-${threeDigits}`;
 };
 
-const formatFullIndoDate = (dateStr) => {
-  if (!dateStr) return "-";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const dateObj = new Date(y, m - 1, d);
-  return dateObj.toLocaleDateString("id-ID", {
+const formatMemberCode = (idOrKey) => {
+  const clean = String(idOrKey || "9648").replace(/[^a-zA-Z0-9]/g, "");
+  let sum = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    sum = (sum * 37 + clean.charCodeAt(i)) % 9000;
+  }
+  return `GYM-${1000 + Math.abs(sum)}`;
+};
+
+const formatLastVisitIndo = (log) => {
+  if (!log) return "Belum ada riwayat kunjungan";
+  const datePart = log.check_in_date
+    ? new Date(`${log.check_in_date}T00:00:00`).toLocaleDateString("id-ID", {
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      })
+    : "Hari ini";
+  const timePart = log.check_in_time ? ` · ${log.check_in_time}` : "";
+  return `${datePart}${timePart}`;
+};
+
+const formatCheckInBannerDate = (log) => {
+  const dateStr = log?.check_in_date || getTodayDateString();
+  const datePart = new Date(`${dateStr}T00:00:00`).toLocaleDateString("id-ID", {
     weekday: "long",
     day: "numeric",
     month: "long",
     year: "numeric",
   });
+  const timePart = log?.check_in_time ? `${log.check_in_time} WIB` : "-";
+  return `${datePart} · Masuk pukul ${timePart}`;
 };
 
-const formatTimeFromIso = (isoStr) => {
-  if (!isoStr) return "";
-  const d = new Date(isoStr);
+const formatTimeOnlyWib = (isoString) => {
+  if (!isoString) return "";
+  const d = new Date(isoString);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("id-ID", {
+  return `${d.toLocaleTimeString("id-ID", {
     hour: "2-digit",
     minute: "2-digit",
-  });
+  })} WIB`;
 };
 
-const generateMemberId = (accountKey) => {
-  if (!accountKey || accountKey === "guest") return "GYM-0001";
-  let hash = 0;
-  for (let i = 0; i < accountKey.length; i++) {
-    hash = (hash * 31 + accountKey.charCodeAt(i)) % 9000;
-  }
-  return `GYM-${String(1000 + Math.abs(hash)).padStart(4, "0")}`;
-};
-
-// Hitung jarak dalam meter antara dua titik koordinat (Rumus Haversine)
 const calculateDistanceMeters = (lat1, lon1, lat2, lon2) => {
-  const R = 6371000;
   const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
   const dLat = toRad(lat2 - lat1);
   const dLon = toRad(lon2 - lon1);
   const a =
@@ -68,89 +151,70 @@ const calculateDistanceMeters = (lat1, lon1, lat2, lon2) => {
   return Math.round(R * c);
 };
 
-const mapRowToLog = (row) => ({
-  id: row.id,
-  date: row.check_in_date,
-  time: row.check_in_time,
-  checkedInAt: row.checked_in_at || row.created_at || null,
-  status: row.status || "inside",
-  checkedOutAt: row.checked_out_at || null,
-  method:
-    row.method === "qr_scan"
-      ? "Scan QR Meja Gym"
-      : row.method === "daily_code"
-        ? "Kode Harian Gym"
-        : row.method || "Scan QR Meja Gym",
-});
-
 export default function Attendance({
   isVip = false,
-  isAdmin = false,
   userId = "",
-  userName = "User",
+  userName = "Member",
   accountKey = "guest",
   setActiveMenu,
 }) {
-  const resolvedAccountKey = (userId || accountKey || "guest").toLowerCase();
-  const storageKey = `gym_attendance_${resolvedAccountKey}`;
-  const fallbackStorageKey = `gym_attendance_${accountKey}`;
-  const todayKey = getLocalDateKey();
-  const memberId = generateMemberId(resolvedAccountKey);
+  const [activeTab, setActiveTab] = useState("qr"); // "qr" | "code"
+  const [dailyCodeInput, setDailyCodeInput] = useState("");
+  const [gymSettings, setGymSettings] = useState(null);
+  const [expectedDailyCode, setExpectedDailyCode] = useState(() =>
+    getDeterministicDailyCode(getTodayDateString(), 0),
+  );
 
+  const [todayAttendance, setTodayAttendance] = useState(null);
+  const [lastAttendance, setLastAttendance] = useState(null);
   const [attendanceLogs, setAttendanceLogs] = useState([]);
-  const [isSyncing, setIsSyncing] = useState(true);
+  const [isLoadingStatus, setIsLoadingStatus] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isCheckingOut, setIsCheckingOut] = useState(false);
-  const [scanMode, setScanMode] = useState("camera"); // "camera" | "manual"
+  const [statusBanner, setStatusBanner] = useState(null);
+
+  const [userCoords, setUserCoords] = useState(null);
+  const [distanceMeters, setDistanceMeters] = useState(null);
+
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState("");
-  const [manualCode, setManualCode] = useState("");
-  const [feedbackMsg, setFeedbackMsg] = useState({ type: "", text: "" });
-
-  // Data Pengaturan Gym & Kode Harian dari Supabase
-  const [gymSettings, setGymSettings] = useState(null);
-  const [validDailyCode, setValidDailyCode] = useState(() =>
-    getDeterministicDailyCode(todayKey, 0),
-  );
-  const [currentDistance, setCurrentDistance] = useState(null);
-
   const videoRef = useRef(null);
+  const canvasRef = useRef(null);
   const streamRef = useRef(null);
-  const scanIntervalRef = useRef(null);
+  const scanTimerRef = useRef(null);
+  const scanLockRef = useRef(false);
 
-  // Tampilkan pesan pengalihan jika pengguna mencoba memulai alat tanpa check-in
   useEffect(() => {
-    const notice = sessionStorage.getItem("gym_checkin_required_notice");
-    if (notice) {
-      setFeedbackMsg({ type: "error", text: notice });
-      sessionStorage.removeItem("gym_checkin_required_notice");
-    }
+    ensureJsQrLoaded();
   }, []);
 
-  const persistLogsToCache = useCallback(
-    (mappedLogs) => {
-      try {
-        const serialized = JSON.stringify(mappedLogs);
-        localStorage.setItem(storageKey, serialized);
-        if (fallbackStorageKey !== storageKey) {
-          localStorage.setItem(fallbackStorageKey, serialized);
-        }
-      } catch {
-        // Abaikan jika penyimpanan penuh
-      }
-    },
-    [storageKey, fallbackStorageKey],
-  );
+  const stopCamera = useCallback(() => {
+    if (scanTimerRef.current) {
+      clearInterval(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsCameraActive(false);
+    scanLockRef.current = false;
+  }, []);
 
-  // Sinkronkan riwayat absensi, kode harian aktif, & koordinat gym dari Supabase
-  const syncAttendanceFromServer = useCallback(async () => {
-    setIsSyncing(true);
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  const loadAttendanceData = useCallback(async () => {
+    setIsLoadingStatus(true);
     try {
-      const today = getLocalDateKey();
-      const [userRes, qrRes, settingsRes] = await Promise.all([
-        userId
-          ? Promise.resolve({ data: { user: { id: userId } } })
-          : supabase.auth.getUser(),
+      const today = getTodayDateString();
+      const [settingsRes, qrRes, logsRes] = await Promise.all([
+        supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
         supabase
           .from("gym_qr_sessions")
           .select("qr_token")
@@ -159,426 +223,335 @@ export default function Attendance({
           .order("created_at", { ascending: false })
           .limit(1)
           .maybeSingle(),
-        supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
+        userId
+          ? supabase
+              .from("gym_attendance_logs")
+              .select("*")
+              .eq("user_id", userId)
+              .order("created_at", { ascending: false })
+              .limit(60)
+          : Promise.resolve({ data: [] }),
       ]);
-
-      if (qrRes?.data?.qr_token) {
-        setValidDailyCode(qrRes.data.qr_token.trim().toUpperCase());
-      } else {
-        setValidDailyCode(getDeterministicDailyCode(today, 0));
-      }
 
       if (settingsRes?.data) {
         setGymSettings(settingsRes.data);
       }
-
-      const activeUser = userRes?.data?.user;
-      if (activeUser?.id) {
-        const uid = activeUser.id;
-        const uidKey = uid.toLowerCase();
-        const nowIso = new Date().toISOString();
-
-        // 1. Tutup otomatis sesi check-in dari hari sebelumnya
-        await supabase
-          .from("gym_attendance_logs")
-          .update({
-            status: "checked_out",
-            checked_out_at: nowIso,
-            exit_reason: "auto_day_reset",
-          })
-          .eq("user_id", uid)
-          .eq("status", "inside")
-          .lt("check_in_date", today);
-
-        // 2. Cek apakah sesi hari ini masih berstatus "inside" dan sudah diam selama 2 jam
-        const [{ data: insideToday }, { data: latestProgress }] =
-          await Promise.all([
-            supabase
-              .from("gym_attendance_logs")
-              .select("id, checked_in_at, created_at")
-              .eq("user_id", uid)
-              .eq("check_in_date", today)
-              .eq("status", "inside")
-              .limit(1)
-              .maybeSingle(),
-            supabase
-              .from("workout_progress_logs")
-              .select("created_at")
-              .eq("user_id", uid)
-              .eq("workout_date", today)
-              .order("created_at", { ascending: false })
-              .limit(1)
-              .maybeSingle(),
-          ]);
-
-        if (insideToday) {
-          const checkInMs = new Date(
-            insideToday.checked_in_at || insideToday.created_at || nowIso,
-          ).getTime();
-          const latestWorkoutMs = latestProgress?.created_at
-            ? new Date(latestProgress.created_at).getTime()
-            : 0;
-          const localActivityMs = Number(
-            localStorage.getItem(`gym_last_activity_${uidKey}`) || 0,
-          );
-
-          const lastActivityMs = Math.max(
-            Number.isNaN(checkInMs) ? 0 : checkInMs,
-            Number.isNaN(latestWorkoutMs) ? 0 : latestWorkoutMs,
-            Number.isNaN(localActivityMs) ? 0 : localActivityMs,
-          );
-
-          if (
-            lastActivityMs > 0 &&
-            Date.now() - lastActivityMs >= IDLE_TIMEOUT_MS
-          ) {
-            await supabase
-              .from("gym_attendance_logs")
-              .update({
-                status: "checked_out",
-                checked_out_at: nowIso,
-                exit_reason: "auto_idle_timeout",
-              })
-              .eq("id", insideToday.id);
-          }
-        }
-
-        const { data, error } = await supabase
-          .from("gym_attendance_logs")
-          .select("*")
-          .eq("user_id", uid)
-          .order("check_in_date", { ascending: false })
-          .order("created_at", { ascending: false });
-
-        if (!error && Array.isArray(data)) {
-          const mapped = data.map(mapRowToLog);
-          setAttendanceLogs(mapped);
-          persistLogsToCache(mapped);
-          setIsSyncing(false);
-          return mapped;
-        }
-      } else {
-        setAttendanceLogs([]);
-        setIsSyncing(false);
-        return [];
+      if (qrRes?.data?.qr_token) {
+        setExpectedDailyCode(qrRes.data.qr_token);
       }
-    } catch (err) {
-      console.error("Gagal menyinkronkan absensi dari Supabase:", err);
-    }
 
-    try {
-      const raw =
-        localStorage.getItem(storageKey) ||
-        localStorage.getItem(fallbackStorageKey);
-      const parsed = raw ? JSON.parse(raw) : [];
-      const safeList = Array.isArray(parsed) ? parsed : [];
-      setAttendanceLogs(safeList);
-      return safeList;
-    } catch {
-      setAttendanceLogs([]);
-      return [];
+      const logsList = Array.isArray(logsRes?.data) ? logsRes.data : [];
+      setAttendanceLogs(logsList);
+
+      const todayLog =
+        logsList.find((item) => item.check_in_date === today) || null;
+      const previousLog =
+        logsList.find((item) => item.check_in_date !== today) ||
+        todayLog ||
+        null;
+
+      setTodayAttendance(todayLog);
+      setLastAttendance(previousLog);
+    } catch (err) {
+      console.error("Gagal memuat data absensi:", err);
     } finally {
-      setIsSyncing(false);
+      setIsLoadingStatus(false);
     }
-  }, [userId, storageKey, fallbackStorageKey, persistLogsToCache]);
+  }, [userId]);
 
   useEffect(() => {
-    syncAttendanceFromServer();
+    loadAttendanceData();
+  }, [loadAttendanceData]);
 
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange(() => {
-      setAttendanceLogs([]);
-      setFeedbackMsg({ type: "", text: "" });
-      syncAttendanceFromServer();
+  // Hitung total hari hadir pada bulan berjalan
+  const monthlyAttendanceCount = useMemo(() => {
+    const currentMonthPrefix = getTodayDateString().slice(0, 7); // YYYY-MM
+    const uniqueDates = new Set();
+
+    attendanceLogs.forEach((log) => {
+      if (
+        log?.check_in_date &&
+        String(log.check_in_date).startsWith(currentMonthPrefix)
+      ) {
+        uniqueDates.add(log.check_in_date);
+      }
     });
 
-    // Perbarui status otomatis jika halaman Latihan memicu auto check-out (alat ke-3 / ke-4 / dst.)
-    const handleWorkoutCompleted = () => {
-      syncAttendanceFromServer();
-    };
-    window.addEventListener("gym_workout_completed", handleWorkoutCompleted);
-
-    return () => {
-      subscription?.unsubscribe();
-      window.removeEventListener(
-        "gym_workout_completed",
-        handleWorkoutCompleted,
-      );
-    };
-  }, [syncAttendanceFromServer]);
-
-  const stopCamera = () => {
-    if (scanIntervalRef.current) {
-      clearInterval(scanIntervalRef.current);
-      scanIntervalRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    setIsCameraActive(false);
-  };
-
-  useEffect(() => {
-    return () => stopCamera();
-  }, []);
-
-  const todayRecord = attendanceLogs.find((item) => item.date === todayKey);
-  const isCheckedInToday = Boolean(todayRecord);
-  const isCurrentlyInside =
-    Boolean(todayRecord) &&
-    todayRecord.status !== "checked_out" &&
-    !todayRecord.checkedOutAt;
-
-  // Pantau batas diam 2 jam secara berkala selama member masih berstatus inside
-  useEffect(() => {
-    if (!isCurrentlyInside) return undefined;
-    const idleCheckTimer = setInterval(() => {
-      syncAttendanceFromServer();
-    }, 60000);
-    return () => clearInterval(idleCheckTimer);
-  }, [isCurrentlyInside, syncAttendanceFromServer]);
-
-  // Fungsi Keluar Gym (Check-Out): mencatat jam pulang kunjungan (otomatis via GPS / alat ke-3 / idle 2 jam / tombol opsional)
-  const performCheckOut = useCallback(
-    async (reason = "member_checkout", silent = false) => {
-      if (!todayRecord?.id || isCheckingOut) return;
-      setIsCheckingOut(true);
-      try {
-        const nowIso = new Date().toISOString();
-        const { error } = await supabase
-          .from("gym_attendance_logs")
-          .update({
-            status: "checked_out",
-            checked_out_at: nowIso,
-            exit_reason: reason,
-          })
-          .eq("id", todayRecord.id);
-
-        if (!error) {
-          await syncAttendanceFromServer();
-          if (!silent) {
-            setFeedbackMsg({
-              type: "info",
-              text:
-                reason === "geofence_exit"
-                  ? "Kamu terdeteksi meninggalkan area gym. Jam keluar kunjungan otomatis tercatat."
-                  : "Jam keluar gym (Check-Out) berhasil dicatat.",
-            });
-          }
-        }
-      } finally {
-        setIsCheckingOut(false);
-      }
-    },
-    [todayRecord?.id, isCheckingOut, syncAttendanceFromServer],
-  );
-
-  // Auto Geofence Watcher: Deteksi otomatis di latar belakang jika member meninggalkan radius gedung gym
-  useEffect(() => {
     if (
-      !isCurrentlyInside ||
-      !gymSettings?.latitude ||
-      !gymSettings?.longitude ||
-      !navigator.geolocation
+      todayAttendance?.check_in_date &&
+      String(todayAttendance.check_in_date).startsWith(currentMonthPrefix)
     ) {
-      return;
+      uniqueDates.add(todayAttendance.check_in_date);
     }
 
-    const gymLat = Number(gymSettings.latitude);
-    const gymLng = Number(gymSettings.longitude);
-    const allowedRadius = Number(gymSettings.radius_meters) || 80;
+    return uniqueDates.size;
+  }, [attendanceLogs, todayAttendance]);
 
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const dist = calculateDistanceMeters(
-          pos.coords.latitude,
-          pos.coords.longitude,
-          gymLat,
-          gymLng,
-        );
-        setCurrentDistance(dist);
-
-        if (dist > allowedRadius + 20) {
-          performCheckOut("geofence_exit", false);
-        }
-      },
-      () => {},
-      { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 },
-    );
-
-    return () => navigator.geolocation.clearWatch(watchId);
-  }, [isCurrentlyInside, gymSettings, performCheckOut]);
-
-  // Validasi Lokasi GPS Sebelum Check-In
-  const verifyUserWithinGymRadius = () =>
-    new Promise((resolve) => {
-      if (!gymSettings?.latitude || !gymSettings?.longitude) {
-        resolve({ allowed: true, distance: null });
-        return;
-      }
-
+  const refreshUserLocation = useCallback(() => {
+    return new Promise((resolve) => {
       if (!navigator.geolocation) {
-        resolve({
-          allowed: false,
-          reason:
-            "Perangkat tidak mendukung GPS. Aktifkan layanan lokasi untuk absensi di gym.",
-        });
+        resolve(null);
         return;
       }
 
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          const coords = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+          };
+          setUserCoords(coords);
+
+          if (
+            gymSettings &&
+            gymSettings.latitude !== null &&
+            gymSettings.latitude !== "" &&
+            gymSettings.longitude !== null &&
+            gymSettings.longitude !== ""
+          ) {
+            const dist = calculateDistanceMeters(
+              coords.lat,
+              coords.lng,
+              Number(gymSettings.latitude),
+              Number(gymSettings.longitude),
+            );
+            setDistanceMeters(dist);
+          } else {
+            setDistanceMeters(0);
+          }
+
+          resolve(coords);
+        },
+        () => {
+          resolve(null);
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 },
+      );
+    });
+  }, [gymSettings]);
+
+  useEffect(() => {
+    refreshUserLocation();
+  }, [refreshUserLocation]);
+
+  const syncLocalAttendanceHistory = useCallback(
+    (dateStr, timeStr) => {
+      try {
+        const histKey = `gym_attendance_history_${accountKey}`;
+        const existing = JSON.parse(localStorage.getItem(histKey) || "[]");
+        const filtered = Array.isArray(existing)
+          ? existing.filter((item) => item?.date !== dateStr)
+          : [];
+        filtered.unshift({
+          date: dateStr,
+          time: timeStr,
+          status: "Hadir",
+        });
+        localStorage.setItem(histKey, JSON.stringify(filtered));
+        window.dispatchEvent(new Event("gym_home_local_change"));
+      } catch {
+        // Abaikan jika storage penuh
+      }
+    },
+    [accountKey],
+  );
+
+  const submitCheckIn = useCallback(
+    async ({ method, tokenUsed }) => {
+      if (isSubmitting) return;
+      setIsSubmitting(true);
+      setStatusBanner(null);
+
+      try {
+        if (!userId) {
+          throw new Error("Sesi login tidak ditemukan. Silakan login ulang.");
+        }
+
+        if (todayAttendance && todayAttendance.status !== "checked_out") {
+          setStatusBanner({
+            type: "info",
+            text: `Kamu sudah check-in hari ini pada pukul ${todayAttendance.check_in_time}.`,
+          });
+          return;
+        }
+
+        const normalizedToken = (tokenUsed || "").trim().toUpperCase();
+        if (method === "qr_scan") {
+          if (normalizedToken !== PERMANENT_QR_TOKEN) {
+            throw new Error(
+              `Kode QR tidak dikenali (${normalizedToken || "kosong"}). Pastikan memindai QR resmi di meja kasir GYM.`,
+            );
+          }
+        } else {
+          const validDaily = (expectedDailyCode || "").trim().toUpperCase();
+          if (!normalizedToken || normalizedToken !== validDaily) {
+            throw new Error(
+              "Kode harian tidak cocok. Periksa kode 3 angka hari ini di meja kasir.",
+            );
+          }
+        }
+
+        const latestCoords = userCoords || (await refreshUserLocation());
+        const hasGymCoords =
+          gymSettings &&
+          gymSettings.latitude !== null &&
+          gymSettings.latitude !== "" &&
+          gymSettings.longitude !== null &&
+          gymSettings.longitude !== "";
+
+        if (hasGymCoords) {
+          if (!latestCoords) {
+            throw new Error(
+              "Akses lokasi GPS wajib diaktifkan di browser untuk memverifikasi kehadiran di gym.",
+            );
+          }
           const dist = calculateDistanceMeters(
-            pos.coords.latitude,
-            pos.coords.longitude,
+            latestCoords.lat,
+            latestCoords.lng,
             Number(gymSettings.latitude),
             Number(gymSettings.longitude),
           );
-          setCurrentDistance(dist);
-          const maxDist = Number(gymSettings.radius_meters) || 80;
-
-          if (dist <= maxDist) {
-            resolve({ allowed: true, distance: dist });
-          } else {
-            resolve({
-              allowed: false,
-              reason: `Kamu berada ${dist} meter dari lokasi gym (maksimal radius ${maxDist}m). Silakan masuk ke area gym untuk check-in.`,
-            });
+          setDistanceMeters(dist);
+          const allowedRadius = Number(gymSettings.radius_meters) || 80;
+          if (dist > allowedRadius) {
+            throw new Error(
+              `Kamu berada ${dist} meter dari lokasi gym (maksimal ${allowedRadius} meter). Dekati area gym lalu coba lagi.`,
+            );
           }
-        },
-        () => {
-          resolve({
-            allowed: false,
-            reason:
-              "Izin lokasi GPS ditolak. Izinkan akses lokasi pada browser agar sistem dapat memverifikasi keberadaanmu di gym.",
-          });
-        },
-        { enableHighAccuracy: true, timeout: 10000 },
-      );
-    });
+        }
 
-  // Simpan Check-In ke Supabase (gym_attendance_logs)
-  const recordCheckIn = async (
-    methodCode = "qr_scan",
-    tokenUsed = "GYM-OFFICIAL-CHECKIN-QR",
-  ) => {
-    if (isSubmitting) return;
-    const currentDateKey = getLocalDateKey();
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
 
+        const todayStr = getTodayDateString();
+        const timeString = new Date().toLocaleTimeString("id-ID", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+
+        const { data: insertedLog, error: insertErr } = await supabase
+          .from("gym_attendance_logs")
+          .insert([
+            {
+              user_id: userId,
+              member_name: userName || user?.email || "Member Gym",
+              member_email: user?.email || "",
+              is_vip: Boolean(isVip),
+              check_in_date: todayStr,
+              check_in_time: timeString,
+              checked_in_at: new Date().toISOString(),
+              status: "inside",
+              method,
+              qr_token_used: normalizedToken,
+            },
+          ])
+          .select()
+          .single();
+
+        if (insertErr) {
+          throw new Error(`Gagal mencatat kehadiran: ${insertErr.message}`);
+        }
+
+        setTodayAttendance(insertedLog);
+        setLastAttendance(insertedLog);
+        setAttendanceLogs((prev) => [
+          insertedLog,
+          ...prev.filter((item) => item.id !== insertedLog.id),
+        ]);
+        setDailyCodeInput("");
+        syncLocalAttendanceHistory(todayStr, timeString);
+      } catch (err) {
+        setStatusBanner({
+          type: "error",
+          text: err.message || "Gagal melakukan check-in.",
+        });
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    [
+      isSubmitting,
+      userId,
+      todayAttendance,
+      expectedDailyCode,
+      userCoords,
+      refreshUserLocation,
+      gymSettings,
+      userName,
+      isVip,
+      syncLocalAttendanceHistory,
+    ],
+  );
+
+  const handleSelfCheckOut = async () => {
+    if (!todayAttendance?.id || isSubmitting) return;
     setIsSubmitting(true);
-    setFeedbackMsg({ type: "", text: "" });
-
     try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      const activeUid = user?.id || userId;
-      if (!activeUid) {
-        setFeedbackMsg({
-          type: "error",
-          text: "Sesi akun belum terdeteksi. Silakan logout lalu login ulang agar absensi tersimpan ke akunmu.",
-        });
-        stopCamera();
-        setIsSubmitting(false);
-        return;
-      }
-
-      const { data: existingToday } = await supabase
+      const nowIso = new Date().toISOString();
+      const { error } = await supabase
         .from("gym_attendance_logs")
-        .select("id")
-        .eq("user_id", activeUid)
-        .eq("check_in_date", currentDateKey)
-        .limit(1)
-        .maybeSingle();
-
-      if (existingToday) {
-        await syncAttendanceFromServer();
-        stopCamera();
-        setManualCode("");
-        setFeedbackMsg({
-          type: "info",
-          text: "Akunmu sudah tercatat Sudah Hadir ✓ hari ini.",
-        });
-        setIsSubmitting(false);
-        return;
-      }
-
-      const geoCheck = await verifyUserWithinGymRadius();
-      if (!geoCheck.allowed) {
-        stopCamera();
-        setFeedbackMsg({
-          type: "error",
-          text: geoCheck.reason,
-        });
-        setIsSubmitting(false);
-        return;
-      }
-
-      const now = new Date();
-      const checkInTime = now.toLocaleTimeString("id-ID", {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-
-      const { error } = await supabase.from("gym_attendance_logs").insert({
-        user_id: activeUid,
-        member_name: userName,
-        member_email: user?.email || "",
-        is_vip: Boolean(isVip),
-        check_in_date: currentDateKey,
-        check_in_time: checkInTime,
-        checked_in_at: now.toISOString(),
-        status: "inside",
-        method: methodCode,
-        qr_token_used: tokenUsed,
-      });
+        .update({
+          status: "checked_out",
+          checked_out_at: nowIso,
+          exit_reason: "member_checkout",
+        })
+        .eq("id", todayAttendance.id);
 
       if (error) {
-        throw error;
+        throw new Error(error.message);
       }
 
-      localStorage.setItem(
-        `gym_last_activity_${activeUid.toLowerCase()}`,
-        String(Date.now()),
+      setTodayAttendance((prev) => ({
+        ...prev,
+        status: "checked_out",
+        checked_out_at: nowIso,
+      }));
+      setAttendanceLogs((prev) =>
+        prev.map((item) =>
+          item.id === todayAttendance.id
+            ? { ...item, status: "checked_out", checked_out_at: nowIso }
+            : item,
+        ),
       );
-
-      await syncAttendanceFromServer();
-      stopCamera();
-      setManualCode("");
-      setFeedbackMsg({
-        type: "success",
-        text: `Check-in berhasil pada pukul ${checkInTime} WIB! Statusmu kini Sudah Hadir ✓ — silakan lanjut ke menu Latihan.`,
+      setStatusBanner({
+        type: "info",
+        text: "Check-out berhasil dicatat. Terima kasih sudah berlatih hari ini!",
       });
     } catch (err) {
-      console.error("Error check-in:", err);
-      setFeedbackMsg({
+      setStatusBanner({
         type: "error",
-        text: `Gagal menyimpan check-in${err?.message ? `: ${err.message}` : ". Periksa koneksi internetmu."}`,
+        text: `Gagal check-out: ${err.message}`,
       });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const startCameraScanner = async () => {
-    if (isCheckedInToday) return;
+  const handleStartCamera = async () => {
     setCameraError("");
-    setFeedbackMsg({ type: "", text: "" });
+    setStatusBanner(null);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError(
+        "Browser ini tidak mendukung akses kamera. Gunakan tab 'Kode Harian' di sebelah.",
+      );
+      return;
+    }
 
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraError(
-          "Browser ini tidak mendukung akses kamera atau belum menggunakan HTTPS. Gunakan tab Kode Harian.",
-        );
-        return;
-      }
+      const [jsQrDecoder, stream] = await Promise.all([
+        ensureJsQrLoaded(),
+        navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "environment",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        }),
+      ]);
 
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
-      });
       streamRef.current = stream;
       setIsCameraActive(true);
 
@@ -589,145 +562,208 @@ export default function Attendance({
         }
       }, 100);
 
-      if ("BarcodeDetector" in window) {
-        const detector = new window.BarcodeDetector({
-          formats: ["qr_code"],
-        });
+      const nativeDetector =
+        "BarcodeDetector" in window
+          ? new window.BarcodeDetector({ formats: ["qr_code"] })
+          : null;
 
-        scanIntervalRef.current = setInterval(async () => {
-          if (!videoRef.current || videoRef.current.readyState < 2) return;
-          try {
-            const barcodes = await detector.detect(videoRef.current);
-            if (barcodes.length > 0) {
-              const rawValue = (barcodes[0].rawValue || "")
-                .trim()
-                .toUpperCase();
-              if (
-                PERMANENT_QR_CODES.includes(rawValue) ||
-                rawValue === validDailyCode
-              ) {
-                recordCheckIn("qr_scan", rawValue);
-              }
-            }
-          } catch {
-            // lanjutkan scanning frame berikutnya
-          }
-        }, 500);
-      } else {
+      if (!jsQrDecoder && !nativeDetector) {
         setCameraError(
-          "Browser ini belum mendukung pembacaan QR otomatis lewat kamera. Silakan masukkan kode harian di tab Kode Harian.",
+          "Modul pemindai QR belum termuat (periksa koneksi internet) atau gunakan tab 'Kode Harian'.",
         );
+        return;
       }
-    } catch {
+
+      scanTimerRef.current = setInterval(async () => {
+        if (
+          scanLockRef.current ||
+          !videoRef.current ||
+          !canvasRef.current ||
+          videoRef.current.readyState < 2
+        ) {
+          return;
+        }
+
+        const video = videoRef.current;
+        const canvas = canvasRef.current;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) return;
+
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+
+        let detectedValue = "";
+
+        const minSide = Math.min(vw, vh);
+        const cropSize = Math.round(minSide * 0.78);
+        const sx = Math.round((vw - cropSize) / 2);
+        const sy = Math.round((vh - cropSize) / 2);
+        const targetSize = 380;
+
+        canvas.width = targetSize;
+        canvas.height = targetSize;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(
+          video,
+          sx,
+          sy,
+          cropSize,
+          cropSize,
+          0,
+          0,
+          targetSize,
+          targetSize,
+        );
+
+        if (jsQrDecoder) {
+          const centerImg = ctx.getImageData(0, 0, targetSize, targetSize);
+          const pass1 = jsQrDecoder(centerImg.data, targetSize, targetSize, {
+            inversionAttempts: "attemptBoth",
+          });
+          if (pass1?.data) {
+            detectedValue = pass1.data;
+          } else {
+            const highContrastImg = buildHighContrastImageData(centerImg);
+            const pass2 = jsQrDecoder(
+              highContrastImg.data,
+              targetSize,
+              targetSize,
+              {
+                inversionAttempts: "attemptBoth",
+              },
+            );
+            if (pass2?.data) {
+              detectedValue = pass2.data;
+            }
+          }
+        }
+
+        if (!detectedValue) {
+          const scale = Math.min(1, 640 / Math.max(vw, vh));
+          const fw = Math.round(vw * scale);
+          const fh = Math.round(vh * scale);
+          canvas.width = fw;
+          canvas.height = fh;
+          ctx.drawImage(video, 0, 0, fw, fh);
+
+          if (jsQrDecoder) {
+            const fullImg = ctx.getImageData(0, 0, fw, fh);
+            const pass3 = jsQrDecoder(fullImg.data, fw, fh, {
+              inversionAttempts: "attemptBoth",
+            });
+            if (pass3?.data) detectedValue = pass3.data;
+          } else if (nativeDetector) {
+            try {
+              const barcodes = await nativeDetector.detect(canvas);
+              if (barcodes?.[0]?.rawValue) detectedValue = barcodes[0].rawValue;
+            } catch {
+              // Abaikan error deteksi frame tunggal
+            }
+          }
+        }
+
+        if (detectedValue) {
+          scanLockRef.current = true;
+          stopCamera();
+          await submitCheckIn({
+            method: "qr_scan",
+            tokenUsed: detectedValue,
+          });
+        }
+      }, 220);
+    } catch (err) {
       setCameraError(
-        "Izin kamera ditolak atau perangkat tidak mendukung kamera. Gunakan tab Kode Harian.",
+        `Tidak dapat membuka kamera: ${err.message}. Pastikan izin kamera diizinkan.`,
       );
-      setIsCameraActive(false);
+      stopCamera();
     }
   };
 
-  const handleManualSubmit = (e) => {
+  const handleDailyCodeSubmit = (e) => {
     e.preventDefault();
-    if (isCheckedInToday) return;
-    const cleaned = manualCode.trim().toUpperCase();
-    if (!cleaned) return;
-
-    if (cleaned === validDailyCode || PERMANENT_QR_CODES.includes(cleaned)) {
-      recordCheckIn("daily_code", cleaned);
-    } else {
-      setFeedbackMsg({
-        type: "error",
-        text: "Kode harian tidak valid atau sudah kedaluwarsa. Periksa kode GYM-XXX hari ini di meja resepsionis.",
-      });
-    }
+    submitCheckIn({
+      method: "daily_code",
+      tokenUsed: dailyCodeInput,
+    });
   };
 
-  const currentMonthPrefix = todayKey.slice(0, 7);
-  const monthCheckInCount = attendanceLogs.filter((item) =>
-    item.date.startsWith(currentMonthPrefix),
-  ).length;
+  const isAlreadyCheckedIn = Boolean(todayAttendance);
+  const isCurrentlyInside =
+    todayAttendance &&
+    todayAttendance.status !== "checked_out" &&
+    !todayAttendance.checked_out_at;
 
-  const lastVisit = attendanceLogs[0] || null;
-  const formattedTodayCheckout = todayRecord?.checkedOutAt
-    ? formatTimeFromIso(todayRecord.checkedOutAt)
-    : "";
+  const memberCode = formatMemberCode(userId || accountKey);
 
   return (
-    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
-      {/* HEADER HALAMAN */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="space-y-1.5">
-          <span className="text-[10px] font-black text-[#047857] uppercase tracking-widest block">
-            ABSENSI &amp; QR GYM
-          </span>
-          <h1 className="text-3xl sm:text-4xl font-serif font-bold text-stone-900 tracking-tight">
-            Check-in tanpa{" "}
-            <span className="italic font-serif text-[#047857]">antre.</span>
-          </h1>
-          <p className="text-xs sm:text-sm text-stone-500 max-w-xl">
-            Cukup 1 kali pindai kartu QR atau masukkan kode harian saat tiba di
-            gym. Jam keluar tercatat otomatis saat menyelesaikan minimal 3 alat
-            latihan, diam selama 2 jam, atau meninggalkan area gym.
-          </p>
-        </div>
-
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => setActiveMenu && setActiveMenu("AdminQR")}
-            className="px-4 py-2.5 rounded-2xl text-xs font-extrabold bg-stone-900 hover:bg-[#047857] text-white transition-colors cursor-pointer self-start sm:self-end shrink-0"
-          >
-            Kelola &amp; Cetak QR Meja (Admin) ➔
-          </button>
-        )}
+    <div className="max-w-6xl mx-auto space-y-6 pb-12 font-sans text-stone-900">
+      {/* HEADER */}
+      <div className="space-y-1.5">
+        <span className="text-[10px] font-bold text-[#047857] uppercase tracking-widest block">
+          ABSENSI &amp; QR GYM
+        </span>
+        <h1 className="text-3xl sm:text-4xl font-serif font-bold text-stone-900 tracking-tight">
+          Check-in tanpa{" "}
+          <span className="italic font-normal text-[#047857]">antre.</span>
+        </h1>
+        <p className="text-xs sm:text-sm text-stone-500 font-medium max-w-2xl leading-relaxed">
+          Cukup 1 kali pindai kartu QR di meja kasir atau masukkan kode harian
+          saat tiba di gym. Jam keluar tercatat otomatis saat menyelesaikan
+          minimal 3 alat latihan, diam selama 2 jam, atau meninggalkan area gym.
+        </p>
       </div>
 
-      {/* NOTIFIKASI FEEDBACK */}
-      {feedbackMsg.text && (
+      {/* BANNER NOTIFIKASI */}
+      {statusBanner && (
         <div
-          className={`rounded-2xl px-4 py-3.5 text-xs font-bold border flex items-center justify-between gap-3 ${
-            feedbackMsg.type === "success"
-              ? "bg-[#E3F2ED] border-emerald-300 text-[#047857]"
-              : feedbackMsg.type === "error"
+          className={`rounded-2xl px-5 py-3.5 text-xs font-bold flex items-center justify-between gap-3 border ${
+            statusBanner.type === "success"
+              ? "bg-emerald-50 border-emerald-200 text-[#047857]"
+              : statusBanner.type === "error"
                 ? "bg-red-50 border-red-200 text-red-700"
-                : "bg-stone-100 border-stone-200 text-stone-700"
+                : "bg-amber-50 border-amber-200 text-amber-800"
           }`}
         >
-          <span>{feedbackMsg.text}</span>
+          <span>
+            {statusBanner.type === "success"
+              ? "✓ "
+              : statusBanner.type === "error"
+                ? "⚠️ "
+                : "ℹ️ "}
+            {statusBanner.text}
+          </span>
           <button
             type="button"
-            onClick={() => setFeedbackMsg({ type: "", text: "" })}
-            className="text-xs font-black opacity-60 hover:opacity-100 cursor-pointer"
+            onClick={() => setStatusBanner(null)}
+            className="opacity-60 hover:opacity-100 cursor-pointer"
           >
             ✕
           </button>
         </div>
       )}
 
-      {/* GRID UTAMA 2 KOLOM */}
+      {/* GRID UTAMA: KIRI (PEMINDAI LOKASI GYM) & KANAN (STATUS + LANGKAH + KEHADIRAN BULAN INI) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* KOLOM KIRI: PEMINDAI QR MEJA GYM */}
-        <div className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-stone-100 pb-4">
+        {/* KOLOM KIRI */}
+        <div className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-2xs space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                 PEMINDAI LOKASI GYM
               </span>
-              <h2 className="text-lg font-serif font-bold text-stone-900">
+              <h2 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
                 Scan QR atau Kode Harian
               </h2>
             </div>
 
-            <div className="inline-flex bg-stone-100 p-1 rounded-2xl border border-stone-200/70 self-start">
+            <div className="bg-[#F4F2EC] p-1 rounded-full flex items-center">
               <button
                 type="button"
-                onClick={() => {
-                  setScanMode("camera");
-                  setFeedbackMsg({ type: "", text: "" });
-                }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  scanMode === "camera"
-                    ? "bg-white text-[#047857] shadow-2xs"
+                onClick={() => setActiveTab("qr")}
+                className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
+                  activeTab === "qr"
+                    ? "bg-white text-stone-900 shadow-2xs"
                     : "text-stone-500 hover:text-stone-800"
                 }`}
               >
@@ -737,12 +773,11 @@ export default function Attendance({
                 type="button"
                 onClick={() => {
                   stopCamera();
-                  setScanMode("manual");
-                  setFeedbackMsg({ type: "", text: "" });
+                  setActiveTab("code");
                 }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  scanMode === "manual"
-                    ? "bg-white text-[#047857] shadow-2xs"
+                className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
+                  activeTab === "code"
+                    ? "bg-white text-stone-900 shadow-2xs"
                     : "text-stone-500 hover:text-stone-800"
                 }`}
               >
@@ -751,435 +786,340 @@ export default function Attendance({
             </div>
           </div>
 
-          {isSyncing ? (
-            <div className="py-14 text-center text-xs font-bold text-stone-400">
-              Menyinkronkan status kehadiran akun...
-            </div>
-          ) : isCheckedInToday ? (
-            <div className="bg-[#E3F2ED]/70 border border-emerald-200 rounded-3xl p-8 text-center space-y-4">
-              <div className="w-16 h-16 rounded-full bg-[#047857] text-white flex items-center justify-center text-2xl font-black mx-auto shadow-sm">
+          {isAlreadyCheckedIn ? (
+            <div className="bg-[#EAF6F1] border border-emerald-200/80 rounded-3xl px-6 py-10 text-center flex flex-col items-center justify-center space-y-5">
+              <div className="w-14 h-14 rounded-full bg-[#047857] text-white flex items-center justify-center text-2xl font-bold shadow-xs">
                 ✓
               </div>
-              <div className="space-y-1">
-                <span className="text-[10px] font-black text-[#047857] uppercase tracking-widest">
-                  SUDAH HADIR ✓ ·{" "}
+
+              <div className="space-y-1.5">
+                <span className="text-[10px] font-extrabold text-[#047857] uppercase tracking-widest block">
                   {isCurrentlyInside
-                    ? "BERADA DI AREA GYM"
-                    : "KUNJUNGAN SELESAI"}
+                    ? "SUDAH HADIR ✓ · BERADA DI AREA GYM"
+                    : "SUDAH CHECK-OUT · SESI HARI INI SELESAI"}
                 </span>
-                <h3 className="text-2xl font-serif font-bold text-stone-900">
-                  Selamat berlatih, {userName}!
+                <h3 className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+                  {isCurrentlyInside
+                    ? `Selamat berlatih, ${userName}!`
+                    : `Terima kasih, ${userName}!`}
                 </h3>
-                <p className="text-xs text-stone-600">
-                  {formatFullIndoDate(todayRecord.date)} · Masuk pukul{" "}
-                  <span className="font-bold text-stone-900">
-                    {todayRecord.time} WIB
-                  </span>
-                  {!isCurrentlyInside && formattedTodayCheckout && (
-                    <>
-                      {" "}
-                      · Keluar pukul{" "}
-                      <span className="font-bold text-[#047857]">
-                        {formattedTodayCheckout} WIB
-                      </span>
-                    </>
-                  )}
+                <p className="text-xs text-stone-600 font-medium">
+                  {formatCheckInBannerDate(todayAttendance)}
+                  {!isCurrentlyInside && todayAttendance?.checked_out_at
+                    ? ` · Keluar pukul ${formatTimeOnlyWib(todayAttendance.checked_out_at)}`
+                    : ""}
                 </p>
-                {currentDistance !== null && isCurrentlyInside && (
-                  <p className="text-[11px] text-[#047857] font-semibold">
-                    📍 Jarak terdeteksi: {currentDistance}m dari titik gym
-                    (keluar otomatis via GPS)
-                  </p>
-                )}
               </div>
 
-              <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                 <button
                   type="button"
-                  onClick={() => setActiveMenu && setActiveMenu("Training")}
-                  className="bg-[#047857] hover:bg-[#065f46] text-white text-xs font-bold px-6 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
+                  onClick={() => {
+                    if (typeof setActiveMenu === "function") {
+                      setActiveMenu("Workout");
+                    }
+                  }}
+                  className="bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-6 py-3 rounded-2xl transition-all cursor-pointer shadow-2xs"
                 >
-                  Buka Menu Latihan ➔
+                  Buka Menu Latihan →
                 </button>
-                {isCurrentlyInside && (
+
+                {isCurrentlyInside ? (
                   <button
                     type="button"
-                    disabled={isCheckingOut}
-                    onClick={() => performCheckOut("member_checkout", false)}
-                    title="Opsional: tercatat otomatis saat menyelesaikan 3 alat latihan, diam 2 jam, atau meninggalkan area gym"
-                    className="bg-white border border-stone-300 hover:bg-stone-100 text-stone-800 text-xs font-bold px-5 py-3 rounded-2xl transition-all cursor-pointer"
+                    disabled={isSubmitting}
+                    onClick={handleSelfCheckOut}
+                    className="bg-white hover:bg-stone-50 text-stone-800 border border-stone-200 font-bold text-xs px-6 py-3 rounded-2xl transition-all cursor-pointer disabled:opacity-50"
                   >
-                    {isCheckingOut ? "Mencatat..." : "Keluar Gym (Check-Out)"}
+                    {isSubmitting ? "Memproses..." : "Keluar Gym (Check-Out)"}
                   </button>
+                ) : (
+                  <span className="bg-white/80 text-stone-500 border border-stone-200/80 font-bold text-xs px-5 py-3 rounded-2xl">
+                    Sudah Check-Out ✓
+                  </span>
                 )}
               </div>
 
-              <p className="text-[11px] text-stone-500">
+              <p className="text-[11px] text-stone-500 max-w-md leading-relaxed pt-1">
                 Jam keluar tercatat otomatis setelah menyelesaikan 3 alat
                 latihan (dan otomatis diperbarui jika lanjut ke alat ke-4, ke-5,
                 dst.) atau setelah diam 2 jam tanpa aktivitas.
               </p>
             </div>
-          ) : scanMode === "camera" ? (
+          ) : activeTab === "qr" ? (
             <div className="space-y-4">
-              <div className="relative rounded-3xl overflow-hidden bg-stone-950 aspect-[4/3] max-h-[340px] w-full flex flex-col items-center justify-center border border-stone-200">
-                {isCameraActive ? (
-                  <>
+              {!isCameraActive ? (
+                <div className="bg-[#070807] text-white rounded-3xl px-6 py-12 text-center flex flex-col items-center justify-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-[#102d22] border border-emerald-700/40 text-emerald-400 flex items-center justify-center text-xl">
+                    ▣
+                  </div>
+                  <div className="space-y-1 max-w-sm">
+                    <h3 className="text-base font-bold text-white">
+                      Kamera Pemindai Siap
+                    </h3>
+                    <p className="text-xs text-stone-400 leading-relaxed">
+                      Arahkan kamera ke kartu QR yang tertempel di meja kasir
+                      gym untuk mencatat kehadiranmu.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={handleStartCamera}
+                    className="bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-6 py-3 rounded-2xl transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    Aktifkan Kamera &amp; Scan QR
+                  </button>
+                </div>
+              ) : (
+                <div className="bg-[#070807] text-white rounded-3xl p-6 text-center space-y-3">
+                  <div className="relative rounded-2xl overflow-hidden bg-black aspect-square max-w-xs mx-auto border-2 border-emerald-500">
                     <video
                       ref={videoRef}
                       playsInline
                       muted
                       className="w-full h-full object-cover"
                     />
-                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                      <div className="w-52 h-52 border-2 border-emerald-400 rounded-3xl shadow-[0_0_0_9999px_rgba(0,0,0,0.45)] flex items-center justify-center">
-                        <div className="w-full h-0.5 bg-emerald-400 animate-pulse" />
-                      </div>
-                    </div>
-                    <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-                      <span className="bg-black/70 text-emerald-300 text-[11px] font-bold px-3 py-1.5 rounded-xl">
-                        Arahkan kotak ke QR Meja Gym...
-                      </span>
-                      <button
-                        type="button"
-                        onClick={stopCamera}
-                        className="bg-white/90 hover:bg-white text-stone-900 text-xs font-bold px-4 py-2 rounded-xl cursor-pointer"
-                      >
-                        Tutup Kamera
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="p-6 text-center space-y-4 max-w-sm">
-                    <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-400 flex items-center justify-center mx-auto">
-                      <svg
-                        className="w-8 h-8"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M3 7V5a2 2 0 012-2h2m10 0h2a2 2 0 012 2v2m0 10v2a2 2 0 01-2 2h-2M7 21H5a2 2 0 01-2-2v-2M7 7h3v3H7V7zm7 0h3v3h-3V7zM7 14h3v3H7v-3zm7 3h3m-3-3h1m2 0v3"
-                        />
-                      </svg>
-                    </div>
-                    <div className="space-y-1">
-                      <p className="text-sm font-bold text-white">
-                        Kamera Pemindai Siap
-                      </p>
-                      <p className="text-xs text-stone-400 leading-relaxed">
-                        Arahkan kamera ke kartu QR yang tertempel di meja
-                        resepsionis gym untuk mencatat kehadiranmu.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={startCameraScanner}
-                      className="bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-6 py-3 rounded-2xl shadow-md transition-all cursor-pointer"
-                    >
-                      Aktifkan Kamera &amp; Scan QR
-                    </button>
+                    <canvas ref={canvasRef} className="hidden" />
+                    <div className="absolute inset-8 border-2 border-white/70 rounded-xl pointer-events-none" />
                   </div>
-                )}
-              </div>
+                  <p className="text-xs text-stone-300">
+                    Arahkan kamera ke kartu QR di meja kasir (jarak 30–40 cm)...
+                  </p>
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="bg-stone-800 hover:bg-stone-700 text-white font-bold text-xs px-5 py-2 rounded-xl cursor-pointer"
+                  >
+                    Tutup Kamera
+                  </button>
+                </div>
+              )}
 
               {cameraError && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-2xl p-3.5 text-xs font-medium">
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl p-3.5 text-xs font-medium">
                   {cameraError}
                 </div>
               )}
             </div>
           ) : (
             <form
-              onSubmit={handleManualSubmit}
-              className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 space-y-4"
+              onSubmit={handleDailyCodeSubmit}
+              className="bg-[#F7F5EE] rounded-3xl p-6 border border-stone-200/80 space-y-4"
             >
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-stone-900">
-                  Input Kode Harian Gym (GYM-***)
+                  Input Kode Harian Gym
                 </h3>
                 <p className="text-xs text-stone-500">
-                  Masukkan kode harian 3 angka (contoh:{" "}
-                  <span className="font-mono font-bold text-stone-700">
-                    GYM-123
-                  </span>
-                  ) yang tertera di layar resepsionis gym hari ini.
+                  Masukkan kode 3 angka harian yang tampil di meja kasir
+                  (contoh: <strong className="text-stone-800">GYM-123</strong>).
                 </p>
               </div>
-
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <input
-                  type="text"
-                  value={manualCode}
-                  onChange={(e) => setManualCode(e.target.value.toUpperCase())}
-                  placeholder="GYM-***"
-                  maxLength={25}
-                  className="flex-1 bg-white border border-stone-200 rounded-2xl px-4 py-3 text-sm font-mono font-bold uppercase tracking-wider text-stone-900 focus:outline-none focus:border-[#047857]"
-                />
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-6 py-3 rounded-2xl shadow-xs transition-all cursor-pointer shrink-0 disabled:opacity-50"
-                >
-                  {isSubmitting ? "Memverifikasi..." : "Konfirmasi Hadir"}
-                </button>
-              </div>
+              <input
+                type="text"
+                required
+                placeholder="GYM-XXX"
+                value={dailyCodeInput}
+                onChange={(e) =>
+                  setDailyCodeInput(e.target.value.toUpperCase())
+                }
+                className="w-full bg-white border border-stone-200 rounded-2xl px-4 py-3 font-mono text-base font-black tracking-widest text-[#047857] uppercase focus:outline-none focus:border-[#047857]"
+              />
+              <button
+                type="submit"
+                disabled={isSubmitting || !dailyCodeInput.trim()}
+                className="w-full bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs py-3 rounded-2xl transition-all cursor-pointer disabled:opacity-50"
+              >
+                {isSubmitting ? "Memverifikasi..." : "Konfirmasi Check-In ✓"}
+              </button>
             </form>
           )}
         </div>
 
-        {/* KOLOM KANAN: STATUS HARI INI, CARA ABSEN, RINGKASAN BULAN INI */}
+        {/* KOLOM KANAN */}
         <div className="lg:col-span-5 space-y-5">
-          <div
-            className={`rounded-3xl p-6 border space-y-4 transition-all ${
-              isCheckedInToday
-                ? "bg-[#E3F2ED] border-emerald-300"
-                : "bg-[#E6F0EC]/75 border-emerald-200/70"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-widest block">
-                  STATUS HARI INI
-                </span>
-                <h3 className="text-2xl font-serif font-bold text-stone-900 mt-0.5">
-                  {isCheckedInToday ? "Sudah Hadir ✓" : "Belum check-in"}
-                </h3>
-              </div>
-              <span
-                className={`text-[10px] font-black px-2.5 py-1 rounded-full uppercase ${
-                  isVip
-                    ? "bg-amber-100 text-amber-800 border border-amber-300"
-                    : "bg-white text-stone-700 border border-stone-200"
-                }`}
-              >
-                {isVip ? "Member Aktif" : "Belum Aktif"}
+          {/* KARTU 1: STATUS HARI INI */}
+          <div className="bg-[#E6F6EF] rounded-3xl p-6 border border-emerald-200/90 shadow-2xs space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-stone-500 uppercase tracking-widest">
+                STATUS HARI INI
+              </span>
+              <span className="bg-[#FDF3D7] text-[#9A6700] text-[10px] font-extrabold px-3 py-1 rounded-full uppercase tracking-wide">
+                {isVip ? "MEMBER AKTIF" : "MEMBER"}
               </span>
             </div>
 
-            <div className="bg-white/85 rounded-2xl p-3.5 border border-emerald-900/10 flex items-center justify-between text-xs">
+            <h3 className="text-2xl font-serif font-bold text-stone-900">
+              {isLoadingStatus
+                ? "Memeriksa status..."
+                : isCurrentlyInside
+                  ? "Sudah Hadir ✓"
+                  : isAlreadyCheckedIn
+                    ? "Sudah Check-Out"
+                    : "Belum check-in"}
+            </h3>
+
+            <div className="bg-white rounded-2xl p-4 border border-emerald-100 flex items-center justify-between gap-3">
               <div>
-                <span className="text-stone-400 text-[10px] font-bold uppercase block">
+                <span className="text-[9px] font-bold text-stone-400 uppercase tracking-wider block">
                   AKUN TERHUBUNG
                 </span>
-                <span className="font-bold text-stone-900">{userName}</span>
+                <p className="text-xs font-bold text-stone-900 mt-0.5">
+                  {userName}
+                </p>
               </div>
               <div className="text-right">
-                <span className="text-stone-400 text-[10px] font-bold uppercase block">
+                <span className="text-[9px] font-bold text-stone-400 uppercase tracking-wider block">
                   ID MEMBER
                 </span>
-                <span className="font-mono font-bold text-[#047857]">
-                  {memberId}
-                </span>
+                <p className="text-xs font-mono font-extrabold text-[#047857] mt-0.5">
+                  {memberCode}
+                </p>
               </div>
             </div>
 
-            <p className="text-xs text-stone-600">
-              {isCheckedInToday ? (
-                <>
-                  Check-in hari ini:{" "}
-                  <span className="font-bold text-stone-900">
-                    Pukul {todayRecord.time} WIB
-                  </span>
-                  {!isCurrentlyInside && formattedTodayCheckout && (
-                    <>
-                      {" "}
-                      · Keluar:{" "}
-                      <span className="font-bold text-[#047857]">
-                        {formattedTodayCheckout} WIB
-                      </span>
-                    </>
-                  )}
-                </>
-              ) : lastVisit ? (
-                <>
+            {isAlreadyCheckedIn ? (
+              <p className="text-xs text-stone-600">
+                Check-in hari ini:{" "}
+                <strong className="text-stone-900 font-bold">
+                  Pukul {todayAttendance?.check_in_time || "-"} WIB
+                </strong>
+              </p>
+            ) : (
+              <>
+                <p className="text-[11px] text-stone-500">
                   Kunjungan terakhir:{" "}
-                  <span className="font-bold text-stone-800">
-                    {formatFullIndoDate(lastVisit.date)} · {lastVisit.time}
-                  </span>
-                </>
-              ) : (
-                "Belum ada riwayat kunjungan tercatat pada akun ini."
-              )}
-            </p>
+                  <strong className="text-stone-700 font-semibold">
+                    {formatLastVisitIndo(lastAttendance)}
+                  </strong>
+                </p>
 
-            {!isCheckedInToday && !isSyncing && (
-              <button
-                type="button"
-                onClick={startCameraScanner}
-                className="w-full bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer"
-              >
-                Scan QR Meja Gym
-              </button>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => {
+                    setActiveTab("qr");
+                    handleStartCamera();
+                  }}
+                  className="w-full bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs py-3.5 rounded-2xl transition-all cursor-pointer disabled:opacity-60"
+                >
+                  Scan QR Meja Gym
+                </button>
+
+                {typeof setActiveMenu === "function" && (
+                  <div className="pt-1 flex items-center justify-between text-[11px] font-bold text-[#047857]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        refreshUserLocation();
+                        setStatusBanner({
+                          type: "info",
+                          text:
+                            distanceMeters !== null
+                              ? `Jarak lokasi saat ini: ${distanceMeters}m${
+                                  userCoords
+                                    ? ` (${userCoords.lat.toFixed(4)}, ${userCoords.lng.toFixed(4)})`
+                                    : ""
+                                }`
+                              : "Memperbarui status lokasi GPS...",
+                        });
+                      }}
+                      className="hover:underline cursor-pointer"
+                    >
+                      Cek Status GPS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveMenu("AttendanceHistory")}
+                      className="hover:underline cursor-pointer"
+                    >
+                      Riwayat Hadir →
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
 
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
+          {/* KARTU 2: TIGA LANGKAH CEPAT */}
+          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-4">
             <div>
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                 CARA ABSEN
               </span>
-              <h3 className="text-lg font-serif font-bold text-stone-900">
+              <h3 className="text-lg font-serif font-bold text-stone-900 mt-0.5">
                 Tiga langkah cepat
               </h3>
             </div>
 
-            <ol className="space-y-3 text-xs text-stone-600">
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#047857] text-white font-bold text-[11px] flex items-center justify-center shrink-0">
+            <div className="space-y-3.5 text-xs text-stone-600">
+              <div className="flex items-start gap-3">
+                <span className="w-6 h-6 rounded-full bg-[#E3F2ED] text-[#047857] font-extrabold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
                   1
                 </span>
-                <span className="pt-0.5 leading-relaxed">
+                <p className="leading-relaxed">
                   Pastikan berada di{" "}
-                  <strong className="text-stone-800">lokasi gedung gym</strong>{" "}
+                  <strong className="text-stone-900">lokasi gedung gym</strong>{" "}
                   dengan layanan GPS aktif.
-                </span>
-              </li>
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#047857] text-white font-bold text-[11px] flex items-center justify-center shrink-0">
+                </p>
+              </div>
+
+              <div className="flex items-start gap-3">
+                <span className="w-6 h-6 rounded-full bg-[#E3F2ED] text-[#047857] font-extrabold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
                   2
                 </span>
-                <span className="pt-0.5 leading-relaxed">
-                  Pindai{" "}
-                  <strong className="text-stone-800">
-                    Kartu QR di meja resepsionis
-                  </strong>{" "}
-                  atau ketik kode harian{" "}
-                  <strong className="text-stone-800">GYM-***</strong> satu kali
+                <p className="leading-relaxed">
+                  Pindai <strong className="text-stone-900">Kartu QR</strong> di
+                  meja resepsionis atau ketik kode harian{" "}
+                  <strong className="text-stone-900">GYM-***</strong> satu kali
                   saat datang.
-                </span>
-              </li>
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#047857] text-white font-bold text-[11px] flex items-center justify-center shrink-0">
+                </p>
+              </div>
+
+              <div className="flex items-start gap-3">
+                <span className="w-6 h-6 rounded-full bg-[#E3F2ED] text-[#047857] font-extrabold text-[11px] flex items-center justify-center shrink-0 mt-0.5">
                   3
                 </span>
-                <span className="pt-0.5 leading-relaxed">
+                <p className="leading-relaxed">
                   Status berubah menjadi{" "}
-                  <strong className="text-stone-800">Sudah Hadir ✓</strong>.
+                  <strong className="text-stone-900">Sudah Hadir ✓</strong>.
                   Lanjutkan ke halaman{" "}
-                  <strong className="text-stone-800">Latihan</strong> untuk
+                  <strong className="text-stone-900">Latihan</strong> untuk
                   memulai alat dan mencatat progres.
-                </span>
-              </li>
-            </ol>
+                </p>
+              </div>
+            </div>
           </div>
 
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex items-center justify-between gap-4">
-            <div>
+          {/* KARTU 3: KEHADIRAN BULAN INI */}
+          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs flex items-center justify-between gap-4">
+            <div className="space-y-1">
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                 KEHADIRAN BULAN INI
               </span>
-              <p className="text-2xl font-serif font-bold text-stone-900 mt-0.5">
-                {monthCheckInCount}{" "}
-                <span className="text-xs font-sans font-medium text-stone-500">
+              <div className="flex items-baseline gap-2">
+                <span className="text-3xl font-serif font-bold text-stone-900">
+                  {monthlyAttendanceCount}
+                </span>
+                <span className="text-xs font-medium text-stone-500">
                   hari hadir
                 </span>
-              </p>
+              </div>
             </div>
+
             <button
               type="button"
-              onClick={() =>
-                setActiveMenu && setActiveMenu("AttendanceHistory")
-              }
-              className="bg-stone-100 hover:bg-[#047857] text-stone-800 hover:text-white font-bold text-xs px-4 py-3 rounded-2xl transition-colors cursor-pointer shrink-0"
+              onClick={() => {
+                if (typeof setActiveMenu === "function") {
+                  setActiveMenu("AttendanceHistory");
+                }
+              }}
+              className="bg-[#F4F2EC] hover:bg-stone-200/80 text-stone-800 border border-stone-200/80 font-bold text-xs px-4 py-2.5 rounded-2xl transition-all cursor-pointer shrink-0"
             >
-              Kalender Hadir ➔
+              Kalender Hadir →
             </button>
           </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ==================== HALAMAN KHUSUS ADMIN: KARTU QR & KODE MEJA ====================
-export function AdminQrPanel({ isAdmin = false, setActiveMenu }) {
-  if (!isAdmin) {
-    return (
-      <div className="bg-white rounded-3xl p-8 border border-stone-200/80 shadow-xs text-center space-y-3 max-w-md mx-auto my-10">
-        <span className="inline-block bg-red-50 text-red-700 text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full">
-          AKSES TERBATAS
-        </span>
-        <h2 className="text-xl font-serif font-bold text-stone-900">
-          Halaman Khusus Admin
-        </h2>
-        <p className="text-xs text-stone-500">
-          Kartu QR dan kode check-in meja gym hanya dapat diakses oleh akun
-          pengelola gym.
-        </p>
-        <button
-          type="button"
-          onClick={() => setActiveMenu && setActiveMenu("Attendance")}
-          className="bg-[#047857] text-white text-xs font-bold px-5 py-2.5 rounded-xl cursor-pointer"
-        >
-          Kembali ke Absensi
-        </button>
-      </div>
-    );
-  }
-
-  const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=10&data=${encodeURIComponent("GYM-OFFICIAL-CHECKIN-QR")}`;
-
-  return (
-    <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-4xl mx-auto">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <span className="text-[10px] font-black text-[#047857] uppercase tracking-widest block">
-            PANEL ADMIN GYM
-          </span>
-          <h1 className="text-3xl font-serif font-bold text-stone-900">
-            Kartu QR Meja Resepsionis
-          </h1>
-        </div>
-        <button
-          type="button"
-          onClick={() => setActiveMenu && setActiveMenu("Attendance")}
-          className="px-4 py-2 rounded-2xl text-xs font-bold bg-white border border-stone-200 text-stone-700 hover:bg-stone-100 cursor-pointer"
-        >
-          ← Ke Halaman Absensi
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-center bg-white rounded-3xl p-6 sm:p-8 border border-stone-200/80 shadow-xs">
-        <div className="bg-[#F9F8F3] border-2 border-stone-200 rounded-3xl p-6 text-center space-y-4">
-          <div className="inline-flex items-center space-x-1.5 bg-[#047857] text-white text-[10px] font-black px-3.5 py-1 rounded-full uppercase tracking-widest">
-            <span>⚡ GYM. SELF CHECK-IN</span>
-          </div>
-
-          <div className="w-52 h-52 mx-auto bg-white p-3 rounded-2xl border border-stone-200 shadow-2xs flex items-center justify-center">
-            <img
-              src={qrImageUrl}
-              alt="QR Code Meja Gym"
-              className="w-full h-full object-contain"
-            />
-          </div>
-
-          <p className="text-sm font-bold text-stone-900">
-            Scan untuk Absensi Harian
-          </p>
-        </div>
-
-        <div className="space-y-4">
-          <span className="inline-block bg-[#E3F2ED] text-[#047857] text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full">
-            INSTRUKSI PENGELOLA
-          </span>
-          <h2 className="text-xl font-serif font-bold text-stone-900">
-            Cetak dan tempel di meja resepsionis
-          </h2>
-          <p className="text-xs text-stone-600 leading-relaxed">
-            Kartu QR ini bersifat permanen dan dapat dipindai oleh seluruh
-            member menggunakan HP masing-masing di lokasi gym.
-          </p>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="bg-[#047857] hover:bg-[#065f46] text-white font-bold text-xs px-6 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
-          >
-            Cetak Kartu QR
-          </button>
         </div>
       </div>
     </div>

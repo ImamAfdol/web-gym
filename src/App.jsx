@@ -15,7 +15,7 @@ import Progress from "./pages/Progress";
 import Membership from "./pages/Membership";
 import Facilities from "./pages/Facilities";
 import Rules from "./pages/Rules";
-import AdminDashboard from "./pages/AdminDashboard";
+import AdminDashboard from "./pages/Admindashboard";
 
 const EMPTY_NUTRITION_DATA = {
   targetCalories: 0,

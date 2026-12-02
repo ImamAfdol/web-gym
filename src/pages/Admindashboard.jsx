@@ -1,6 +1,39 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+const VALID_NAV_IDS = [
+  "dashboard",
+  "members",
+  "qr",
+  "announcements",
+  "payments",
+  "reports",
+  "settings",
+];
+
+const ADMIN_NAV_STORAGE_KEY = "gym_admin_active_nav";
+
+const clearAdminHashFromUrl = () => {
+  if (typeof window === "undefined") return;
+  const currentHash = window.location.hash.replace(/^#/, "").trim();
+  if (VALID_NAV_IDS.includes(currentHash)) {
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${window.location.search}`,
+    );
+  }
+};
+
+const getInitialAdminNav = () => {
+  if (typeof window !== "undefined") {
+    clearAdminHashFromUrl();
+    const savedNav = localStorage.getItem(ADMIN_NAV_STORAGE_KEY);
+    if (savedNav && VALID_NAV_IDS.includes(savedNav)) return savedNav;
+  }
+  return "dashboard";
+};
+
 const getTodayDateString = () => {
   const now = new Date();
   const year = now.getFullYear();
@@ -9,7 +42,6 @@ const getTodayDateString = () => {
   return `${year}-${month}-${day}`;
 };
 
-// Menghasilkan kode harian GYM-XXX (3 angka acak) yang otomatis berganti setiap hari
 const getDeterministicDailyCode = (dateStr, salt = 0) => {
   const seedSource = `${dateStr}-GYM-DAILY-${salt}`;
   let hash = 0;
@@ -18,6 +50,36 @@ const getDeterministicDailyCode = (dateStr, salt = 0) => {
   }
   const threeDigits = String(100 + Math.abs(hash)).slice(0, 3);
   return `GYM-${threeDigits}`;
+};
+
+const getMidnightExpiryIso = (daysToAdd = 30) => {
+  const now = new Date();
+  return new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + daysToAdd,
+    0,
+    0,
+    0,
+    0,
+  ).toISOString();
+};
+
+const formatVipUntilIndo = (value) => {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const dateLabel = d.toLocaleDateString("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+  const diffMs = d.getTime() - Date.now();
+  if (diffMs > 0) {
+    const remainingDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    return `${dateLabel} (${remainingDays} hari lagi)`;
+  }
+  return `${dateLabel} (Kedaluwarsa)`;
 };
 
 const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
@@ -36,14 +98,35 @@ export default function AdminDashboard({
   adminEmail = "",
   onLogout,
 }) {
-  const [activeNav, setActiveNav] = useState("dashboard");
+  const [activeNav, setActiveNavState] = useState(getInitialAdminNav);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [dbError, setDbError] = useState("");
   const [toastMessage, setToastMessage] = useState("");
   const [globalSearch, setGlobalSearch] = useState("");
 
-  // Dropdown Cetak Laporan di kanan atas
+  const setActiveNav = useCallback((nextNav) => {
+    const resolved = VALID_NAV_IDS.includes(nextNav) ? nextNav : "dashboard";
+    setActiveNavState(resolved);
+    try {
+      localStorage.setItem(ADMIN_NAV_STORAGE_KEY, resolved);
+      clearAdminHashFromUrl();
+    } catch {
+      // Abaikan jika browser membatasi storage
+    }
+  }, []);
+
+  useEffect(() => {
+    clearAdminHashFromUrl();
+  }, []);
+
+  const handleAdminLogout = () => {
+    clearAdminHashFromUrl();
+    if (typeof onLogout === "function") {
+      onLogout();
+    }
+  };
+
   const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false);
   const exportDropdownRef = useRef(null);
 
@@ -60,7 +143,6 @@ export default function AdminDashboard({
     return () => document.removeEventListener("mousedown", handleOutside);
   }, []);
 
-  // Data Utama dari Supabase
   const [members, setMembers] = useState([]);
   const [todayLogs, setTodayLogs] = useState([]);
   const [weekLogs, setWeekLogs] = useState([]);
@@ -76,7 +158,6 @@ export default function AdminDashboard({
     auto_checkout_minutes: 120,
   });
 
-  // State Kode Harian GYM-XXX & Absensi
   const [dailySalt, setDailySalt] = useState(() => {
     const saved = localStorage.getItem(
       `gym_daily_salt_${getTodayDateString()}`,
@@ -90,16 +171,13 @@ export default function AdminDashboard({
   const [manualMemberId, setManualMemberId] = useState("");
   const [chartRange, setChartRange] = useState("week");
 
-  // State Filter Member
   const [memberFilter, setMemberFilter] = useState("all");
 
-  // State Pengumuman
   const [annTitle, setAnnTitle] = useState("");
   const [annTag, setAnnTag] = useState("INFO GYM");
   const [annContent, setAnnContent] = useState("");
   const [isSavingAnn, setIsSavingAnn] = useState(false);
 
-  // State Pengaturan Koordinat & Kapasitas
   const [isGettingGps, setIsGettingGps] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
@@ -108,7 +186,6 @@ export default function AdminDashboard({
     setTimeout(() => setToastMessage(""), 3200);
   };
 
-  // Sinkronkan kode harian otomatis ke database agar cocok saat member menginput GYM-XXX
   const ensureDailyCodeInDb = useCallback(
     async (codeToSync) => {
       try {
@@ -159,9 +236,27 @@ export default function AdminDashboard({
 
       try {
         const today = getTodayDateString();
-        const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-          .toISOString()
-          .split("T")[0];
+        const nowObj = new Date();
+        const dayOfWeek = nowObj.getDay();
+        const diffToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
+        const mondayObj = new Date(
+          nowObj.getFullYear(),
+          nowObj.getMonth(),
+          nowObj.getDate() - diffToMonday,
+        );
+        const firstOfMonthObj = new Date(
+          nowObj.getFullYear(),
+          nowObj.getMonth(),
+          1,
+        );
+        const earliestChartDate =
+          mondayObj < firstOfMonthObj ? mondayObj : firstOfMonthObj;
+        const earliestChartDateStr = `${earliestChartDate.getFullYear()}-${String(
+          earliestChartDate.getMonth() + 1,
+        ).padStart(2, "0")}-${String(earliestChartDate.getDate()).padStart(
+          2,
+          "0",
+        )}`;
 
         const [
           membersRes,
@@ -184,7 +279,7 @@ export default function AdminDashboard({
           supabase
             .from("gym_attendance_logs")
             .select("id, check_in_date")
-            .gte("check_in_date", thirtyDaysAgo),
+            .gte("check_in_date", earliestChartDateStr),
           supabase
             .from("gym_payments")
             .select("*")
@@ -210,11 +305,16 @@ export default function AdminDashboard({
           setPayments(paymentsRes.data || []);
           setAnnouncements(annRes.data || []);
 
-          const savedAddress = localStorage.getItem("gym_saved_address") || "";
+          const fallbackAddress =
+            localStorage.getItem("gym_saved_address") || "";
           if (settingsRes.data) {
             setGymSettings({
               gym_name: settingsRes.data.gym_name || "GYM.",
-              gym_address: savedAddress,
+              gym_address:
+                settingsRes.data.gym_address !== undefined &&
+                settingsRes.data.gym_address !== null
+                  ? settingsRes.data.gym_address
+                  : fallbackAddress,
               latitude: settingsRes.data.latitude ?? "",
               longitude: settingsRes.data.longitude ?? "",
               radius_meters: settingsRes.data.radius_meters ?? 80,
@@ -264,7 +364,7 @@ export default function AdminDashboard({
           {onLogout && (
             <button
               type="button"
-              onClick={onLogout}
+              onClick={handleAdminLogout}
               className="bg-[#0e4d35] text-white font-bold text-xs px-6 py-3 rounded-2xl cursor-pointer"
             >
               Kembali ke Halaman Login
@@ -305,24 +405,48 @@ export default function AdminDashboard({
   const todayStr = getTodayDateString();
   const currentMonthPrefix = todayStr.slice(0, 7);
 
+  const paidStatuses = ["verified", "settlement", "capture", "paid"];
   const monthlyRevenue = payments
     .filter(
       (p) =>
-        p.status === "verified" &&
+        paidStatuses.includes((p.status || "").toLowerCase()) &&
         (p.created_at || "").startsWith(currentMonthPrefix),
     )
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-  const pendingPayments = payments.filter((p) => p.status === "pending");
+  const pendingPayments = payments.filter(
+    (p) => (p.status || "").toLowerCase() === "pending",
+  );
+
+  // Kalkulasi Grafik Kunjungan (Reset setiap Senin untuk "Minggu ini" & tanggal 1 untuk "Bulan ini")
+  const nowDateObj = new Date();
+  const currentDow = nowDateObj.getDay();
+  const diffToMonday = currentDow === 0 ? 6 : currentDow - 1;
+  const mondayDateObj = new Date(
+    nowDateObj.getFullYear(),
+    nowDateObj.getMonth(),
+    nowDateObj.getDate() - diffToMonday,
+  );
+  const startOfWeekStr = `${mondayDateObj.getFullYear()}-${String(
+    mondayDateObj.getMonth() + 1,
+  ).padStart(2, "0")}-${String(mondayDateObj.getDate()).padStart(2, "0")}`;
+
+  const filteredChartLogs = weekLogs.filter((l) => {
+    if (!l.check_in_date) return false;
+    if (chartRange === "week") {
+      return l.check_in_date >= startOfWeekStr;
+    }
+    return l.check_in_date.startsWith(currentMonthPrefix);
+  });
 
   const dayLabels = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
   const dailyChartData = dayLabels.map((label, idx) => {
     const targetDow = idx === 6 ? 0 : idx + 1;
-    const count = weekLogs.filter((l) => {
+    const count = filteredChartLogs.filter((l) => {
       const d = new Date(`${l.check_in_date}T00:00:00`);
       return d.getDay() === targetDow;
     }).length;
-    const isToday = new Date().getDay() === targetDow;
+    const isToday = currentDow === targetDow;
     return { label, count, isToday };
   });
   const maxChartVal = Math.max(10, ...dailyChartData.map((d) => d.count));
@@ -361,7 +485,7 @@ export default function AdminDashboard({
           ${members
             .map(
               (m) =>
-                `<tr><td>${m.full_name || "Member"}</td><td>${m.email}</td><td>${m.is_vip ? "VIP" : "Gratis"}</td><td>${m.vip_until || "-"}</td></tr>`,
+                `<tr><td>${m.full_name || "Member"}</td><td>${m.email}</td><td>${m.is_vip ? "VIP" : "Gratis"}</td><td>${formatVipUntilIndo(m.vip_until)}</td></tr>`,
             )
             .join("")}
         </table>
@@ -422,6 +546,8 @@ export default function AdminDashboard({
         localStorage.setItem(`gym_daily_salt_${today}`, String(nextSalt));
         setActiveDailyCode(data.qr_token);
         showToast(`Kode harian diperbarui menjadi ${data.qr_token}`);
+      } else if (error) {
+        showToast(`Gagal memperbarui kode: ${error.message}`);
       }
     } finally {
       setIsSyncingCode(false);
@@ -509,17 +635,24 @@ export default function AdminDashboard({
   // ==================== HANDLER MEMBER & PEMBAYARAN ====================
   const handleToggleVip = async (member) => {
     const nextVip = !member.is_vip;
+    const hasRemainingDays =
+      member.vip_until && new Date(member.vip_until).getTime() > Date.now();
+
+    // Pertahankan vip_until yang masih tersisa saat dinonaktifkan maupun saat diaktifkan kembali
     const nextExpiry = nextVip
-      ? new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
-          .toISOString()
-          .split("T")[0]
-      : null;
+      ? hasRemainingDays
+        ? member.vip_until
+        : getMidnightExpiryIso(30)
+      : hasRemainingDays
+        ? member.vip_until
+        : null;
 
     const { error } = await supabase
       .from("profiles")
       .update({
         is_vip: nextVip,
         vip_until: nextExpiry,
+        is_registered_member: nextVip ? true : member.is_registered_member,
         updated_at: new Date().toISOString(),
       })
       .eq("id", member.id);
@@ -534,21 +667,25 @@ export default function AdminDashboard({
       );
       showToast(
         nextVip
-          ? `VIP aktif 30 hari untuk ${member.full_name || member.email}`
-          : `Status VIP dinonaktifkan.`,
+          ? hasRemainingDays
+            ? `VIP diaktifkan kembali (${formatVipUntilIndo(nextExpiry)}) untuk ${member.full_name || member.email}`
+            : `VIP aktif 30 hari untuk ${member.full_name || member.email}`
+          : `Status VIP dinonaktifkan sementara (sisa durasi tetap tersimpan).`,
       );
+    } else {
+      showToast(`Gagal mengubah status VIP: ${error.message}`);
     }
   };
 
   const handleVerifyPayment = async (payment) => {
-    const durationDays = Number(payment.duration_days) || 30;
-    const nextExpiry = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .split("T")[0];
+    const durationDays =
+      Number(payment.duration_days) ||
+      ((payment.plan_name || "").toLowerCase().includes("harian") ? 1 : 30);
+    const nextExpiry = getMidnightExpiryIso(durationDays);
 
     const { error: payErr } = await supabase
       .from("gym_payments")
-      .update({ status: "verified" })
+      .update({ status: "verified", vip_until: nextExpiry })
       .eq("id", payment.id);
 
     if (!payErr) {
@@ -558,13 +695,16 @@ export default function AdminDashboard({
           .update({
             is_vip: true,
             vip_until: nextExpiry,
+            is_registered_member: durationDays >= 30,
             updated_at: new Date().toISOString(),
           })
           .eq("id", payment.user_id);
       }
       setPayments((prev) =>
         prev.map((p) =>
-          p.id === payment.id ? { ...p, status: "verified" } : p,
+          p.id === payment.id
+            ? { ...p, status: "verified", vip_until: nextExpiry }
+            : p,
         ),
       );
       setMembers((prev) =>
@@ -574,7 +714,7 @@ export default function AdminDashboard({
             : m,
         ),
       );
-      showToast(`Pembayaran ${payment.member_name} diverifikasi & VIP aktif!`);
+      showToast(`Pembayaran diverifikasi & VIP aktif!`);
     }
   };
 
@@ -593,7 +733,9 @@ export default function AdminDashboard({
           longitude: Number(pos.coords.longitude.toFixed(6)),
         }));
         setIsGettingGps(false);
-        showToast("Koordinat lokasi gym saat ini berhasil diambil!");
+        showToast(
+          "Koordinat terdeteksi! Klik 'Simpan Alamat & Koordinat' untuk menyimpan ke database.",
+        );
       },
       (err) => {
         setIsGettingGps(false);
@@ -607,15 +749,21 @@ export default function AdminDashboard({
     e.preventDefault();
     setIsSavingSettings(true);
     try {
-      localStorage.setItem("gym_saved_address", gymSettings.gym_address.trim());
+      const cleanedAddress = (gymSettings.gym_address || "").trim();
+      localStorage.setItem("gym_saved_address", cleanedAddress);
 
-      const { error } = await supabase.from("gym_settings").upsert({
+      const payload = {
         id: 1,
-        gym_name: gymSettings.gym_name.trim() || "GYM.",
+        gym_name: (gymSettings.gym_name || "").trim() || "GYM.",
+        gym_address: cleanedAddress,
         latitude:
-          gymSettings.latitude === "" ? null : Number(gymSettings.latitude),
+          gymSettings.latitude === "" || gymSettings.latitude === null
+            ? null
+            : Number(gymSettings.latitude),
         longitude:
-          gymSettings.longitude === "" ? null : Number(gymSettings.longitude),
+          gymSettings.longitude === "" || gymSettings.longitude === null
+            ? null
+            : Number(gymSettings.longitude),
         radius_meters: Math.max(20, Number(gymSettings.radius_meters) || 80),
         max_capacity: Math.max(5, Number(gymSettings.max_capacity) || 30),
         auto_checkout_minutes: Math.max(
@@ -623,12 +771,31 @@ export default function AdminDashboard({
           Number(gymSettings.auto_checkout_minutes) || 120,
         ),
         updated_at: new Date().toISOString(),
-      });
+      };
+
+      const { data, error } = await supabase
+        .from("gym_settings")
+        .upsert(payload, { onConflict: "id" })
+        .select()
+        .single();
 
       if (error) {
-        showToast(`Gagal menyimpan pengaturan: ${error.message}`);
+        showToast(`Gagal menyimpan ke database: ${error.message}`);
       } else {
-        showToast("Alamat & koordinat geofencing gym tersimpan!");
+        if (data) {
+          setGymSettings((prev) => ({
+            ...prev,
+            gym_name: data.gym_name || prev.gym_name,
+            gym_address: data.gym_address ?? cleanedAddress,
+            latitude: data.latitude ?? "",
+            longitude: data.longitude ?? "",
+            radius_meters: data.radius_meters ?? prev.radius_meters,
+            max_capacity: data.max_capacity ?? prev.max_capacity,
+            auto_checkout_minutes:
+              data.auto_checkout_minutes ?? prev.auto_checkout_minutes,
+          }));
+        }
+        showToast("Alamat & koordinat geofencing gym tersimpan ke database!");
       }
     } finally {
       setIsSavingSettings(false);
@@ -659,6 +826,8 @@ export default function AdminDashboard({
         setAnnTitle("");
         setAnnContent("");
         showToast("Pengumuman berhasil diterbitkan!");
+      } else if (error) {
+        showToast(`Gagal menerbitkan pengumuman: ${error.message}`);
       }
     } finally {
       setIsSavingAnn(false);
@@ -688,7 +857,6 @@ export default function AdminDashboard({
     return true;
   });
 
-  // QR Fisik Statis (tetap sama setiap hari sehingga cukup dicetak 1x di meja resepsionis)
   const permanentQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=12&color=0e4d35&data=${encodeURIComponent(
     PERMANENT_QR_TOKEN,
   )}`;
@@ -817,7 +985,7 @@ export default function AdminDashboard({
           {onLogout && (
             <button
               type="button"
-              onClick={onLogout}
+              onClick={handleAdminLogout}
               className="w-full bg-[#144536] hover:bg-red-900/70 text-emerald-100 hover:text-white text-xs font-bold py-2.5 rounded-xl transition-all cursor-pointer"
             >
               Keluar dari Admin
@@ -905,7 +1073,6 @@ export default function AdminDashboard({
                   ▣ QR &amp; Kode Harian ({activeDailyCode})
                 </button>
 
-                {/* DROPDOWN CETAK LAPORAN (EXCEL & PDF) */}
                 <div ref={exportDropdownRef} className="relative">
                   <button
                     type="button"
@@ -1089,7 +1256,8 @@ export default function AdminDashboard({
                       onClick={() => setActiveNav("settings")}
                       className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-900/90 text-emerald-200 hover:bg-emerald-800 cursor-pointer"
                     >
-                      {gymSettings.latitude && gymSettings.longitude
+                      {gymSettings.latitude !== "" &&
+                      gymSettings.longitude !== ""
                         ? `GPS Radius ${gymSettings.radius_meters}m`
                         : "GPS Belum Diset"}
                     </button>
@@ -1128,7 +1296,6 @@ export default function AdminDashboard({
 
             {/* BARIS BAWAH 2 KOLOM (PERLU TINDAKAN & CHECK-IN TERBARU) */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {/* KOLOM 1: PERLU TINDAKAN */}
               <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-2xs space-y-4">
                 <div>
                   <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
@@ -1140,7 +1307,6 @@ export default function AdminDashboard({
                 </div>
 
                 <div className="space-y-3">
-                  {/* TUGAS A: VERIFIKASI PEMBAYARAN */}
                   <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3">
                     <div>
                       <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider block">
@@ -1162,14 +1328,14 @@ export default function AdminDashboard({
                     </button>
                   </div>
 
-                  {/* TUGAS B: TITIK KOORDINAT GYM */}
                   <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3">
                     <div>
                       <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block">
                         GEOFENCING ABSENSI
                       </span>
                       <p className="text-xs font-bold text-stone-900 mt-0.5">
-                        {gymSettings.latitude && gymSettings.longitude
+                        {gymSettings.latitude !== "" &&
+                        gymSettings.longitude !== ""
                           ? `Koordinat aktif (Radius ${gymSettings.radius_meters}m)`
                           : "Titik koordinat lokasi gym belum diatur"}
                       </p>
@@ -1189,7 +1355,6 @@ export default function AdminDashboard({
                 </div>
               </div>
 
-              {/* KOLOM 2: CHECK-IN TERBARU */}
               <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-2xs space-y-4">
                 <div className="flex items-center justify-between">
                   <div>
@@ -1456,43 +1621,54 @@ export default function AdminDashboard({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100 text-xs">
-                  {filteredMembers.map((m) => (
-                    <tr key={m.id} className="hover:bg-[#F4F2EC]/50">
-                      <td className="py-3.5 px-3">
-                        <p className="font-bold text-stone-900">
-                          {m.full_name || "Member"}
-                        </p>
-                        <p className="text-[11px] text-stone-500">{m.email}</p>
-                      </td>
-                      <td className="py-3.5 px-3">
-                        <span
-                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                            m.is_vip
-                              ? "bg-[#0e382b] text-[#D4AF37]"
-                              : "bg-[#F4F2EC] text-stone-600"
-                          }`}
-                        >
-                          {m.is_vip ? "VIP" : "Gratis"}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-3 text-stone-600">
-                        {m.vip_until || "—"}
-                      </td>
-                      <td className="py-3.5 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleVip(m)}
-                          className={`px-3.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer ${
-                            m.is_vip
-                              ? "bg-amber-50 text-amber-800 border border-amber-200"
-                              : "bg-[#0e4d35] text-white"
-                          }`}
-                        >
-                          {m.is_vip ? "Nonaktifkan VIP" : "Aktifkan VIP 30h"}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredMembers.map((m) => {
+                    const hasRemaining =
+                      m.vip_until &&
+                      new Date(m.vip_until).getTime() > Date.now();
+                    return (
+                      <tr key={m.id} className="hover:bg-[#F4F2EC]/50">
+                        <td className="py-3.5 px-3">
+                          <p className="font-bold text-stone-900">
+                            {m.full_name || "Member"}
+                          </p>
+                          <p className="text-[11px] text-stone-500">
+                            {m.email}
+                          </p>
+                        </td>
+                        <td className="py-3.5 px-3">
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                              m.is_vip
+                                ? "bg-[#0e382b] text-[#D4AF37]"
+                                : "bg-[#F4F2EC] text-stone-600"
+                            }`}
+                          >
+                            {m.is_vip ? "VIP" : "Gratis"}
+                          </span>
+                        </td>
+                        <td className="py-3.5 px-3 text-stone-600">
+                          {formatVipUntilIndo(m.vip_until)}
+                        </td>
+                        <td className="py-3.5 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleVip(m)}
+                            className={`px-3.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer ${
+                              m.is_vip
+                                ? "bg-amber-50 text-amber-800 border border-amber-200"
+                                : "bg-[#0e4d35] text-white"
+                            }`}
+                          >
+                            {m.is_vip
+                              ? "Nonaktifkan VIP"
+                              : hasRemaining
+                                ? "Aktifkan Kembali VIP"
+                                : "Aktifkan VIP 30h"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1517,36 +1693,55 @@ export default function AdminDashboard({
               </p>
             ) : (
               <div className="space-y-2.5">
-                {payments.map((pay) => (
-                  <div
-                    key={pay.id}
-                    className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3"
-                  >
-                    <div>
-                      <p className="text-xs font-bold text-stone-900">
-                        {pay.member_name} — {pay.plan_name} (
-                        {pay.duration_days || 30} hari)
-                      </p>
-                      <p className="text-[11px] text-stone-500">
-                        Rp {Number(pay.amount).toLocaleString("id-ID")} ·{" "}
-                        {pay.payment_method}
-                      </p>
+                {payments.map((pay) => {
+                  const matchedMember = members.find(
+                    (m) => m.id === pay.user_id,
+                  );
+                  const displayName =
+                    pay.member_name ||
+                    matchedMember?.full_name ||
+                    matchedMember?.email ||
+                    pay.order_id ||
+                    "Member";
+                  const displayDuration =
+                    pay.duration_days ||
+                    ((pay.plan_name || "").toLowerCase().includes("harian")
+                      ? 1
+                      : 30);
+                  const displayMethod =
+                    pay.payment_method || pay.payment_type || "Midtrans";
+
+                  return (
+                    <div
+                      key={pay.id}
+                      className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3"
+                    >
+                      <div>
+                        <p className="text-xs font-bold text-stone-900">
+                          {displayName} — {pay.plan_name} ({displayDuration}{" "}
+                          hari)
+                        </p>
+                        <p className="text-[11px] text-stone-500">
+                          Rp {Number(pay.amount).toLocaleString("id-ID")} ·{" "}
+                          {displayMethod}
+                        </p>
+                      </div>
+                      {(pay.status || "").toLowerCase() === "pending" ? (
+                        <button
+                          type="button"
+                          onClick={() => handleVerifyPayment(pay)}
+                          className="bg-[#0e4d35] text-white text-xs font-bold px-4 py-2 rounded-xl cursor-pointer"
+                        >
+                          Verifikasi &amp; Aktifkan VIP
+                        </button>
+                      ) : (
+                        <span className="bg-[#E3F1EA] text-[#0e4d35] text-[10px] font-bold px-3 py-1 rounded-full uppercase">
+                          {pay.status}
+                        </span>
+                      )}
                     </div>
-                    {pay.status === "pending" ? (
-                      <button
-                        type="button"
-                        onClick={() => handleVerifyPayment(pay)}
-                        className="bg-[#0e4d35] text-white text-xs font-bold px-4 py-2 rounded-xl cursor-pointer"
-                      >
-                        Verifikasi &amp; Aktifkan VIP
-                      </button>
-                    ) : (
-                      <span className="bg-[#E3F1EA] text-[#0e4d35] text-[10px] font-bold px-3 py-1 rounded-full uppercase">
-                        {pay.status}
-                      </span>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
