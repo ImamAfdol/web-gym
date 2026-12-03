@@ -360,6 +360,10 @@ const deriveWeekStreakFromDates = (workoutDates, refDate = new Date()) => {
   return result;
 };
 
+// Helper pembatas waktu tunggu agar perpindahan gerakan tidak pernah macet
+const withTimeout = (promise, ms = 2500) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
+
 // Petakan alat / latihan di Training.jsx ke kategori di Progress.jsx
 const mapWorkoutToProgressCategory = (workout) => {
   if (!workout) return "Dada (Chest)";
@@ -462,7 +466,10 @@ export default function Training({
   onRestrictedClick,
   setActiveMenu,
 }) {
-  const todayShortKey = SHORT_DAYS_MAP[new Date().getDay()];
+  const dayIdxNow = new Date().getDay();
+  const todayShortKey = SHORT_DAYS_MAP[dayIdxNow];
+  const todayIndonesianDay =
+    dayIdxNow >= 1 && dayIdxNow <= 6 ? DAYS_OF_WEEK[dayIdxNow - 1] : null;
   const isRestDay = todayShortKey === "Min";
 
   const [authUserId, setAuthUserId] = useState(userId || null);
@@ -477,7 +484,6 @@ export default function Training({
     }
   }, [userId]);
 
-  // Kunci penyimpanan konsisten berdasarkan user ID aktif atau accountKey
   const storageKey = (
     authUserId ||
     userId ||
@@ -485,7 +491,6 @@ export default function Training({
     "guest"
   ).toLowerCase();
 
-  // Helper baca/tulis cache dengan sinkronisasi semua variasi kunci aktif
   const getKeyVariants = useCallback(
     (explicitUid = null) => {
       const candidates = [
@@ -551,6 +556,7 @@ export default function Training({
   const [isUpdatingTodayStatus, setIsUpdatingTodayStatus] = useState(false);
   const [showCompleteTodayModal, setShowCompleteTodayModal] = useState(false);
   const [autoCompleteBanner, setAutoCompleteBanner] = useState("");
+  const manualUncompletedDateRef = useRef("");
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
   const [customWorkouts, setCustomWorkouts] = useState([]);
@@ -576,7 +582,6 @@ export default function Training({
   const exerciseDropdownRef = useRef(null);
   const categoryDropdownRef = useRef(null);
 
-  // Tutup dropdown saat klik/tap di luar area masing-masing dropdown
   useEffect(() => {
     const handleClickOutside = (event) => {
       if (
@@ -606,7 +611,12 @@ export default function Training({
   const [selectedWorkout, setSelectedWorkout] = useState(null);
   const [isPlayingVideo, setIsPlayingVideo] = useState(false);
   const [videoError, setVideoError] = useState(false);
+  const [isSavingSession, setIsSavingSession] = useState(false);
   const [isSavingAndAdvancing, setIsSavingAndAdvancing] = useState(false);
+
+  // Guard ref agar proses simpan tidak tumpang tindih atau menimpa ulang draft
+  const isSavingLockRef = useRef(false);
+  const skipDraftPersistRef = useRef(false);
 
   // ==================== STATE LATIHAN BEBAN (NON-KARDIO) ====================
   const [setsData, setSetsData] = useState(DEFAULT_SETS_TEMPLATE);
@@ -649,6 +659,24 @@ export default function Training({
   const [workoutHistory, setWorkoutHistory] = useState([]);
   const [userSchedule, setUserSchedule] = useState(createEmptySchedule);
 
+  const isWorkoutCompletedToday = useCallback(
+    (item) => {
+      if (!item || !Array.isArray(workoutHistory)) return false;
+      const todayStr = getLocalDateKey();
+      const targetIdStr = String(item.id);
+      const targetTitle = (item.title || "").trim().toLowerCase();
+
+      return workoutHistory.some(
+        (log) =>
+          log.isoDate === todayStr &&
+          ((log.workoutId !== undefined &&
+            String(log.workoutId) === targetIdStr) ||
+            (log.title || "").trim().toLowerCase() === targetTitle),
+      );
+    },
+    [workoutHistory],
+  );
+
   const clearActiveSessionStorage = useCallback(() => {
     getKeyVariants().forEach((k) => {
       try {
@@ -659,9 +687,8 @@ export default function Training({
     });
   }, [getKeyVariants]);
 
-  // Simpan sesi latihan yang sedang berjalan ke localStorage agar tidak hilang saat pindah tab/aplikasi
   const persistActiveSessionDraft = useCallback(() => {
-    if (!selectedWorkout) return;
+    if (!selectedWorkout || skipDraftPersistRef.current) return;
     const todayStr = getLocalDateKey();
     const now = Date.now();
 
@@ -737,7 +764,6 @@ export default function Training({
     writeSharedLocalJson,
   ]);
 
-  // Pulihkan sesi latihan aktif hari ini jika user berpindah browser/tab lalu kembali lagi
   const restoreActiveSessionForKey = useCallback(
     (keyToRead) => {
       if (!keyToRead || hasRestoredSessionForKeyRef.current === keyToRead) {
@@ -766,6 +792,7 @@ export default function Training({
       if (!saved) return;
 
       const now = Date.now();
+      skipDraftPersistRef.current = false;
       setSelectedWorkout(saved.selectedWorkout);
       setActiveScheduleDay(saved.activeScheduleDay || null);
       setWorkoutNote(saved.workoutNote || "");
@@ -855,13 +882,11 @@ export default function Training({
     [accountKey],
   );
 
-  // Simpan otomatis draft sesi setiap ada perubahan state latihan aktif
   useEffect(() => {
-    if (!selectedWorkout) return;
+    if (!selectedWorkout || skipDraftPersistRef.current) return;
     persistActiveSessionDraft();
   }, [selectedWorkout, persistActiveSessionDraft]);
 
-  // Simpan draft & sinkronkan tampilan waktu saat tab ditinggalkan / dibuka kembali
   useEffect(() => {
     const handleVisibilityOrPageChange = () => {
       if (document.visibilityState === "hidden") {
@@ -920,7 +945,6 @@ export default function Training({
     window.dispatchEvent(new Event("gym_workout_completed"));
   };
 
-  // Helper simpan perubahan Training ke Supabase
   const syncTrainingDataToCloud = useCallback(
     async (overrideFields = {}, targetUserId = authUserId || userId) => {
       if (!targetUserId) return;
@@ -991,32 +1015,35 @@ export default function Training({
     [authUserId, userId],
   );
 
-  // Perbarui jam keluar (checked_out_at) dan status auto check-out setelah >= 3 alat
   const updateAttendanceCheckoutAfterWorkout = useCallback(
     async (uid, todayStr, nowIso) => {
       if (!uid) return;
       const uidKey = uid.toLowerCase();
 
-      await supabase
-        .from("gym_attendance_logs")
-        .update({
-          status: "checked_out",
-          checked_out_at: nowIso,
-          exit_reason: "workout_completed",
-        })
-        .eq("user_id", uid)
-        .eq("check_in_date", todayStr)
-        .eq("status", "inside");
+      try {
+        await supabase
+          .from("gym_attendance_logs")
+          .update({
+            status: "checked_out",
+            checked_out_at: nowIso,
+            exit_reason: "workout_completed",
+          })
+          .eq("user_id", uid)
+          .eq("check_in_date", todayStr)
+          .eq("status", "inside");
 
-      await supabase
-        .from("gym_attendance_logs")
-        .update({
-          checked_out_at: nowIso,
-        })
-        .eq("user_id", uid)
-        .eq("check_in_date", todayStr)
-        .eq("status", "checked_out")
-        .eq("exit_reason", "workout_completed");
+        await supabase
+          .from("gym_attendance_logs")
+          .update({
+            checked_out_at: nowIso,
+          })
+          .eq("user_id", uid)
+          .eq("check_in_date", todayStr)
+          .eq("status", "checked_out")
+          .eq("exit_reason", "workout_completed");
+      } catch (err) {
+        console.error("Gagal update check-out absensi:", err);
+      }
 
       getKeyVariants(uid).forEach((k) => {
         const attStorageKey = `gym_attendance_${k}`;
@@ -1039,17 +1066,21 @@ export default function Training({
     [getKeyVariants],
   );
 
-  // Alur Terpadu Selesai Latihan Hari Ini -> Kunci YYYY-MM-DD, Progres, Home.jsx, & Auto Check-Out Attendance.jsx
   const completeTodayWorkoutWorkflow = useCallback(
     async (shouldComplete, options = {}) => {
       const now = new Date();
       const todayStr = getLocalDateKey(now);
       const currentWeekId = getMondayWeekId(now);
 
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      const activeUid = user?.id || authUserId || userId;
+      let activeUid = authUserId || userId;
+      if (!activeUid) {
+        try {
+          const { data } = await supabase.auth.getUser();
+          activeUid = data?.user?.id || null;
+        } catch {
+          activeUid = null;
+        }
+      }
       const activeKey = (activeUid || accountKey || "guest").toLowerCase();
 
       const existingDates = safeParseJson(
@@ -1067,11 +1098,13 @@ export default function Training({
         : [];
 
       if (shouldComplete) {
+        manualUncompletedDateRef.current = "";
         updatedDates = Array.from(new Set([...updatedDates, todayStr])).sort();
         updatedCompletedDates = Array.from(
           new Set([...updatedCompletedDates, todayStr]),
         ).sort();
       } else {
+        manualUncompletedDateRef.current = todayStr;
         updatedDates = updatedDates.filter((d) => d !== todayStr);
         updatedCompletedDates = updatedCompletedDates.filter(
           (d) => d !== todayStr,
@@ -1096,139 +1129,147 @@ export default function Training({
       if (activeUid) {
         const uidKey = activeUid.toLowerCase();
 
-        const { data: existingHome } = await supabase
-          .from("user_home_states")
-          .select("*")
-          .eq("user_id", activeUid)
-          .maybeSingle();
+        try {
+          const { data: existingHome } = await supabase
+            .from("user_home_states")
+            .select("*")
+            .eq("user_id", activeUid)
+            .maybeSingle();
 
-        const cloudDates = Array.isArray(existingHome?.workout_dates)
-          ? existingHome.workout_dates
-          : [];
-        const mergedCloudDates = shouldComplete
-          ? Array.from(new Set([...cloudDates, ...updatedDates])).sort()
-          : cloudDates.filter((d) => d !== todayStr);
+          const cloudDates = Array.isArray(existingHome?.workout_dates)
+            ? existingHome.workout_dates
+            : [];
+          const mergedCloudDates = shouldComplete
+            ? Array.from(new Set([...cloudDates, ...updatedDates])).sort()
+            : cloudDates.filter((d) => d !== todayStr);
 
-        const finalWeekStreak = deriveWeekStreakFromDates(
-          mergedCloudDates,
-          now,
-        );
+          const finalWeekStreak = deriveWeekStreakFromDates(
+            mergedCloudDates,
+            now,
+          );
 
-        writeSharedLocalJson("gym_workout_dates", mergedCloudDates, activeUid);
-        writeSharedLocalJson(
-          "gym_completed_dates",
-          mergedCloudDates,
-          activeUid,
-        );
-        writeSharedLocalJson("gym_week_streak", finalWeekStreak, activeUid);
+          writeSharedLocalJson(
+            "gym_workout_dates",
+            mergedCloudDates,
+            activeUid,
+          );
+          writeSharedLocalJson(
+            "gym_completed_dates",
+            mergedCloudDates,
+            activeUid,
+          );
+          writeSharedLocalJson("gym_week_streak", finalWeekStreak, activeUid);
 
-        await supabase.from("user_home_states").upsert(
-          {
-            user_id: activeUid,
-            water_intake:
-              typeof existingHome?.water_intake === "number"
-                ? existingHome.water_intake
-                : 0,
-            target_water:
-              typeof existingHome?.target_water === "number"
-                ? existingHome.target_water
-                : 2500,
-            week_streak: finalWeekStreak,
-            week_streak_id: currentWeekId,
-            workout_dates: mergedCloudDates,
-            user_schedule:
-              existingHome?.user_schedule &&
-              typeof existingHome.user_schedule === "object"
-                ? existingHome.user_schedule
-                : userSchedule,
-            is_vip: Boolean(isVip),
-            vip_streak:
-              typeof existingHome?.vip_streak === "number"
-                ? existingHome.vip_streak
-                : 0,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id" },
-        );
+          await supabase.from("user_home_states").upsert(
+            {
+              user_id: activeUid,
+              water_intake:
+                typeof existingHome?.water_intake === "number"
+                  ? existingHome.water_intake
+                  : 0,
+              target_water:
+                typeof existingHome?.target_water === "number"
+                  ? existingHome.target_water
+                  : 2500,
+              week_streak: finalWeekStreak,
+              week_streak_id: currentWeekId,
+              workout_dates: mergedCloudDates,
+              user_schedule:
+                existingHome?.user_schedule &&
+                typeof existingHome.user_schedule === "object"
+                  ? existingHome.user_schedule
+                  : userSchedule,
+              is_vip: Boolean(isVip),
+              vip_streak:
+                typeof existingHome?.vip_streak === "number"
+                  ? existingHome.vip_streak
+                  : 0,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id" },
+          );
 
-        const progressStorageKey = `gym_progress_logs_${uidKey}`;
-        const existingProgressLocal = safeParseJson(
-          localStorage.getItem(progressStorageKey),
-          [],
-        );
+          const progressStorageKey = `gym_progress_logs_${uidKey}`;
+          const existingProgressLocal = safeParseJson(
+            localStorage.getItem(progressStorageKey),
+            [],
+          );
 
-        if (shouldComplete) {
-          if (options.fromDailyButton) {
-            const { data: existingTodayLogs } = await supabase
+          if (shouldComplete) {
+            if (options.fromDailyButton) {
+              const { data: existingTodayLogs } = await supabase
+                .from("workout_progress_logs")
+                .select("id")
+                .eq("user_id", activeUid)
+                .eq("workout_date", todayStr)
+                .limit(1);
+
+              if (!existingTodayLogs || existingTodayLogs.length === 0) {
+                const summaryLog = {
+                  id: Date.now(),
+                  date: todayStr,
+                  category: "Full Body / Sesi Harian",
+                  exercise: "Sesi Latihan Harian Selesai",
+                  weight: 0,
+                  sets: 1,
+                  reps: 1,
+                  totalVolume: 0,
+                  duration: 30,
+                };
+
+                localStorage.setItem(
+                  progressStorageKey,
+                  JSON.stringify([summaryLog, ...existingProgressLocal]),
+                );
+
+                await supabase.from("workout_progress_logs").insert({
+                  user_id: activeUid,
+                  workout_date: todayStr,
+                  category: summaryLog.category,
+                  exercise: summaryLog.exercise,
+                  weight: 0,
+                  sets: 1,
+                  reps: 1,
+                  total_volume: 0,
+                  duration_minutes: 30,
+                });
+              }
+            }
+
+            const nowIso = new Date().toISOString();
+            await updateAttendanceCheckoutAfterWorkout(
+              activeUid,
+              todayStr,
+              nowIso,
+            );
+          } else {
+            const filteredProgress = existingProgressLocal.filter(
+              (item) =>
+                !(
+                  item.date === todayStr &&
+                  item.exercise === "Sesi Latihan Harian Selesai"
+                ),
+            );
+            localStorage.setItem(
+              progressStorageKey,
+              JSON.stringify(filteredProgress),
+            );
+
+            await supabase
               .from("workout_progress_logs")
-              .select("id")
+              .delete()
               .eq("user_id", activeUid)
               .eq("workout_date", todayStr)
-              .limit(1);
-
-            if (!existingTodayLogs || existingTodayLogs.length === 0) {
-              const summaryLog = {
-                id: Date.now(),
-                date: todayStr,
-                category: "Full Body / Sesi Harian",
-                exercise: "Sesi Latihan Harian Selesai",
-                weight: 0,
-                sets: 1,
-                reps: 1,
-                totalVolume: 0,
-                duration: 30,
-              };
-
-              localStorage.setItem(
-                progressStorageKey,
-                JSON.stringify([summaryLog, ...existingProgressLocal]),
-              );
-
-              await supabase.from("workout_progress_logs").insert({
-                user_id: activeUid,
-                workout_date: todayStr,
-                category: summaryLog.category,
-                exercise: summaryLog.exercise,
-                weight: 0,
-                sets: 1,
-                reps: 1,
-                total_volume: 0,
-                duration_minutes: 30,
-              });
-            }
+              .eq("exercise", "Sesi Latihan Harian Selesai");
           }
 
-          const nowIso = new Date().toISOString();
-          await updateAttendanceCheckoutAfterWorkout(
+          await syncTrainingDataToCloud(
+            { week_streak: finalWeekStreak },
             activeUid,
-            todayStr,
-            nowIso,
           );
-        } else {
-          const filteredProgress = existingProgressLocal.filter(
-            (item) =>
-              !(
-                item.date === todayStr &&
-                item.exercise === "Sesi Latihan Harian Selesai"
-              ),
-          );
-          localStorage.setItem(
-            progressStorageKey,
-            JSON.stringify(filteredProgress),
-          );
-
-          await supabase
-            .from("workout_progress_logs")
-            .delete()
-            .eq("user_id", activeUid)
-            .eq("workout_date", todayStr)
-            .eq("exercise", "Sesi Latihan Harian Selesai");
+        } catch (err) {
+          console.error("Gagal sinkronisasi workflow harian:", err);
         }
-
-        await syncTrainingDataToCloud(
-          { week_streak: finalWeekStreak },
-          activeUid,
-        );
       } else {
         await syncTrainingDataToCloud({ week_streak: updatedWeekStreak });
       }
@@ -1249,7 +1290,6 @@ export default function Training({
     ],
   );
 
-  // Muat data lokal untuk kunci tertentu (status selesai terkunci per tanggal YYYY-MM-DD)
   const applyLocalTrainingCache = useCallback(
     (keyToRead) => {
       const todayStr = getLocalDateKey();
@@ -1307,7 +1347,6 @@ export default function Training({
     [isRestDay, todayShortKey],
   );
 
-  // Reset state UI hanya saat benar-benar logout atau berganti akun berbeda
   const resetTransientUiState = useCallback(() => {
     setShowCompleteTodayModal(false);
     setSelectedWorkout(null);
@@ -1327,19 +1366,54 @@ export default function Training({
     hasRestoredSessionForKeyRef.current = "";
   }, []);
 
-  // Pantau user Supabase yang aktif & muat data Training lintas device/browser
+  const latestLoadHelpersRef = useRef({
+    todayShortKey,
+    isRestDay,
+    applyLocalTrainingCache,
+    restoreActiveSessionForKey,
+    resetTransientUiState,
+    writeSharedLocalJson,
+    completeTodayWorkoutWorkflow,
+  });
+
+  useEffect(() => {
+    latestLoadHelpersRef.current = {
+      todayShortKey,
+      isRestDay,
+      applyLocalTrainingCache,
+      restoreActiveSessionForKey,
+      resetTransientUiState,
+      writeSharedLocalJson,
+      completeTodayWorkoutWorkflow,
+    };
+  });
+
   useEffect(() => {
     let isMounted = true;
+    let isFetchingUid = "";
 
     const loadTrainingForUser = async (uid) => {
       if (!isMounted) return;
+      const targetKey = uid || "__guest__";
+      if (isFetchingUid === targetKey) return;
+      isFetchingUid = targetKey;
+
+      const {
+        todayShortKey: curTodayShortKey,
+        isRestDay: curIsRestDay,
+        applyLocalTrainingCache: curApplyCache,
+        restoreActiveSessionForKey: curRestoreSession,
+        writeSharedLocalJson: curWriteLocal,
+        completeTodayWorkoutWorkflow: curCompleteWorkflow,
+      } = latestLoadHelpersRef.current;
 
       if (!uid) {
         setAuthUserId(null);
         activeAuthUidRef.current = null;
         const guestKey = (accountKey || "guest").toLowerCase();
-        applyLocalTrainingCache(guestKey);
-        restoreActiveSessionForKey(guestKey);
+        curApplyCache(guestKey);
+        curRestoreSession(guestKey);
+        isFetchingUid = "";
         return;
       }
 
@@ -1348,8 +1422,8 @@ export default function Training({
       setAuthUserId(uid);
       activeAuthUidRef.current = uid;
 
-      const localCache = applyLocalTrainingCache(uidKey);
-      restoreActiveSessionForKey(uidKey);
+      const localCache = curApplyCache(uidKey);
+      curRestoreSession(uidKey);
 
       setIsSyncingCloud(true);
       try {
@@ -1395,7 +1469,7 @@ export default function Training({
           [],
         );
         const hasSameDayTrainingStreak =
-          Boolean(data?.week_streak?.[todayShortKey]) &&
+          Boolean(data?.week_streak?.[curTodayShortKey]) &&
           Boolean(data?.updated_at) &&
           getLocalDateKey(new Date(data.updated_at)) === todayStr;
 
@@ -1417,7 +1491,7 @@ export default function Training({
           ).length;
 
           const isDoneToday =
-            !isRestDay &&
+            !curIsRestDay &&
             (cloudWorkoutDates.includes(todayStr) ||
               localCompletedDates.includes(todayStr) ||
               localWorkoutDates.includes(todayStr) ||
@@ -1453,24 +1527,22 @@ export default function Training({
           setWorkoutHistory(finalHistory);
           setIsTodayCompleted(isDoneToday);
 
-          writeSharedLocalJson("gym_favorites", finalFav, uid);
-          writeSharedLocalJson("gym_custom_workouts", finalCustom, uid);
-          writeSharedLocalJson("gym_user_schedule", finalSchedule, uid);
-          writeSharedLocalJson("gym_workout_history", finalHistory, uid);
-          writeSharedLocalJson("gym_workout_dates", mergedDates, uid);
-          writeSharedLocalJson("gym_completed_dates", mergedDates, uid);
-          writeSharedLocalJson("gym_week_streak", finalStreak, uid);
+          curWriteLocal("gym_favorites", finalFav, uid);
+          curWriteLocal("gym_custom_workouts", finalCustom, uid);
+          curWriteLocal("gym_user_schedule", finalSchedule, uid);
+          curWriteLocal("gym_workout_history", finalHistory, uid);
+          curWriteLocal("gym_workout_dates", mergedDates, uid);
+          curWriteLocal("gym_completed_dates", mergedDates, uid);
+          curWriteLocal("gym_week_streak", finalStreak, uid);
 
           if (isDoneToday && !cloudWorkoutDates.includes(todayStr)) {
-            await completeTodayWorkoutWorkflow(true, {
+            await curCompleteWorkflow(true, {
               fromDailyButton: false,
             });
-          } else {
-            notifySyncEvents();
           }
         } else {
           const isDoneToday =
-            !isRestDay &&
+            !curIsRestDay &&
             (cloudWorkoutDates.includes(todayStr) ||
               localCompletedDates.includes(todayStr) ||
               localWorkoutDates.includes(todayStr) ||
@@ -1492,7 +1564,7 @@ export default function Training({
           );
 
           if (isDoneToday && !cloudWorkoutDates.includes(todayStr)) {
-            await completeTodayWorkoutWorkflow(true, {
+            await curCompleteWorkflow(true, {
               fromDailyButton: false,
             });
           }
@@ -1500,6 +1572,7 @@ export default function Training({
       } catch (err) {
         console.error("Gagal memuat sinkronisasi Training:", err);
       } finally {
+        isFetchingUid = "";
         if (isMounted) setIsSyncingCloud(false);
       }
     };
@@ -1521,7 +1594,7 @@ export default function Training({
 
       if (event === "SIGNED_OUT" || !session?.user?.id) {
         activeAuthUidRef.current = null;
-        resetTransientUiState();
+        latestLoadHelpersRef.current.resetTransientUiState();
         setAuthUserId(null);
         setFavorites({});
         setCustomWorkouts([]);
@@ -1531,12 +1604,11 @@ export default function Training({
         return;
       }
 
-      // Jangan menutup menu latihan yang sedang berjalan jika user hanya berpindah tab/aplikasi lalu kembali lagi
       if (activeAuthUidRef.current === session.user.id) {
         return;
       }
 
-      resetTransientUiState();
+      latestLoadHelpersRef.current.resetTransientUiState();
       loadTrainingForUser(session.user.id);
     });
 
@@ -1544,19 +1616,8 @@ export default function Training({
       isMounted = false;
       subscription?.unsubscribe();
     };
-  }, [
-    userId,
-    accountKey,
-    todayShortKey,
-    isRestDay,
-    applyLocalTrainingCache,
-    restoreActiveSessionForKey,
-    resetTransientUiState,
-    writeSharedLocalJson,
-    completeTodayWorkoutWorkflow,
-  ]);
+  }, [userId, accountKey]);
 
-  // Dengarkan perubahan storage/fokus agar status selesai hari ini tetap terkunci per YYYY-MM-DD
   useEffect(() => {
     const syncTodayStatus = () => {
       if (isRestDay) {
@@ -1606,11 +1667,12 @@ export default function Training({
     };
   }, [getKeyVariants, todayShortKey, isRestDay]);
 
-  // Otomatis aktifkan tanda selesai begitu riwayat hari ini mencapai >= 3 gerakan
   useEffect(() => {
     if (isRestDay) return;
 
     const todayStr = getLocalDateKey();
+    if (manualUncompletedDateRef.current === todayStr) return;
+
     const todayCount = Array.isArray(workoutHistory)
       ? workoutHistory.filter((item) => item.isoDate === todayStr).length
       : 0;
@@ -1644,6 +1706,17 @@ export default function Training({
   };
 
   const restPresets = [60, 90, 120, 180];
+  const hasAnyCompletedSet = setsData.some((s) => s.completed);
+  const canStartRest =
+    isSessionRunning || sessionTime > 0 || hasAnyCompletedSet;
+
+  useEffect(() => {
+    if (!canStartRest && isResting) {
+      restEndAtRef.current = null;
+      setIsResting(false);
+      setRestTime(defaultRestTime);
+    }
+  }, [canStartRest, isResting, defaultRestTime]);
 
   const getWorkoutMode = (workout) => {
     if (!workout) return "non_cardio";
@@ -1679,7 +1752,6 @@ export default function Training({
     }
   };
 
-  // Stopwatch Latihan Non-Kardio & Mode Lainnya (berbasis timestamp riil agar tetap jalan saat pindah tab)
   useEffect(() => {
     let timer;
     const mode = getWorkoutMode(selectedWorkout);
@@ -1705,7 +1777,6 @@ export default function Training({
     return () => clearInterval(timer);
   }, [selectedWorkout, isSessionRunning]);
 
-  // Stopwatch Latihan Kardio (berbasis timestamp riil agar tetap jalan saat pindah tab)
   useEffect(() => {
     let timer;
     const mode = getWorkoutMode(selectedWorkout);
@@ -1727,32 +1798,29 @@ export default function Training({
     return () => clearInterval(timer);
   }, [selectedWorkout, isCardioRunning]);
 
-  // Timer Istirahat Hitung Mundur (berbasis timestamp riil & langsung update saat preset 1m/90d/2m/3m diklik)
   useEffect(() => {
     let timer;
-    if (selectedWorkout && isResting && restTime > 0) {
+    if (selectedWorkout && isResting) {
       if (!restEndAtRef.current) {
         restEndAtRef.current = Date.now() + restTime * 1000;
       }
       timer = setInterval(() => {
+        if (!restEndAtRef.current) return;
         const remaining = Math.max(
           0,
           Math.ceil((restEndAtRef.current - Date.now()) / 1000),
         );
         setRestTime(remaining);
         if (remaining === 0) {
+          clearInterval(timer);
           restEndAtRef.current = null;
           setIsResting(false);
           playBeepSound();
         }
       }, 250);
-    } else if (restTime === 0 && isResting) {
-      restEndAtRef.current = null;
-      setIsResting(false);
-      playBeepSound();
     }
     return () => clearInterval(timer);
-  }, [selectedWorkout, isResting, restTime]);
+  }, [selectedWorkout, isResting]);
 
   const toggleFavorite = (id) => {
     setFavorites((prev) => {
@@ -1771,9 +1839,11 @@ export default function Training({
       .padStart(2, "0")}`;
   };
 
-  const calculateCalories = () => {
+  const calculateCalories = (overrideSeconds = null) => {
     if (!selectedWorkout) return 0;
-    const minutes = cardioTime / 60;
+    const effectiveSeconds =
+      typeof overrideSeconds === "number" ? overrideSeconds : cardioTime;
+    const minutes = effectiveSeconds / 60;
     const userWeightKg = 60;
 
     if (selectedWorkout.id === 1) {
@@ -1814,10 +1884,8 @@ export default function Training({
     ? setsData.length
     : firstUncompletedIndex + 1;
 
-  // Set hanya bisa diselesaikan ketika waktu sesi sedang aktif berjalan
   const canCompleteSet = isSessionRunning;
 
-  // Verifikasi apakah user sudah melakukan Check-In hari ini sebelum memulai alat latihan
   const verifyCheckedInToday = useCallback(async () => {
     const todayStr = getLocalDateKey();
 
@@ -1834,48 +1902,72 @@ export default function Training({
       }
     }
 
-    const activeUid = authUserId || userId;
-    if (activeUid) {
-      const { data: todayRow } = await supabase
-        .from("gym_attendance_logs")
-        .select("id")
-        .eq("user_id", activeUid)
-        .eq("check_in_date", todayStr)
-        .limit(1)
-        .maybeSingle();
+    let activeUid = authUserId || userId;
+    if (!activeUid) {
+      try {
+        const { data } = await supabase.auth.getUser();
+        activeUid = data?.user?.id || null;
+      } catch {
+        activeUid = null;
+      }
+    }
 
-      if (todayRow) {
-        return true;
+    if (activeUid) {
+      try {
+        const { data: todayRow } = await supabase
+          .from("gym_attendance_logs")
+          .select("id")
+          .eq("user_id", activeUid)
+          .eq("check_in_date", todayStr)
+          .limit(1)
+          .maybeSingle();
+
+        if (todayRow) {
+          return true;
+        }
+      } catch {
+        // Abaikan jika gagal koneksi
       }
     }
 
     return false;
   }, [getKeyVariants, authUserId, userId]);
 
-  const handleStartWorkout = async (workout, fromScheduleDay = null) => {
-    if (!workout || startingWorkoutId === workout.id) return;
+  const handleStartWorkout = async (
+    workout,
+    fromScheduleDay = null,
+    options = {},
+  ) => {
+    if (!workout) return;
+    if (!options.skipCheckInVerification && startingWorkoutId === workout.id) {
+      return;
+    }
     setStartingWorkoutId(workout.id);
 
     try {
-      const hasCheckedIn = await verifyCheckedInToday();
-      if (!hasCheckedIn) {
-        sessionStorage.setItem(
-          "gym_checkin_required_notice",
-          "Kamu wajib melakukan Check-In QR atau Kode Harian di lokasi gym terlebih dahulu sebelum memulai latihan.",
-        );
-        if (setActiveMenu) {
-          setActiveMenu("Attendance");
+      if (!options.skipCheckInVerification) {
+        const hasCheckedIn = await verifyCheckedInToday();
+        if (!hasCheckedIn) {
+          sessionStorage.setItem(
+            "gym_checkin_required_notice",
+            "Kamu wajib melakukan Check-In QR atau Kode Harian di lokasi gym terlebih dahulu sebelum memulai latihan.",
+          );
+          if (setActiveMenu) {
+            setActiveMenu("Attendance");
+          }
+          return;
         }
-        return;
       }
 
-      // Perbarui penanda aktivitas agar batas diam 2 jam tidak memutus sesi aktif
       getKeyVariants().forEach((k) => {
         localStorage.setItem(`gym_last_activity_${k}`, String(Date.now()));
       });
 
+      skipDraftPersistRef.current = false;
       setSelectedWorkout(workout);
-      setActiveScheduleDay(fromScheduleDay);
+      setActiveScheduleDay(
+        fromScheduleDay || activeScheduleDay || selectedScheduleDay || null,
+      );
       setWorkoutNote("");
       setOpenPhasePicker(null);
       setIsPlayingVideo(false);
@@ -1925,8 +2017,11 @@ export default function Training({
     }
   };
 
-  // BUKA MODAL TAMBAH LATIHAN LAINNYA DENGAN TARGET OTOT TERISI OTOMATIS
+  // BUKA MODAL TAMBAH LATIHAN LAINNYA (TERMASUK + KETIK MANUAL) DENGAN HARI JADWAL TERPILIH
   const openCustomExerciseModal = () => {
+    const defaultDay =
+      activeScheduleDay || selectedScheduleDay || todayIndonesianDay || "Senin";
+
     setCustomSessionType("non_cardio");
     setCustomCategory("Chest");
     setCustomTitle("");
@@ -1934,8 +2029,9 @@ export default function Training({
     setIsManualExerciseInput(false);
     setIsCategoryDropdownOpen(false);
     setIsExerciseDropdownOpen(false);
-    setAddToScheduleDirect(false);
-    setCustomScheduleDays([selectedScheduleDay]);
+    setSelectedScheduleDay(defaultDay);
+    setAddToScheduleDirect(true);
+    setCustomScheduleDays([defaultDay]);
     setShowCustomModal(true);
   };
 
@@ -1945,7 +2041,7 @@ export default function Training({
     );
   };
 
-  // SIMPAN LATIHAN LAINNYA + SINKRON KE SUPABASE
+  // SIMPAN LATIHAN LAINNYA (PILIH DAFTAR ATAU + KETIK MANUAL) + SINKRON KE JADWAL & SUPABASE
   const handleCreateCustomWorkout = (e) => {
     e.preventDefault();
     const trimmedTitle = customTitle.trim();
@@ -1996,7 +2092,9 @@ export default function Training({
       const nextSchedule = { ...userSchedule };
       customScheduleDays.forEach((day) => {
         const currentDayList = nextSchedule[day] || [];
-        const exists = currentDayList.some((item) => item.id === newWorkout.id);
+        const exists = currentDayList.some(
+          (item) => String(item.id) === String(newWorkout.id),
+        );
         if (!exists) {
           nextSchedule[day] = [
             ...currentDayList,
@@ -2028,18 +2126,19 @@ export default function Training({
     setShowCustomModal(false);
   };
 
-  // HAPUS LATIHAN LAINNYA (CUSTOM) + SINKRON KE SUPABASE
   const handleDeleteCustomWorkout = (workoutId) => {
     if (!confirm("Hapus latihan kustom ini dari daftar?")) return;
 
-    const updatedCustom = customWorkouts.filter((w) => w.id !== workoutId);
+    const updatedCustom = customWorkouts.filter(
+      (w) => String(w.id) !== String(workoutId),
+    );
     setCustomWorkouts(updatedCustom);
     writeSharedLocalJson("gym_custom_workouts", updatedCustom);
 
     const updatedSchedule = createEmptySchedule();
     DAYS_OF_WEEK.forEach((day) => {
       updatedSchedule[day] = (userSchedule[day] || []).filter(
-        (item) => item.id !== workoutId,
+        (item) => String(item.id) !== String(workoutId),
       );
     });
     setUserSchedule(updatedSchedule);
@@ -2079,6 +2178,11 @@ export default function Training({
     setSessionTime(0);
     setIsSessionRunning(false);
     setTimerWarning("");
+    if (!setsData.some((s) => s.completed)) {
+      restEndAtRef.current = null;
+      setIsResting(false);
+      setRestTime(defaultRestTime);
+    }
   };
 
   const handleToggleCardio = () => {
@@ -2093,7 +2197,7 @@ export default function Training({
       cardioBaseSecondsRef.current = elapsed;
       cardioStartedAtRef.current = null;
       setCardioTime(elapsed);
-      setLockedCalories(calculateCalories());
+      setLockedCalories(calculateCalories(elapsed));
       setIsCardioRunning(false);
     } else {
       cardioBaseSecondsRef.current = cardioTime;
@@ -2111,7 +2215,6 @@ export default function Training({
     setLockedCalories(null);
   };
 
-  // Kontrol terpadu Timer Istirahat Antar Set (1m, 90d, 2m, 3m, +30d, Jeda/Mulai, Reset)
   const handleSelectRestPreset = (sec) => {
     setDefaultRestTime(sec);
     setRestTime(sec);
@@ -2123,7 +2226,18 @@ export default function Training({
   };
 
   const handleAddRest30Seconds = () => {
-    const nextSec = restTime + 30;
+    if (!canStartRest) {
+      setTimerWarning(
+        "Mulai waktu sesi latihan terlebih dahulu sebelum menjalankan istirahat antar set.",
+      );
+      return;
+    }
+    setTimerWarning("");
+    const currentRemaining =
+      isResting && restEndAtRef.current
+        ? Math.max(0, Math.ceil((restEndAtRef.current - Date.now()) / 1000))
+        : restTime;
+    const nextSec = currentRemaining + 30;
     setRestTime(nextSec);
     restEndAtRef.current = Date.now() + nextSec * 1000;
     setIsResting(true);
@@ -2137,12 +2251,21 @@ export default function Training({
       restEndAtRef.current = null;
       setRestTime(rem);
       setIsResting(false);
-    } else {
-      const startSec = restTime > 0 ? restTime : defaultRestTime;
-      setRestTime(startSec);
-      restEndAtRef.current = Date.now() + startSec * 1000;
-      setIsResting(true);
+      return;
     }
+
+    if (!canStartRest) {
+      setTimerWarning(
+        "Mulai waktu sesi latihan terlebih dahulu sebelum menjalankan istirahat antar set.",
+      );
+      return;
+    }
+
+    setTimerWarning("");
+    const startSec = restTime > 0 ? restTime : defaultRestTime;
+    setRestTime(startSec);
+    restEndAtRef.current = Date.now() + startSec * 1000;
+    setIsResting(true);
   };
 
   const handleResetRestTimer = () => {
@@ -2162,10 +2285,10 @@ export default function Training({
     );
   };
 
-  // WAJIB WAKTU SEDANG BERJALAN SEBELUM CENTANG SET SELESAI
   const handleToggleSet = (index) => {
-    const updated = [...setsData];
-    const isNowCompleted = !updated[index].completed;
+    const targetSet = setsData[index];
+    if (!targetSet) return;
+    const isNowCompleted = !targetSet.completed;
 
     if (isNowCompleted && !isSessionRunning) {
       setTimerWarning(
@@ -2177,8 +2300,17 @@ export default function Training({
     }
 
     setTimerWarning("");
-    updated[index].completed = isNowCompleted;
-    setSetsData(updated);
+    setSetsData((prev) =>
+      prev.map((item, idx) =>
+        idx === index
+          ? {
+              ...item,
+              reps: Math.max(1, Number(item.reps) || 1),
+              completed: isNowCompleted,
+            }
+          : item,
+      ),
+    );
 
     if (isNowCompleted) {
       restEndAtRef.current = Date.now() + defaultRestTime * 1000;
@@ -2195,7 +2327,7 @@ export default function Training({
       {
         id: newSetId,
         weight: lastSet.weight,
-        reps: lastSet.reps,
+        reps: Math.max(1, Number(lastSet.reps) || 12),
         completed: false,
       },
     ]);
@@ -2211,7 +2343,6 @@ export default function Training({
     }
   };
 
-  // WAJIB WAKTU SEDANG BERJALAN SEBELUM MENYELESAIKAN SET AKTIF
   const handleCompleteCurrentSet = () => {
     if (!isSessionRunning) {
       setTimerWarning(
@@ -2224,9 +2355,17 @@ export default function Training({
 
     setTimerWarning("");
     if (!allSetsCompleted && firstUncompletedIndex !== -1) {
-      const updated = [...setsData];
-      updated[firstUncompletedIndex].completed = true;
-      setSetsData(updated);
+      setSetsData((prev) =>
+        prev.map((item, idx) =>
+          idx === firstUncompletedIndex
+            ? {
+                ...item,
+                reps: Math.max(1, Number(item.reps) || 1),
+                completed: true,
+              }
+            : item,
+        ),
+      );
 
       restEndAtRef.current = Date.now() + defaultRestTime * 1000;
       setRestTime(defaultRestTime);
@@ -2237,9 +2376,13 @@ export default function Training({
   const toggleWorkoutOnDay = (day, workout) => {
     setUserSchedule((prev) => {
       const currentDayList = prev[day] || [];
-      const exists = currentDayList.some((item) => item.id === workout.id);
+      const exists = currentDayList.some(
+        (item) => String(item.id) === String(workout.id),
+      );
       const updatedDayList = exists
-        ? currentDayList.filter((item) => item.id !== workout.id)
+        ? currentDayList.filter(
+            (item) => String(item.id) !== String(workout.id),
+          )
         : [...currentDayList, { ...workout, isUserCreated: true }];
 
       const updated = {
@@ -2273,8 +2416,9 @@ export default function Training({
   };
 
   const getScheduledDaysForWorkout = (workoutId) => {
+    const targetStr = String(workoutId);
     return DAYS_OF_WEEK.filter((day) =>
-      (userSchedule[day] || []).some((item) => item.id === workoutId),
+      (userSchedule[day] || []).some((item) => String(item.id) === targetStr),
     );
   };
 
@@ -2283,23 +2427,26 @@ export default function Training({
     0,
   );
 
+  // Ambil gerakan terjadwal berikutnya (termasuk sesama latihan baru di jadwal hari aktif)
   const getNextScheduledWorkout = () => {
+    if (!selectedWorkout) return null;
+    const currentIdStr = String(selectedWorkout.id);
     let targetDay = activeScheduleDay;
 
     if (!targetDay) {
       if (
         (userSchedule[selectedScheduleDay] || []).some(
-          (item) => item.id === selectedWorkout?.id,
+          (item) => String(item.id) === currentIdStr,
         )
       ) {
         targetDay = selectedScheduleDay;
       } else {
         const matchedDay = DAYS_OF_WEEK.find((day) =>
           (userSchedule[day] || []).some(
-            (item) => item.id === selectedWorkout?.id,
+            (item) => String(item.id) === currentIdStr,
           ),
         );
-        targetDay = matchedDay || selectedScheduleDay;
+        targetDay = matchedDay || todayIndonesianDay || selectedScheduleDay;
       }
     }
 
@@ -2307,11 +2454,41 @@ export default function Training({
     if (dayList.length === 0) return null;
 
     const currentIndex = dayList.findIndex(
-      (item) => item.id === selectedWorkout?.id,
+      (item) => String(item.id) === currentIdStr,
     );
+
     if (currentIndex !== -1 && currentIndex + 1 < dayList.length) {
-      return { day: targetDay, workout: dayList[currentIndex + 1] };
+      const remainingAfterCurrent = dayList.slice(currentIndex + 1);
+      if (targetDay === todayIndonesianDay) {
+        const nextUncompleted = remainingAfterCurrent.find(
+          (item) => !isWorkoutCompletedToday(item),
+        );
+        if (nextUncompleted) {
+          return { day: targetDay, workout: nextUncompleted };
+        }
+      }
+      return { day: targetDay, workout: remainingAfterCurrent[0] };
     }
+
+    if (targetDay === todayIndonesianDay) {
+      const anyOtherUncompleted = dayList.find(
+        (item) =>
+          String(item.id) !== currentIdStr && !isWorkoutCompletedToday(item),
+      );
+      if (anyOtherUncompleted) {
+        return { day: targetDay, workout: anyOtherUncompleted };
+      }
+    }
+
+    if (dayList.length > 1) {
+      const firstDifferent = dayList.find(
+        (item) => String(item.id) !== currentIdStr,
+      );
+      if (firstDifferent) {
+        return { day: targetDay, workout: firstDifferent };
+      }
+    }
+
     return { day: targetDay, workout: dayList[0] };
   };
 
@@ -2355,11 +2532,14 @@ export default function Training({
 
     if (mode === "cardio") {
       const finalCalories =
-        lockedCalories !== null ? lockedCalories : calculateCalories();
+        lockedCalories !== null
+          ? lockedCalories
+          : calculateCalories(finalCardioSec);
       durationMinutes = Math.max(1, Math.round(finalCardioSec / 60));
 
       recordData = {
-        id: Date.now(),
+        id: nowMs,
+        workoutId: selectedWorkout.id,
         title: selectedWorkout.title,
         category: selectedWorkout.category,
         progressCategory,
@@ -2382,7 +2562,8 @@ export default function Training({
       progressReps = 1;
 
       recordData = {
-        id: Date.now(),
+        id: nowMs,
+        workoutId: selectedWorkout.id,
         title: selectedWorkout.title,
         category: selectedWorkout.category,
         progressCategory,
@@ -2400,11 +2581,17 @@ export default function Training({
         note: workoutNote || "Sesi latihan mandiri selesai.",
       };
     } else {
-      const completedSets = setsData.filter((s) => s.completed);
-      const activePool = completedSets.length > 0 ? completedSets : setsData;
+      const normalizedSets = setsData.map((s) => ({
+        ...s,
+        weight: Math.max(0, Number(s.weight) || 0),
+        reps: Math.max(1, Number(s.reps) || 1),
+      }));
+      const completedSets = normalizedSets.filter((s) => s.completed);
+      const activePool =
+        completedSets.length > 0 ? completedSets : normalizedSets;
 
       const totalVolume = activePool.reduce(
-        (sum, s) => sum + (Number(s.weight) || 0) * (Number(s.reps) || 0),
+        (sum, s) => sum + s.weight * s.reps,
         0,
       );
 
@@ -2420,11 +2607,12 @@ export default function Training({
       durationMinutes = Math.max(1, Math.round(finalSessionSec / 60));
       progressWeight = Number(topSet.weight) || 0;
       progressSets = activePool.length;
-      progressReps = Number(topSet.reps) || 1;
+      progressReps = Math.max(1, Number(topSet.reps) || 1);
       progressVolume = totalVolume;
 
       recordData = {
-        id: Date.now(),
+        id: nowMs,
+        workoutId: selectedWorkout.id,
         title: selectedWorkout.title,
         category: selectedWorkout.category,
         progressCategory,
@@ -2439,18 +2627,22 @@ export default function Training({
         bestReps: topSet.reps,
         calories: 0,
         setsCompleted: completedSets.length,
-        totalSets: setsData.length,
+        totalSets: normalizedSets.length,
         note: workoutNote || "Tidak ada catatan.",
       };
     }
 
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    const activeUid = user?.id || authUserId || userId;
+    let activeUid = authUserId || userId;
+    if (!activeUid) {
+      try {
+        const { data } = await supabase.auth.getUser();
+        activeUid = data?.user?.id || null;
+      } catch {
+        activeUid = null;
+      }
+    }
     const activeKey = (activeUid || storageKey).toLowerCase();
 
-    // 1. Gabungkan riwayat terbaru dari localStorage & state agar tidak ada data tertinggal
     const latestStoredHistory = safeParseJson(
       localStorage.getItem(`gym_workout_history_${activeKey}`),
       workoutHistory,
@@ -2463,14 +2655,19 @@ export default function Training({
       ...mergedHistoryBase.filter((item) => item.id !== recordData.id),
     ];
 
+    manualUncompletedDateRef.current = "";
     setWorkoutHistory(updatedHistory);
     writeSharedLocalJson("gym_workout_history", updatedHistory, activeUid);
-    await syncTrainingDataToCloud(
-      { workout_history: updatedHistory },
-      activeUid,
-    );
 
-    // 2. Simpan otomatis ke Progres & Statistik (localStorage + Supabase workout_progress_logs)
+    try {
+      await syncTrainingDataToCloud(
+        { workout_history: updatedHistory },
+        activeUid,
+      );
+    } catch (err) {
+      console.error("Gagal sync riwayat ke cloud:", err);
+    }
+
     const progressLogEntry = {
       id: recordData.id,
       date: isoDate,
@@ -2527,7 +2724,6 @@ export default function Training({
       console.error("Gagal sinkronisasi progres ke Supabase:", err);
     }
 
-    // 3. Otomatis tandai latihan hari ini selesai pada alat ke-3 dan perbarui durasi pada alat ke-4, ke-5, ke-6
     const localTodayWorkoutCount = updatedHistory.filter(
       (item) => item.isoDate === isoDate,
     ).length;
@@ -2552,7 +2748,11 @@ export default function Training({
       writeSharedLocalJson("gym_workout_dates", nextDates, activeUid);
       writeSharedLocalJson("gym_completed_dates", nextDates, activeUid);
 
-      await completeTodayWorkoutWorkflow(true, { fromDailyButton: false });
+      try {
+        await completeTodayWorkoutWorkflow(true, { fromDailyButton: false });
+      } catch (err) {
+        console.error("Gagal update status selesai hari ini:", err);
+      }
       notifySyncEvents();
 
       if (totalTodayWorkouts === AUTO_COMPLETE_WORKOUT_THRESHOLD) {
@@ -2567,39 +2767,88 @@ export default function Training({
     }
   };
 
-  // SIMPAN & SELESAI LATIHAN (MENYIMPAN LATIHAN YANG DILAKUKAN & KEMBALI KE KATALOG)
+  // SIMPAN & SELESAI LATIHAN
   const handleSaveSession = async () => {
-    await persistCurrentSession();
-
+    if (isSavingLockRef.current || isSavingSession || isSavingAndAdvancing) {
+      return;
+    }
+    isSavingLockRef.current = true;
+    skipDraftPersistRef.current = true;
     clearActiveSessionStorage();
-    sessionBaseSecondsRef.current = 0;
-    sessionStartedAtRef.current = null;
-    cardioBaseSecondsRef.current = 0;
-    cardioStartedAtRef.current = null;
-    restEndAtRef.current = null;
+    setIsSavingSession(true);
 
-    setIsSessionRunning(false);
-    setIsCardioRunning(false);
-    setIsResting(false);
-    setIsPlayingVideo(false);
-    setVideoError(false);
-    setTimerWarning("");
-    setActiveScheduleDay(null);
-    setSelectedWorkout(null);
+    try {
+      await withTimeout(persistCurrentSession(), 2500);
+
+      sessionBaseSecondsRef.current = 0;
+      sessionStartedAtRef.current = null;
+      cardioBaseSecondsRef.current = 0;
+      cardioStartedAtRef.current = null;
+      restEndAtRef.current = null;
+
+      setIsSessionRunning(false);
+      setIsCardioRunning(false);
+      setIsResting(false);
+      setIsPlayingVideo(false);
+      setVideoError(false);
+      setTimerWarning("");
+      setActiveScheduleDay(null);
+      setSelectedWorkout(null);
+    } catch (err) {
+      console.error("Gagal menyimpan latihan:", err);
+      skipDraftPersistRef.current = false;
+    } finally {
+      isSavingLockRef.current = false;
+      setIsSavingSession(false);
+    }
   };
 
   // SIMPAN LATIHAN SAAT INI LALU LANJUT KE GERAKAN BERIKUTNYA
   const handleSaveAndNextWorkout = async (nextItem) => {
-    if (!nextItem || isSavingAndAdvancing) return;
+    const targetNext = nextItem || getNextScheduledWorkout();
+    if (
+      !targetNext ||
+      !targetNext.workout ||
+      isSavingLockRef.current ||
+      isSavingAndAdvancing ||
+      isSavingSession
+    ) {
+      return;
+    }
+
+    const nextWorkoutData =
+      customWorkouts.find(
+        (w) => String(w.id) === String(targetNext.workout.id),
+      ) || targetNext.workout;
+    const nextDayData =
+      targetNext.day ||
+      activeScheduleDay ||
+      selectedScheduleDay ||
+      todayIndonesianDay;
+
+    isSavingLockRef.current = true;
+    skipDraftPersistRef.current = true;
+    clearActiveSessionStorage();
     setIsSavingAndAdvancing(true);
+
     try {
-      await persistCurrentSession();
-      clearActiveSessionStorage();
-      await handleStartWorkout(nextItem.workout, nextItem.day);
+      await withTimeout(persistCurrentSession(), 2500);
+
+      skipDraftPersistRef.current = false;
+      await handleStartWorkout(nextWorkoutData, nextDayData, {
+        skipCheckInVerification: true,
+      });
+
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      console.error("Gagal lanjut ke gerakan berikutnya:", err);
     } finally {
+      skipDraftPersistRef.current = false;
+      isSavingLockRef.current = false;
       setIsSavingAndAdvancing(false);
     }
   };
+
   // DATA SELURUH 20 ALAT GYM BAWAAN
   const workoutList = [
     {
@@ -3058,6 +3307,13 @@ export default function Training({
     (c) => c.id === customCategory,
   ) || { id: customCategory, label: customCategory, sub: "" };
 
+  const selectedDayItems = userSchedule[selectedScheduleDay] || [];
+  const isViewingTodaySchedule =
+    Boolean(todayIndonesianDay) && selectedScheduleDay === todayIndonesianDay;
+  const completedCountOnSelectedDay = isViewingTodaySchedule
+    ? selectedDayItems.filter((item) => isWorkoutCompletedToday(item)).length
+    : 0;
+
   // ==================== TAMPILAN DETAIL LATIHAN ====================
   if (selectedWorkout) {
     const workoutMode = getWorkoutMode(selectedWorkout);
@@ -3075,7 +3331,10 @@ export default function Training({
     const completedSetsCount = setsData.filter((s) => s.completed).length;
     const totalVolume = setsData
       .filter((s) => s.completed)
-      .reduce((sum, s) => sum + s.weight * s.reps, 0);
+      .reduce(
+        (sum, s) => sum + (Number(s.weight) || 0) * (Number(s.reps) || 1),
+        0,
+      );
 
     const displayCalories =
       lockedCalories !== null ? lockedCalories : calculateCalories();
@@ -3127,7 +3386,7 @@ export default function Training({
             </div>
             <button
               type="button"
-              disabled={isSavingAndAdvancing}
+              disabled={isSavingAndAdvancing || isSavingSession}
               onClick={() => handleSaveAndNextWorkout(nextScheduled)}
               className="bg-[#112217] hover:bg-black disabled:opacity-60 text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all cursor-pointer shrink-0"
             >
@@ -3155,7 +3414,9 @@ export default function Training({
       <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
         <div className="space-y-2">
           <button
+            type="button"
             onClick={() => {
+              skipDraftPersistRef.current = true;
               clearActiveSessionStorage();
               sessionBaseSecondsRef.current = 0;
               sessionStartedAtRef.current = null;
@@ -3420,6 +3681,7 @@ export default function Training({
 
                   <div className="flex items-center justify-center gap-2.5 pt-1">
                     <button
+                      type="button"
                       onClick={handleToggleCardio}
                       className={`px-7 py-2.5 rounded-xl font-bold text-xs text-white transition-all shadow-xs cursor-pointer ${
                         isCardioRunning
@@ -3434,6 +3696,7 @@ export default function Training({
                           : "▶ Mulai"}
                     </button>
                     <button
+                      type="button"
                       onClick={handleResetCardio}
                       className="px-4 py-2.5 rounded-xl font-bold text-xs text-stone-600 bg-white hover:bg-stone-100 border border-stone-200 transition-all cursor-pointer"
                     >
@@ -3449,7 +3712,6 @@ export default function Training({
                     </span>
                   </div>
 
-                  {/* FASE 1: PEMANASAN */}
                   <div
                     className={`p-3.5 rounded-2xl border transition-all ${
                       isWarmupDone
@@ -3509,7 +3771,6 @@ export default function Training({
                     )}
                   </div>
 
-                  {/* FASE 2: INTI */}
                   <div
                     className={`p-3.5 rounded-2xl border transition-all ${
                       isMainDone
@@ -3565,7 +3826,6 @@ export default function Training({
                     {renderNumberGridPicker("main", mainMins, setMainMins)}
                   </div>
 
-                  {/* FASE 3: PENDINGINAN */}
                   <div
                     className={`p-3.5 rounded-2xl border transition-all ${
                       isCooldownDone
@@ -3624,7 +3884,6 @@ export default function Training({
                   </div>
                 </div>
 
-                {/* PARAMETER PER ALAT */}
                 {selectedWorkout.id === 1 && (
                   <div className="grid grid-cols-2 gap-3 pt-1">
                     <div className="bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3 space-y-2">
@@ -3633,6 +3892,7 @@ export default function Training({
                       </span>
                       <div className="flex items-center justify-between">
                         <button
+                          type="button"
                           onClick={() =>
                             setSpeedVal(
                               Math.max(
@@ -3649,6 +3909,7 @@ export default function Training({
                           {speedVal.toFixed(1)}
                         </span>
                         <button
+                          type="button"
                           onClick={() =>
                             setSpeedVal(
                               Math.min(
@@ -3670,6 +3931,7 @@ export default function Training({
                       </span>
                       <div className="flex items-center justify-between">
                         <button
+                          type="button"
                           onClick={() =>
                             setInclineVal(Math.max(0, inclineVal - 1))
                           }
@@ -3681,6 +3943,7 @@ export default function Training({
                           {inclineVal}
                         </span>
                         <button
+                          type="button"
                           onClick={() =>
                             setInclineVal(Math.min(15, inclineVal + 1))
                           }
@@ -3701,6 +3964,7 @@ export default function Training({
                       </span>
                       <div className="flex items-center justify-between">
                         <button
+                          type="button"
                           onClick={() =>
                             setSpeedVal(Math.max(20, speedVal - 5))
                           }
@@ -3712,6 +3976,7 @@ export default function Training({
                           {speedVal}
                         </span>
                         <button
+                          type="button"
                           onClick={() =>
                             setSpeedVal(Math.min(140, speedVal + 5))
                           }
@@ -3728,6 +3993,7 @@ export default function Training({
                       </span>
                       <div className="flex items-center justify-between">
                         <button
+                          type="button"
                           onClick={() =>
                             setInclineVal(Math.max(1, inclineVal - 1))
                           }
@@ -3739,6 +4005,7 @@ export default function Training({
                           {inclineVal}
                         </span>
                         <button
+                          type="button"
                           onClick={() =>
                             setInclineVal(Math.min(20, inclineVal + 1))
                           }
@@ -3763,6 +4030,7 @@ export default function Training({
                     </div>
                     <div className="flex items-center space-x-3">
                       <button
+                        type="button"
                         onClick={() =>
                           setTwisterReps(Math.max(0, twisterReps - 5))
                         }
@@ -3774,6 +4042,7 @@ export default function Training({
                         {twisterReps}
                       </span>
                       <button
+                        type="button"
                         onClick={() => setTwisterReps(twisterReps + 5)}
                         className="w-8 h-8 rounded-lg bg-white border border-stone-200 font-bold text-stone-600 cursor-pointer"
                       >
@@ -3825,16 +4094,19 @@ export default function Training({
                 </div>
 
                 <button
+                  type="button"
+                  disabled={isSavingSession || isSavingAndAdvancing}
                   onClick={handleSaveSession}
-                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] text-white transition-all shadow-sm cursor-pointer"
+                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white transition-all shadow-sm cursor-pointer"
                 >
-                  Simpan &amp; Selesai Latihan
+                  {isSavingSession
+                    ? "Menyimpan..."
+                    : "Simpan & Selesai Latihan"}
                 </button>
 
                 {renderNextWorkoutFooter()}
               </div>
             ) : isOtherMode ? (
-              /* MODE LAINNYA (FLEKSIBEL / MANDIRI) */
               <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-sm space-y-5 sticky top-20">
                 <div className="flex items-start justify-between">
                   <div>
@@ -3934,16 +4206,19 @@ export default function Training({
                 </div>
 
                 <button
+                  type="button"
+                  disabled={isSavingSession || isSavingAndAdvancing}
                   onClick={handleSaveSession}
-                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] text-white transition-all shadow-sm cursor-pointer"
+                  className="w-full py-3.5 rounded-2xl font-bold text-xs bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white transition-all shadow-sm cursor-pointer"
                 >
-                  Simpan &amp; Selesai Latihan
+                  {isSavingSession
+                    ? "Menyimpan..."
+                    : "Simpan & Selesai Latihan"}
                 </button>
 
                 {renderNextWorkoutFooter()}
               </div>
             ) : (
-              /* MODE NON-KARDIO (SET, BEBAN & REPS + STOPWATCH SESI + TIMER ISTIRAHAT) */
               <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-sm space-y-4 sticky top-20">
                 <div className="flex items-start justify-between">
                   <div>
@@ -3964,7 +4239,6 @@ export default function Training({
                   </div>
                 </div>
 
-                {/* WAKTU SESI NON-KARDIO */}
                 <div className="bg-[#EEF4F0] rounded-2xl px-4 py-3 border border-emerald-900/10 flex items-center justify-between gap-2">
                   <div>
                     <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
@@ -4005,7 +4279,6 @@ export default function Training({
                   </div>
                 </div>
 
-                {/* PESAN PERINGATAN JIKA USER MENCOBA CENTANG SET SAAT WAKTU BELUM MULAI / DIJEDA */}
                 {timerWarning && (
                   <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-3.5 py-2.5 text-[11px] font-bold flex items-center justify-between gap-2">
                     <span>⚠️ {timerWarning}</span>
@@ -4033,6 +4306,7 @@ export default function Training({
                       Samakan beban
                     </button>
                     <button
+                      type="button"
                       onClick={handleRemoveSet}
                       disabled={setsData.length <= 1}
                       className="text-stone-400 hover:text-stone-700 font-bold disabled:opacity-30 cursor-pointer"
@@ -4040,6 +4314,7 @@ export default function Training({
                       - Set
                     </button>
                     <button
+                      type="button"
                       onClick={handleAddSet}
                       className="text-[#0e4d35] hover:underline font-bold cursor-pointer"
                     >
@@ -4092,14 +4367,19 @@ export default function Training({
 
                         <div className="col-span-4 flex items-center justify-center space-x-1">
                           <button
-                            onClick={() => {
-                              const u = [...setsData];
-                              u[index].weight = Math.max(
-                                0,
-                                u[index].weight - 5,
-                              );
-                              setSetsData(u);
-                            }}
+                            type="button"
+                            onClick={() =>
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? {
+                                        ...item,
+                                        weight: Math.max(0, item.weight - 5),
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
                             className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
                           >
                             -
@@ -4111,20 +4391,30 @@ export default function Training({
                             value={set.weight === 0 ? "" : set.weight}
                             placeholder="0"
                             onChange={(e) => {
-                              const u = [...setsData];
                               const rawVal = e.target.value;
-                              u[index].weight =
+                              const nextWeight =
                                 rawVal === "" ? 0 : Math.max(0, Number(rawVal));
-                              setSetsData(u);
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? { ...item, weight: nextWeight }
+                                    : item,
+                                ),
+                              );
                             }}
                             className="w-12 text-center text-xs font-extrabold text-stone-900 bg-white border border-stone-200 rounded-lg py-1 focus:outline-none focus:border-[#0e4d35] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                           />
                           <button
-                            onClick={() => {
-                              const u = [...setsData];
-                              u[index].weight += 5;
-                              setSetsData(u);
-                            }}
+                            type="button"
+                            onClick={() =>
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? { ...item, weight: item.weight + 5 }
+                                    : item,
+                                ),
+                              )
+                            }
                             className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
                           >
                             +
@@ -4133,11 +4423,22 @@ export default function Training({
 
                         <div className="col-span-4 flex items-center justify-center space-x-1">
                           <button
-                            onClick={() => {
-                              const u = [...setsData];
-                              u[index].reps = Math.max(1, u[index].reps - 1);
-                              setSetsData(u);
-                            }}
+                            type="button"
+                            onClick={() =>
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? {
+                                        ...item,
+                                        reps: Math.max(
+                                          1,
+                                          (Number(item.reps) || 1) - 1,
+                                        ),
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
                             className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
                           >
                             -
@@ -4148,22 +4449,50 @@ export default function Training({
                             value={set.reps === 0 ? "" : set.reps}
                             placeholder="1"
                             onChange={(e) => {
-                              const u = [...setsData];
                               const rawVal = e.target.value;
-                              u[index].reps =
+                              const nextReps =
                                 rawVal === ""
-                                  ? 1
-                                  : Math.max(1, Math.floor(Number(rawVal)));
-                              setSetsData(u);
+                                  ? 0
+                                  : Math.max(0, Math.floor(Number(rawVal)));
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? { ...item, reps: nextReps }
+                                    : item,
+                                ),
+                              );
                             }}
+                            onBlur={() =>
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? {
+                                        ...item,
+                                        reps: Math.max(
+                                          1,
+                                          Number(item.reps) || 1,
+                                        ),
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
                             className="w-10 text-center text-xs font-extrabold text-stone-900 bg-white border border-stone-200 rounded-lg py-1 focus:outline-none focus:border-[#0e4d35] [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                           />
                           <button
-                            onClick={() => {
-                              const u = [...setsData];
-                              u[index].reps += 1;
-                              setSetsData(u);
-                            }}
+                            type="button"
+                            onClick={() =>
+                              setSetsData((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === index
+                                    ? {
+                                        ...item,
+                                        reps: (Number(item.reps) || 0) + 1,
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
                             className="w-6 h-6 rounded-lg bg-white border border-stone-200 text-stone-600 font-bold text-xs hover:bg-stone-100 cursor-pointer"
                           >
                             +
@@ -4172,6 +4501,7 @@ export default function Training({
 
                         <div className="col-span-2 flex justify-end">
                           <button
+                            type="button"
                             onClick={() => handleToggleSet(index)}
                             title={
                               set.completed
@@ -4196,7 +4526,6 @@ export default function Training({
                   })}
                 </div>
 
-                {/* TIMER ISTIRAHAT */}
                 <div className="bg-[#EEF4F0] rounded-2xl p-4 space-y-2.5 border border-emerald-900/10">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center space-x-3">
@@ -4234,7 +4563,9 @@ export default function Training({
                         <p className="text-[11px] font-medium text-stone-600">
                           {isResting
                             ? "Berjalan otomatis..."
-                            : "Otomatis saat set selesai"}
+                            : !canStartRest
+                              ? "Mulai sesi latihan dulu"
+                              : "Otomatis saat set selesai"}
                         </p>
                       </div>
                     </div>
@@ -4243,14 +4574,34 @@ export default function Training({
                       <button
                         type="button"
                         onClick={handleAddRest30Seconds}
-                        className="px-2 py-1.5 rounded-lg bg-white border border-stone-200 text-[10px] font-bold text-stone-700 hover:bg-stone-50 cursor-pointer"
+                        title={
+                          !canStartRest
+                            ? "Mulai Waktu Sesi terlebih dahulu"
+                            : "Tambah 30 detik istirahat"
+                        }
+                        className={`px-2 py-1.5 rounded-lg border text-[10px] font-bold transition-colors ${
+                          canStartRest
+                            ? "bg-white border-stone-200 text-stone-700 hover:bg-stone-50 cursor-pointer"
+                            : "bg-stone-100 border-stone-200 text-stone-300 cursor-not-allowed"
+                        }`}
                       >
                         +30d
                       </button>
                       <button
                         type="button"
                         onClick={handleToggleRestTimer}
-                        className="px-2.5 py-1.5 rounded-lg bg-[#0e4d35] text-white text-[10px] font-bold hover:bg-[#093624] cursor-pointer"
+                        title={
+                          !canStartRest && !isResting
+                            ? "Mulai Waktu Sesi terlebih dahulu"
+                            : isResting
+                              ? "Jeda istirahat"
+                              : "Mulai istirahat"
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition-colors ${
+                          isResting || canStartRest
+                            ? "bg-[#0e4d35] text-white hover:bg-[#093624] cursor-pointer"
+                            : "bg-stone-200 text-stone-400 cursor-not-allowed"
+                        }`}
                       >
                         {isResting ? "Jeda" : "Mulai"}
                       </button>
@@ -4311,6 +4662,7 @@ export default function Training({
 
                 <div className="space-y-2 pt-1">
                   <button
+                    type="button"
                     onClick={handleCompleteCurrentSet}
                     disabled={allSetsCompleted}
                     className={`w-full py-3 rounded-2xl font-bold text-xs transition-all shadow-xs ${
@@ -4329,10 +4681,14 @@ export default function Training({
                   </button>
 
                   <button
+                    type="button"
+                    disabled={isSavingSession || isSavingAndAdvancing}
                     onClick={handleSaveSession}
-                    className="w-full py-3 rounded-2xl font-bold text-xs bg-white hover:bg-emerald-50 text-[#0e4d35] border-2 border-[#0e4d35] transition-all cursor-pointer"
+                    className="w-full py-3 rounded-2xl font-bold text-xs bg-white hover:bg-emerald-50 disabled:opacity-60 text-[#0e4d35] border-2 border-[#0e4d35] transition-all cursor-pointer"
                   >
-                    Simpan &amp; Selesai Latihan
+                    {isSavingSession
+                      ? "Menyimpan..."
+                      : "Simpan & Selesai Latihan"}
                   </button>
                 </div>
 
@@ -4348,7 +4704,6 @@ export default function Training({
   // ==================== TAMPILAN KATALOG LATIHAN UTAMA ====================
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12">
-      {/* NOTIFIKASI AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI */}
       {autoCompleteBanner && (
         <div className="bg-[#0e4d35] text-white rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-sm">
           <span>{autoCompleteBanner}</span>
@@ -4362,7 +4717,6 @@ export default function Training({
         </div>
       )}
 
-      {/* HEADER UTAMA + TOMBOL JADWAL SAYA & RIWAYAT */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center space-x-2">
@@ -4386,7 +4740,6 @@ export default function Training({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
-          {/* TOMBOL SELESAIKAN LATIHAN HARI INI (TERKUNCI PER TANGGAL YYYY-MM-DD) */}
           <button
             type="button"
             disabled={isRestDay || isUpdatingTodayStatus}
@@ -4409,6 +4762,7 @@ export default function Training({
           </button>
 
           <button
+            type="button"
             onClick={() => setShowScheduleModal(true)}
             className="bg-white hover:bg-stone-50 border border-stone-200/90 text-stone-800 px-4 py-2.5 rounded-2xl text-xs font-bold shadow-2xs transition-all flex items-center space-x-2 cursor-pointer"
           >
@@ -4419,6 +4773,7 @@ export default function Training({
           </button>
 
           <button
+            type="button"
             onClick={() => setShowHistoryModal(true)}
             className="bg-white hover:bg-stone-50 border border-stone-200/90 text-stone-800 px-4 py-2.5 rounded-2xl text-xs font-bold shadow-2xs transition-all flex items-center space-x-2 cursor-pointer"
           >
@@ -4430,10 +4785,8 @@ export default function Training({
         </div>
       </div>
 
-      {/* BARIS FILTER: FAVORIT (TERPISAH) + DROPDOWN TIPE + LATIHAN LAINNYA + PENCARIAN */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex items-center flex-wrap gap-2">
-          {/* TOMBOL FAVORIT */}
           <button
             type="button"
             onClick={() => setIsFavoritesOnly((prev) => !prev)}
@@ -4447,7 +4800,6 @@ export default function Training({
             <span>Favorit</span>
           </button>
 
-          {/* DROPDOWN TIPE / KATEGORI LATIHAN */}
           <div ref={typeDropdownRef} className="relative">
             <button
               type="button"
@@ -4506,7 +4858,6 @@ export default function Training({
             )}
           </div>
 
-          {/* TOMBOL + LATIHAN LAINNYA */}
           <button
             type="button"
             onClick={openCustomExerciseModal}
@@ -4516,7 +4867,6 @@ export default function Training({
           </button>
         </div>
 
-        {/* KOLOM CARI ALAT / GERAKAN */}
         <div className="relative w-full sm:w-64">
           <input
             type="text"
@@ -4528,7 +4878,6 @@ export default function Training({
         </div>
       </div>
 
-      {/* GRID KARTU ALAT */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredWorkouts.map((item) => {
           const isFav = favorites[item.id];
@@ -4640,6 +4989,7 @@ export default function Training({
 
               <div className="px-5 pb-5 pt-2 flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => setScheduleTargetWorkout(item)}
                   title="Atur Jadwal Latihan Senin - Sabtu"
                   className={`px-3 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer border shrink-0 ${
@@ -4652,6 +5002,7 @@ export default function Training({
                 </button>
 
                 <button
+                  type="button"
                   disabled={isStartingThis}
                   onClick={() => handleStartWorkout(item)}
                   className="flex-1 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer shadow-2xs bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white"
@@ -4759,7 +5110,6 @@ export default function Training({
             </div>
 
             <form onSubmit={handleCreateCustomWorkout} className="space-y-4">
-              {/* 1. PILIH TIPE SESI */}
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
                   1. Pilih Tipe Pencatatan Sesi
@@ -4829,7 +5179,6 @@ export default function Training({
                 </div>
               </div>
 
-              {/* 2. DROPDOWN KATEGORI OTOT */}
               <div ref={categoryDropdownRef} className="space-y-1.5 relative">
                 <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
                   2. Pilih Kategori Otot
@@ -4907,7 +5256,6 @@ export default function Training({
                 )}
               </div>
 
-              {/* 3. DROPDOWN PILIH GERAKAN ATAU KETIK MANUAL */}
               <div ref={exerciseDropdownRef} className="space-y-1.5 relative">
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider">
@@ -5007,7 +5355,6 @@ export default function Training({
                 )}
               </div>
 
-              {/* 4. TARGET OTOT (TERISI OTOMATIS SESUAI KATEGORI & GERAKAN) */}
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-stone-600 uppercase tracking-wider block">
                   4. Target Otot / Fokus Latihan
@@ -5021,7 +5368,6 @@ export default function Training({
                 />
               </div>
 
-              {/* 5. OPSI TAMBAH LANGSUNG KE JADWAL SAYA (PILIH HARI) */}
               <div className="bg-[#EEF4F0] border border-emerald-900/10 rounded-2xl p-3.5 space-y-2.5">
                 <label className="flex items-center space-x-2.5 cursor-pointer select-none">
                   <input
@@ -5123,7 +5469,8 @@ export default function Training({
             <div className="grid grid-cols-2 gap-2.5">
               {DAYS_OF_WEEK.map((day) => {
                 const isAdded = (userSchedule[day] || []).some(
-                  (item) => item.id === scheduleTargetWorkout.id,
+                  (item) =>
+                    String(item.id) === String(scheduleTargetWorkout.id),
                 );
                 return (
                   <button
@@ -5170,29 +5517,37 @@ export default function Training({
         </div>
       )}
 
-      {/* MODAL JADWAL SAYA (PER HARI SENIN - SABTU) */}
+      {/* MODAL JADWAL SAYA */}
       {showScheduleModal && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 border border-stone-200 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+            <div className="flex items-start justify-between gap-2 border-b border-stone-100 pb-3">
               <div>
-                <h3 className="text-xl font-serif font-bold text-stone-900">
-                  Jadwal Saya ({totalScheduledCount})
-                </h3>
-                <p className="text-xs text-stone-500">
+                <div className="flex items-center flex-wrap gap-2">
+                  <h3 className="text-xl font-serif font-bold text-stone-900">
+                    Jadwal Saya ({totalScheduledCount})
+                  </h3>
+                  {isViewingTodaySchedule && selectedDayItems.length > 0 && (
+                    <span className="bg-emerald-50 text-[#0e4d35] border border-emerald-200/80 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full">
+                      ✓ {completedCountOnSelectedDay}/{selectedDayItems.length}{" "}
+                      selesai hari ini
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-stone-500 mt-0.5">
                   Pilih hari Senin – Sabtu untuk melihat &amp; mengatur urutan
                   alat
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowScheduleModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer shrink-0"
               >
                 ✕
               </button>
             </div>
 
-            {/* TAB HARI SENIN - SABTU */}
             <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
               {DAYS_OF_WEEK.map((day) => {
                 const count = (userSchedule[day] || []).length;
@@ -5221,7 +5576,7 @@ export default function Training({
               })}
             </div>
 
-            {(userSchedule[selectedScheduleDay] || []).length === 0 ? (
+            {selectedDayItems.length === 0 ? (
               <div className="text-center py-8 space-y-2 bg-stone-50 rounded-2xl border border-stone-200/70 px-4">
                 <p className="text-sm font-bold text-stone-700">
                   Belum ada jadwal di hari {selectedScheduleDay}
@@ -5233,70 +5588,97 @@ export default function Training({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {(userSchedule[selectedScheduleDay] || []).map((item, idx) => (
-                  <div
-                    key={item.id}
-                    className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center space-x-3 truncate">
-                      <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white font-bold text-xs flex items-center justify-center shrink-0">
-                        {idx + 1}
-                      </span>
-                      <div className="truncate">
-                        <h4 className="font-bold text-sm text-stone-900 truncate">
-                          {item.title}
-                        </h4>
-                        <span className="text-[11px] text-stone-500">
-                          {item.category} • {item.sets}
+                {selectedDayItems.map((item, idx) => {
+                  const isItemDoneToday =
+                    isViewingTodaySchedule && isWorkoutCompletedToday(item);
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3.5 rounded-2xl border flex items-center justify-between gap-2 transition-all ${
+                        isItemDoneToday
+                          ? "bg-emerald-50/80 border-emerald-300/80"
+                          : "bg-stone-50 border-stone-200/80"
+                      }`}
+                    >
+                      <div className="flex items-center space-x-3 min-w-0">
+                        <span className="w-6 h-6 rounded-full bg-[#0e4d35] text-white font-bold text-xs flex items-center justify-center shrink-0">
+                          {isItemDoneToday ? "✓" : idx + 1}
                         </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <h4
+                              className={`font-bold text-sm truncate ${
+                                isItemDoneToday
+                                  ? "text-[#0e4d35]"
+                                  : "text-stone-900"
+                              }`}
+                            >
+                              {item.title}
+                            </h4>
+                            {isItemDoneToday && (
+                              <span className="bg-emerald-100 text-[#0e4d35] text-[10px] font-extrabold px-2 py-0.5 rounded-full shrink-0">
+                                Selesai
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-stone-500 block truncate">
+                            {item.category} • {item.sets}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center space-x-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleMoveSchedule(selectedScheduleDay, idx, -1)
+                          }
+                          disabled={idx === 0}
+                          title="Geser ke atas"
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleMoveSchedule(selectedScheduleDay, idx, 1)
+                          }
+                          disabled={idx === selectedDayItems.length - 1}
+                          title="Geser ke bawah"
+                          className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowScheduleModal(false);
+                            handleStartWorkout(item, selectedScheduleDay);
+                          }}
+                          className={`text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer ml-1 transition-all ${
+                            isItemDoneToday
+                              ? "bg-white hover:bg-emerald-100 text-[#0e4d35] border border-emerald-300"
+                              : "bg-[#0e4d35] hover:bg-[#093624] text-white"
+                          }`}
+                        >
+                          {isItemDoneToday ? "Ulangi" : "Mulai"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            toggleWorkoutOnDay(selectedScheduleDay, item)
+                          }
+                          title="Hapus dari hari ini"
+                          className="text-red-500 hover:bg-red-50 p-1.5 rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          ✕
+                        </button>
                       </div>
                     </div>
-
-                    <div className="flex items-center space-x-1 shrink-0">
-                      <button
-                        onClick={() =>
-                          handleMoveSchedule(selectedScheduleDay, idx, -1)
-                        }
-                        disabled={idx === 0}
-                        title="Geser ke atas"
-                        className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
-                      >
-                        ↑
-                      </button>
-                      <button
-                        onClick={() =>
-                          handleMoveSchedule(selectedScheduleDay, idx, 1)
-                        }
-                        disabled={
-                          idx ===
-                          (userSchedule[selectedScheduleDay] || []).length - 1
-                        }
-                        title="Geser ke bawah"
-                        className="w-7 h-7 rounded-lg bg-white border border-stone-200 text-stone-600 text-xs font-bold disabled:opacity-30 hover:bg-stone-100 cursor-pointer"
-                      >
-                        ↓
-                      </button>
-                      <button
-                        onClick={() => {
-                          setShowScheduleModal(false);
-                          handleStartWorkout(item, selectedScheduleDay);
-                        }}
-                        className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer ml-1"
-                      >
-                        Mulai
-                      </button>
-                      <button
-                        onClick={() =>
-                          toggleWorkoutOnDay(selectedScheduleDay, item)
-                        }
-                        title="Hapus dari hari ini"
-                        className="text-red-500 hover:bg-red-50 p-1.5 rounded-xl text-xs font-bold cursor-pointer"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -5317,6 +5699,7 @@ export default function Training({
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowHistoryModal(false)}
                 className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
               >
