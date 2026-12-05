@@ -118,11 +118,35 @@ const resolvePlanIdFromName = (planName) => {
   return "vip";
 };
 
+const resolvePaymentExpiryIso = (tx) => {
+  if (!tx) return null;
+  if (tx.vip_until) {
+    const parsed = new Date(tx.vip_until);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  if (tx.created_at) {
+    const created = new Date(tx.created_at);
+    const days = Math.max(1, Number(tx.duration_days) || 30);
+    const computed = new Date(
+      created.getFullYear(),
+      created.getMonth(),
+      created.getDate() + days,
+      0,
+      0,
+      0,
+      0,
+    );
+    if (!Number.isNaN(computed.getTime())) return computed.toISOString();
+  }
+  return null;
+};
+
 export default function Membership({
   userId = "",
   isVip = false,
   setIsVip,
   accountKey = "guest",
+  onActivated,
 }) {
   const membershipStorageKey = `gym_membership_${accountKey}`;
   const vipStorageKey = `gym_vip_${accountKey}`;
@@ -145,7 +169,7 @@ export default function Membership({
     }
   }, [userId]);
 
-  // Sinkronkan status VIP & deteksi otomatis paket yang dibeli user
+  // Sinkronkan status VIP & deteksi otomatis paket yang dibeli user dari profiles, gym_payments, dan user_home_states
   const syncMembershipState = useCallback(async () => {
     let validLocal = null;
     try {
@@ -173,26 +197,27 @@ export default function Membership({
       }
 
       if (activeUid) {
-        try {
-          await supabase.rpc("check_my_vip_status");
-        } catch {
-          // Abaikan jika RPC belum tersedia
-        }
-
-        const [profileRes, paymentHistoryRes] = await Promise.all([
-          supabase
-            .from("profiles")
-            .select("full_name, is_vip, vip_until, is_registered_member")
-            .eq("id", activeUid)
-            .maybeSingle(),
-          supabase
-            .from("gym_payments")
-            .select("plan_name, vip_until, created_at")
-            .eq("user_id", activeUid)
-            .in("status", ["verified", "settlement", "capture", "paid"])
-            .order("created_at", { ascending: false })
-            .limit(10),
-        ]);
+        const [profileRes, paymentHistoryRes, homeStateRes] = await Promise.all(
+          [
+            supabase
+              .from("profiles")
+              .select("full_name, is_vip, vip_until, is_registered_member")
+              .eq("id", activeUid)
+              .maybeSingle(),
+            supabase
+              .from("gym_payments")
+              .select("plan_name, duration_days, vip_until, created_at")
+              .eq("user_id", activeUid)
+              .in("status", ["verified", "settlement", "capture", "paid"])
+              .order("created_at", { ascending: false })
+              .limit(10),
+            supabase
+              .from("user_home_states")
+              .select("is_vip")
+              .eq("user_id", activeUid)
+              .maybeSingle(),
+          ],
+        );
 
         const profile = profileRes?.data;
         if (profile?.full_name) {
@@ -219,7 +244,7 @@ export default function Membership({
         const hasMonthlyRecord =
           Boolean(profile?.is_registered_member) || Boolean(latestMonthlyTx);
         const referenceExpiry =
-          latestMonthlyTx?.vip_until ||
+          resolvePaymentExpiryIso(latestMonthlyTx) ||
           (profile?.is_registered_member ? profile?.vip_until : null);
 
         let eligibleForRenewal = false;
@@ -232,52 +257,67 @@ export default function Membership({
           }
         }
 
-        if (profile?.is_registered_member && !eligibleForRenewal) {
-          await supabase
-            .from("profiles")
-            .update({ is_registered_member: false })
-            .eq("id", activeUid);
-        }
-
         setIsReturningMember(eligibleForRenewal);
 
-        if (profile) {
-          const validUntil = profile.vip_until || validLocal?.expiresAt || null;
-          const isStillActive =
-            Boolean(profile.is_vip) &&
-            (!validUntil || new Date(validUntil) > new Date());
+        const latestTxExpiry = resolvePaymentExpiryIso(latestAnyTx);
+        const isLatestTxActive =
+          Boolean(latestTxExpiry) && new Date(latestTxExpiry) > new Date();
 
-          if (isStillActive) {
-            const resolvedPlanName =
-              latestAnyTx?.plan_name ||
-              validLocal?.planName ||
-              (profile.is_registered_member ? "Member Baru" : "Member VIP");
-            const resolvedPlanId = latestAnyTx?.plan_name
-              ? resolvePlanIdFromName(latestAnyTx.plan_name)
-              : validLocal?.planId ||
-                (profile.is_registered_member ? "new_member" : "vip");
+        const validUntil =
+          profile?.vip_until ||
+          (isLatestTxActive ? latestTxExpiry : null) ||
+          validLocal?.expiresAt ||
+          null;
 
-            const syncedData = {
-              planId: resolvedPlanId,
-              planName: resolvedPlanName,
-              expiresAt: validUntil,
-              isVipActive: true,
-            };
-            setMembershipInfo(syncedData);
-            localStorage.setItem(
-              membershipStorageKey,
-              JSON.stringify(syncedData),
-            );
-            localStorage.setItem(vipStorageKey, "true");
-            if (!isVip && typeof setIsVip === "function") setIsVip(true);
-            return;
-          } else {
-            localStorage.removeItem(membershipStorageKey);
-            localStorage.setItem(vipStorageKey, "false");
-            setMembershipInfo(null);
-            if (isVip && typeof setIsVip === "function") setIsVip(false);
-            return;
+        const isProfileActive =
+          Boolean(profile?.is_vip) &&
+          (!profile?.vip_until || new Date(profile.vip_until) > new Date());
+        const isHomeVipActive =
+          Boolean(homeStateRes?.data?.is_vip) &&
+          (!profile?.vip_until || new Date(profile.vip_until) > new Date());
+
+        const isStillActive =
+          isProfileActive || isLatestTxActive || isHomeVipActive;
+
+        if (isStillActive) {
+          if (!isProfileActive) {
+            await supabase
+              .from("profiles")
+              .update({
+                is_vip: true,
+                ...(validUntil ? { vip_until: validUntil } : {}),
+              })
+              .eq("id", activeUid);
           }
+
+          const resolvedPlanName =
+            latestAnyTx?.plan_name ||
+            validLocal?.planName ||
+            (eligibleForRenewal ? "Member Baru" : "Member VIP");
+          const resolvedPlanId = latestAnyTx?.plan_name
+            ? resolvePlanIdFromName(latestAnyTx.plan_name)
+            : validLocal?.planId || (eligibleForRenewal ? "new_member" : "vip");
+
+          const syncedData = {
+            planId: resolvedPlanId,
+            planName: resolvedPlanName,
+            expiresAt: validUntil,
+            isVipActive: true,
+          };
+          setMembershipInfo(syncedData);
+          localStorage.setItem(
+            membershipStorageKey,
+            JSON.stringify(syncedData),
+          );
+          localStorage.setItem(vipStorageKey, "true");
+          if (!isVip && typeof setIsVip === "function") setIsVip(true);
+          return;
+        } else {
+          localStorage.removeItem(membershipStorageKey);
+          localStorage.setItem(vipStorageKey, "false");
+          setMembershipInfo(null);
+          if (isVip && typeof setIsVip === "function") setIsVip(false);
+          return;
         }
       }
     } catch (err) {
@@ -431,7 +471,7 @@ export default function Membership({
             planToActivate.id === "renewal" ||
             isReturningMember;
 
-          await supabase
+          const { error: profileUpdateErr } = await supabase
             .from("profiles")
             .update({
               is_vip: true,
@@ -440,6 +480,16 @@ export default function Membership({
               updated_at: now.toISOString(),
             })
             .eq("id", activeUid);
+
+          if (profileUpdateErr) {
+            await supabase
+              .from("profiles")
+              .update({
+                is_vip: true,
+                vip_until: expiredDateIso,
+              })
+              .eq("id", activeUid);
+          }
 
           const { error: payLogError } = await supabase
             .from("gym_payments")
@@ -487,6 +537,9 @@ export default function Membership({
 
           if (typeof setIsVip === "function") {
             setIsVip(true);
+          }
+          if (typeof onActivated === "function") {
+            onActivated();
           }
           window.dispatchEvent(new Event("gym_home_local_change"));
           window.dispatchEvent(new Event("gym_home_sync"));

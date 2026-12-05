@@ -100,7 +100,6 @@ export default function AttendanceHistory({
   const todayKey = getLocalDateKey(todayObj);
 
   const [attendanceLogs, setAttendanceLogs] = useState([]);
-  const [isCloudSynced, setIsCloudSynced] = useState(false);
   const [viewYear, setViewYear] = useState(todayObj.getFullYear());
   const [viewMonth, setViewMonth] = useState(todayObj.getMonth());
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
@@ -124,7 +123,6 @@ export default function AttendanceHistory({
           const mapped = data.map(mapRowToLog);
           setAttendanceLogs(mapped);
           localStorage.setItem(storageKey, JSON.stringify(mapped));
-          setIsCloudSynced(true);
           return;
         }
       }
@@ -139,7 +137,6 @@ export default function AttendanceHistory({
     } catch {
       setAttendanceLogs([]);
     }
-    setIsCloudSynced(false);
   }, [storageKey]);
 
   useEffect(() => {
@@ -232,31 +229,6 @@ export default function AttendanceHistory({
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
-      {/* SUB-NAVIGASI CEPAT ABSENSI & RIWAYAT */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveMenu && setActiveMenu("Attendance")}
-            className="px-4 py-2 rounded-full text-xs font-bold bg-white text-stone-600 hover:bg-[#E3F2ED] hover:text-[#047857] border border-stone-200/80 transition-colors cursor-pointer"
-          >
-            Absensi &amp; QR Gym
-          </button>
-          <button
-            type="button"
-            className="px-4 py-2 rounded-full text-xs font-extrabold bg-[#047857] text-white shadow-xs cursor-pointer"
-          >
-            Riwayat Hadir
-          </button>
-        </div>
-
-        {isCloudSynced && (
-          <span className="text-[10px] font-bold bg-emerald-50 text-[#047857] border border-emerald-200/80 px-3 py-1 rounded-full">
-            Tersinkron Cloud
-          </span>
-        )}
-      </div>
-
       {/* HEADER HALAMAN */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1.5">

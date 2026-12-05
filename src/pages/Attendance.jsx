@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import jsQR from "jsqr";
 import { supabase } from "../lib/supabaseClient";
 
 const INACTIVITY_LIMIT_MS = 2 * 60 * 60 * 1000; // 2 jam tanpa aktivitas -> auto check-out
@@ -23,6 +24,19 @@ const getLocalDateKey = (dateObj = new Date()) => {
   const month = String(dateObj.getMonth() + 1).padStart(2, "0");
   const day = String(dateObj.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+};
+
+const normalizeDateKey = (rawVal) => {
+  if (!rawVal) return "";
+  const str = String(rawVal).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    return str.slice(0, 10);
+  }
+  const d = new Date(str);
+  if (!Number.isNaN(d.getTime())) {
+    return getLocalDateKey(d);
+  }
+  return str;
 };
 
 const formatTimeWIB = (isoOrDate) => {
@@ -52,7 +66,7 @@ const safeParseJson = (raw, fallback) => {
   }
 };
 
-// Menghasilkan ID Member unik & konsisten per akun (tidak acak berubah saat refresh)
+// Menghasilkan ID Member unik & konsisten per akun
 const generateConsistentMemberId = (seedStr) => {
   const cleanSeed = String(seedStr || "guest")
     .trim()
@@ -82,6 +96,44 @@ const calculateDistanceMeters = (lat1, lon1, lat2, lon2) => {
   return R * c;
 };
 
+// Ambil koordinat GPS dengan fallback lokasi jaringan/Wi-Fi agar andal di laptop/PC
+const fetchCurrentPositionWithFallback = () => {
+  return new Promise((resolve, reject) => {
+    if (!("geolocation" in navigator)) {
+      resolve(null);
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        resolve({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        });
+      },
+      (err) => {
+        if (err && err.code === 1) {
+          reject(err);
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          (fallbackPos) => {
+            resolve({
+              lat: fallbackPos.coords.latitude,
+              lng: fallbackPos.coords.longitude,
+            });
+          },
+          (fallbackErr) => {
+            reject(fallbackErr);
+          },
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 },
+        );
+      },
+      { enableHighAccuracy: true, timeout: 5000, maximumAge: 60000 },
+    );
+  });
+};
+
 export default function Attendance({
   isVip = false,
   userId = "",
@@ -92,6 +144,7 @@ export default function Attendance({
   onNavigate,
 }) {
   const [authUser, setAuthUser] = useState(null);
+  const prevUidRef = useRef(null);
   const [activeMode, setActiveMode] = useState("qr"); // "qr" | "code"
   const [codeDigits, setCodeDigits] = useState("");
   const [attendanceLogs, setAttendanceLogs] = useState([]);
@@ -115,9 +168,10 @@ export default function Attendance({
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const scanIntervalRef = useRef(null);
+  const isProcessingScanRef = useRef(false);
 
   // State GPS Lokasi Gym
-  const [gpsStatus, setGpsStatus] = useState("checking"); // "checking" | "ready" | "denied" | "out_of_range"
+  const [gpsStatus, setGpsStatus] = useState("checking");
   const [userCoords, setUserCoords] = useState(null);
 
   // State Modal Kalender Hadir
@@ -206,7 +260,9 @@ export default function Attendance({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    isProcessingScanRef.current = false;
     setIsCameraActive(false);
+    setCameraError("");
   }, []);
 
   useEffect(() => {
@@ -215,6 +271,58 @@ export default function Attendance({
     };
   }, [stopQrCamera]);
 
+  // Hanya reset state ketika benar-benar berganti akun / logout (bukan saat pindah tab/window)
+  useEffect(() => {
+    const { data: listener } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        const nextUser = session?.user || null;
+        const nextUid = nextUser?.id || null;
+        setAuthUser(nextUser);
+
+        if (prevUidRef.current !== null && prevUidRef.current !== nextUid) {
+          setAttendanceLogs([]);
+          setFeedbackError("");
+          setFeedbackSuccess("");
+        }
+        prevUidRef.current = nextUid;
+      },
+    );
+    return () => {
+      listener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  // Helper update status check-out di Supabase secara aman
+  const updateCheckoutInSupabase = async (
+    filterCol,
+    filterVal,
+    nowIso,
+    reason,
+  ) => {
+    const { error } = await supabase
+      .from("gym_attendance_logs")
+      .update({
+        status: "checked_out",
+        check_out_time: nowIso,
+        checked_out_at: nowIso,
+        exit_reason: reason,
+      })
+      .eq(filterCol, filterVal)
+      .eq("status", "inside");
+
+    if (error) {
+      await supabase
+        .from("gym_attendance_logs")
+        .update({
+          status: "checked_out",
+          checked_out_at: nowIso,
+          exit_reason: reason,
+        })
+        .eq(filterCol, filterVal)
+        .eq("status", "inside");
+    }
+  };
+
   // Ambil data user Supabase & sinkronkan riwayat kehadiran
   const loadAttendanceData = useCallback(async () => {
     setIsLoadingLogs(true);
@@ -222,8 +330,9 @@ export default function Attendance({
       const {
         data: { user },
       } = await supabase.auth.getUser();
-      if (user) {
-        setAuthUser(user);
+      setAuthUser(user || null);
+      if (user?.id) {
+        prevUidRef.current = user.id;
       }
 
       const activeUid = user?.id || userId || null;
@@ -237,7 +346,10 @@ export default function Attendance({
           [],
         );
         if (Array.isArray(parsed) && parsed.length > 0) {
-          cached = parsed;
+          cached = parsed.map((item) => ({
+            ...item,
+            date: normalizeDateKey(item.date),
+          }));
           break;
         }
       }
@@ -255,9 +367,10 @@ export default function Attendance({
         if (!error && Array.isArray(rows)) {
           const normalized = rows.map((row) => ({
             id: row.id,
-            date: row.check_in_date,
-            checkedInAt: row.checked_in_at || row.created_at,
-            checkedOutAt: row.checked_out_at || null,
+            date: normalizeDateKey(row.check_in_date),
+            checkedInAt:
+              row.check_in_time || row.checked_in_at || row.created_at,
+            checkedOutAt: row.check_out_time || row.checked_out_at || null,
             status: row.status || "inside",
             exitReason: row.exit_reason || null,
             method: row.method || "QR / Kode",
@@ -281,14 +394,12 @@ export default function Attendance({
               Date.now() - lastActMs >= INACTIVITY_LIMIT_MS
             ) {
               const nowIso = new Date().toISOString();
-              await supabase
-                .from("gym_attendance_logs")
-                .update({
-                  status: "checked_out",
-                  checked_out_at: nowIso,
-                  exit_reason: "inactivity_2h",
-                })
-                .eq("id", todayActive.id);
+              await updateCheckoutInSupabase(
+                "id",
+                todayActive.id,
+                nowIso,
+                "inactivity_2h",
+              );
 
               todayActive.status = "checked_out";
               todayActive.checkedOutAt = nowIso;
@@ -296,8 +407,18 @@ export default function Attendance({
             }
           }
 
-          setAttendanceLogs(normalized);
-          writeLocalAttendance(normalized);
+          // Pertahankan data absen hari ini dari cache jika policy SELECT Supabase belum aktif
+          const cachedToday = cached.find((item) => item.date === todayStr);
+          const serverHasToday = normalized.some(
+            (item) => item.date === todayStr,
+          );
+          const finalLogs =
+            !serverHasToday && cachedToday
+              ? [cachedToday, ...normalized]
+              : normalized;
+
+          setAttendanceLogs(finalLogs);
+          writeLocalAttendance(finalLogs);
         }
       }
     } catch (err) {
@@ -305,13 +426,13 @@ export default function Attendance({
     } finally {
       setIsLoadingLogs(false);
     }
-  }, [userId, getKeyVariants, writeLocalAttendance]);
+  }, [userId, authUser?.id, getKeyVariants, writeLocalAttendance]);
 
   useEffect(() => {
     loadAttendanceData();
   }, [loadAttendanceData]);
 
-  // Dengarkan sinkronisasi dari Training.jsx (auto check-out setelah 3 alat)
+  // Dengarkan sinkronisasi dari Training.jsx & perubahan tab
   useEffect(() => {
     const handleSync = () => {
       loadAttendanceData();
@@ -326,29 +447,31 @@ export default function Attendance({
     };
   }, [loadAttendanceData]);
 
-  // Periksa status GPS perangkat
+  // Periksa status GPS perangkat saat halaman dibuka
   useEffect(() => {
-    if (!("geolocation" in navigator)) {
-      setGpsStatus("ready");
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setUserCoords({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-        });
+    let isMounted = true;
+    fetchCurrentPositionWithFallback()
+      .then((coords) => {
+        if (!isMounted) return;
+        if (coords) {
+          setUserCoords(coords);
+        }
         setGpsStatus("ready");
-      },
-      () => {
-        setGpsStatus("denied");
-      },
-      { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 },
-    );
+      })
+      .catch((err) => {
+        if (!isMounted) return;
+        setGpsStatus(err?.code === 1 ? "denied" : "unavailable");
+      });
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   const todayStr = getLocalDateKey();
-  const todayAttendance = attendanceLogs.find((item) => item.date === todayStr);
+  const todayAttendance = attendanceLogs.find(
+    (item) => normalizeDateKey(item.date) === todayStr,
+  );
   const hasCheckedInToday = Boolean(todayAttendance);
   const isInsideGymToday = todayAttendance?.status === "inside";
 
@@ -367,16 +490,12 @@ export default function Attendance({
   const monthlyPresentCount = Array.from(
     new Set(
       attendanceLogs
-        .filter(
-          (log) =>
-            typeof log.date === "string" &&
-            log.date.startsWith(currentMonthPrefix),
-        )
-        .map((log) => log.date),
+        .map((log) => normalizeDateKey(log.date))
+        .filter((d) => d.startsWith(currentMonthPrefix)),
     ),
   ).length;
 
-  // Validasi radius lokasi gedung gym (jika koordinat gym diatur di gym_settings / localStorage)
+  // Validasi radius lokasi gedung gym
   const validateGymLocation = async () => {
     try {
       let gymLat = null;
@@ -398,21 +517,49 @@ export default function Attendance({
           .limit(1)
           .maybeSingle();
 
-        if (settingsRow?.gym_lat && settingsRow?.gym_lng) {
-          gymLat = Number(settingsRow.gym_lat);
-          gymLng = Number(settingsRow.gym_lng);
+        const rawLat = settingsRow?.latitude ?? settingsRow?.gym_lat;
+        const rawLng = settingsRow?.longitude ?? settingsRow?.gym_lng;
+
+        if (rawLat && rawLng) {
+          gymLat = Number(rawLat);
+          gymLng = Number(rawLng);
           if (settingsRow.max_radius_meters) {
             maxRadiusMeters = Number(settingsRow.max_radius_meters);
           }
         }
       }
 
-      // Jika admin belum mengunci koordinat GPS spesifik, izinkan check-in
       if (!gymLat || !gymLng) {
         return { ok: true };
       }
 
-      if (!userCoords) {
+      let activeCoords = userCoords;
+      if (!activeCoords && "geolocation" in navigator) {
+        try {
+          activeCoords = await fetchCurrentPositionWithFallback();
+          if (activeCoords) {
+            setUserCoords(activeCoords);
+            setGpsStatus("ready");
+          }
+        } catch (geoErr) {
+          if (geoErr?.code === 1) {
+            setGpsStatus("denied");
+            return {
+              ok: false,
+              message:
+                "Izin lokasi di browser diblokir. Klik ikon pengaturan di sebelah kiri alamat web lalu izinkan Location, kemudian coba lagi.",
+            };
+          }
+          setGpsStatus("unavailable");
+          return {
+            ok: false,
+            message:
+              "Layanan GPS belum aktif. Aktifkan Location di pengaturan Windows/perangkat terlebih dahulu untuk absen di area gym.",
+          };
+        }
+      }
+
+      if (!activeCoords) {
         return {
           ok: false,
           message:
@@ -421,8 +568,8 @@ export default function Attendance({
       }
 
       const distance = calculateDistanceMeters(
-        userCoords.lat,
-        userCoords.lng,
+        activeCoords.lat,
+        activeCoords.lng,
         gymLat,
         gymLng,
       );
@@ -441,7 +588,53 @@ export default function Attendance({
     }
   };
 
-  // Validasi kode harian GYM-xxx terhadap database / konfigurasi admin
+  // Validasi nilai QR yang terbaca kamera
+  const validateQrPayload = async (rawQrValue) => {
+    const cleaned = String(rawQrValue || "").trim();
+    if (!cleaned) {
+      return { ok: false, message: "QR code kosong atau tidak terbaca." };
+    }
+
+    try {
+      const { data: settingRow, error: settingErr } = await supabase
+        .from("gym_settings")
+        .select("*")
+        .limit(1)
+        .maybeSingle();
+
+      if (!settingErr && settingRow) {
+        const allowedQr = [
+          settingRow.qr_scanned_text,
+          settingRow.qr_code,
+          settingRow.official_qr,
+          "GYM-OFFICIAL-CHECKIN-QR",
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toUpperCase());
+
+        if (!allowedQr.includes(cleaned.toUpperCase())) {
+          return {
+            ok: false,
+            message: `QR "${cleaned}" bukan QR resmi check-in gym.`,
+          };
+        }
+        return { ok: true };
+      }
+    } catch {
+      // Lanjut ke validasi default
+    }
+
+    if (cleaned.toUpperCase().startsWith("GYM-")) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      message: "QR code tidak dikenali sebagai QR check-in gym.",
+    };
+  };
+
+  // Validasi kode harian manual GYM-xxx
   const validateDailyCodeWithAdmin = async (fullCode) => {
     const normalizedInput = fullCode.trim().toUpperCase();
     if (!/^GYM-\d{1,8}$/.test(normalizedInput)) {
@@ -452,30 +645,6 @@ export default function Attendance({
     }
 
     try {
-      // 1. Cek tabel daily_attendance_codes jika tersedia
-      const { data: codeRows, error: codeErr } = await supabase
-        .from("daily_attendance_codes")
-        .select("*")
-        .eq("active_date", todayStr)
-        .limit(5);
-
-      if (!codeErr && Array.isArray(codeRows) && codeRows.length > 0) {
-        const matched = codeRows.some(
-          (r) =>
-            String(r.code || "")
-              .trim()
-              .toUpperCase() === normalizedInput,
-        );
-        if (!matched) {
-          return {
-            ok: false,
-            message: `Kode ${normalizedInput} tidak sesuai dengan kode harian hari ini.`,
-          };
-        }
-        return { ok: true };
-      }
-
-      // 2. Cek tabel gym_settings jika admin menyimpan daily_code di sana
       const { data: settingRow, error: settingErr } = await supabase
         .from("gym_settings")
         .select("*")
@@ -496,7 +665,6 @@ export default function Attendance({
         return { ok: true };
       }
 
-      // 3. Cek localStorage jika diatur dari panel admin lokal
       const localAdminCode =
         localStorage.getItem("gym_daily_code") ||
         localStorage.getItem("gym_admin_daily_code");
@@ -519,8 +687,11 @@ export default function Attendance({
     }
   };
 
-  // Proses utama Check-In (1x per hari)
-  const processCheckIn = async (methodLabel, rawCodeOrQr = "") => {
+  // Proses utama Check-In (1x per hari per akun)
+  const processCheckIn = async (
+    methodLabel,
+    options = { qrValue: "", dailyCode: "" },
+  ) => {
     if (hasCheckedInToday || isSubmitting) return;
 
     setFeedbackError("");
@@ -534,8 +705,16 @@ export default function Attendance({
         return;
       }
 
-      if (rawCodeOrQr) {
-        const codeCheck = await validateDailyCodeWithAdmin(rawCodeOrQr);
+      if (options.qrValue) {
+        const qrCheck = await validateQrPayload(options.qrValue);
+        if (!qrCheck.ok) {
+          setFeedbackError(qrCheck.message);
+          return;
+        }
+      }
+
+      if (options.dailyCode) {
+        const codeCheck = await validateDailyCodeWithAdmin(options.dailyCode);
         if (!codeCheck.ok) {
           setFeedbackError(codeCheck.message);
           return;
@@ -543,6 +722,9 @@ export default function Attendance({
       }
 
       const nowIso = new Date().toISOString();
+      const safeMemberName =
+        String(resolvedDisplayName || "Member").trim() || "Member";
+
       const newEntry = {
         id: Date.now(),
         date: todayStr,
@@ -564,6 +746,7 @@ export default function Attendance({
 
         if (existingToday) {
           await loadAttendanceData();
+          stopQrCamera();
           return;
         }
 
@@ -571,7 +754,9 @@ export default function Attendance({
           .from("gym_attendance_logs")
           .insert({
             user_id: resolvedUid,
+            member_name: safeMemberName,
             check_in_date: todayStr,
+            check_in_time: nowIso,
             checked_in_at: nowIso,
             status: "inside",
             method: methodLabel,
@@ -579,14 +764,31 @@ export default function Attendance({
           .select()
           .maybeSingle();
 
-        if (!insertErr && insertedRow) {
+        if (insertErr) {
+          console.error("Gagal insert absensi ke Supabase:", insertErr);
+          const detailMsg = [
+            insertErr.message,
+            insertErr.details,
+            insertErr.hint,
+          ]
+            .filter(Boolean)
+            .join(" — ");
+          setFeedbackError(
+            `Gagal menyimpan absensi ke server: ${detailMsg || "Periksa izin akses (RLS) akun Anda."}`,
+          );
+          return;
+        }
+
+        if (insertedRow) {
           newEntry.id = insertedRow.id;
         }
       }
 
       const updatedLogs = [
         newEntry,
-        ...attendanceLogs.filter((item) => item.date !== todayStr),
+        ...attendanceLogs.filter(
+          (item) => normalizeDateKey(item.date) !== todayStr,
+        ),
       ];
       setAttendanceLogs(updatedLogs);
       writeLocalAttendance(updatedLogs);
@@ -620,14 +822,15 @@ export default function Attendance({
     }
 
     const fullCode = `GYM-${cleanDigits}`;
-    await processCheckIn(`Kode Harian (${fullCode})`, fullCode);
+    await processCheckIn(`Kode Harian (${fullCode})`, { dailyCode: fullCode });
   };
 
-  // Mulai Kamera Pemindai QR
+  // Mulai Kamera Pemindai QR Otomatis (BarcodeDetector + fallback jsQR)
   const handleStartQrCamera = async () => {
     if (hasCheckedInToday) return;
     setCameraError("");
     setFeedbackError("");
+    isProcessingScanRef.current = false;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -644,28 +847,67 @@ export default function Attendance({
         }
       }, 100);
 
-      // Deteksi QR otomatis jika browser mendukung BarcodeDetector
-      if ("BarcodeDetector" in window) {
-        const detector = new window.BarcodeDetector({
-          formats: ["qr_code"],
-        });
-        scanIntervalRef.current = setInterval(async () => {
-          if (!videoRef.current || videoRef.current.readyState < 2) return;
-          try {
+      const detector =
+        "BarcodeDetector" in window
+          ? new window.BarcodeDetector({ formats: ["qr_code"] })
+          : null;
+      const canvasEl = document.createElement("canvas");
+      const canvasCtx = canvasEl.getContext("2d", {
+        willReadFrequently: true,
+      });
+
+      scanIntervalRef.current = setInterval(async () => {
+        if (
+          isProcessingScanRef.current ||
+          !videoRef.current ||
+          videoRef.current.readyState < 2
+        ) {
+          return;
+        }
+
+        try {
+          let rawValue = "";
+
+          if (detector) {
             const barcodes = await detector.detect(videoRef.current);
             if (barcodes && barcodes.length > 0) {
-              const rawValue = String(barcodes[0].rawValue || "").trim();
-              if (rawValue) {
-                stopQrCamera();
-                const extractedCode = rawValue.match(/GYM-\d+/i)?.[0] || "";
-                await processCheckIn("Kamera QR", extractedCode);
-              }
+              rawValue = String(barcodes[0].rawValue || "").trim();
             }
-          } catch {
-            // Lanjutkan pemindaian frame berikutnya
           }
-        }, 600);
-      }
+
+          if (!rawValue && canvasCtx && videoRef.current.videoWidth > 0) {
+            const vw = videoRef.current.videoWidth;
+            const vh = videoRef.current.videoHeight;
+            const maxDim = 640;
+            const scale = Math.min(1, maxDim / Math.max(vw, vh));
+            const targetW = Math.floor(vw * scale);
+            const targetH = Math.floor(vh * scale);
+
+            canvasEl.width = targetW;
+            canvasEl.height = targetH;
+            canvasCtx.drawImage(videoRef.current, 0, 0, targetW, targetH);
+
+            const imageData = canvasCtx.getImageData(0, 0, targetW, targetH);
+            const decoded = jsQR(
+              imageData.data,
+              imageData.width,
+              imageData.height,
+              { inversionAttempts: "attemptBoth" },
+            );
+            if (decoded?.data) {
+              rawValue = String(decoded.data || "").trim();
+            }
+          }
+
+          if (rawValue) {
+            isProcessingScanRef.current = true;
+            stopQrCamera();
+            await processCheckIn("Kamera QR", { qrValue: rawValue });
+          }
+        } catch {
+          // Lanjutkan pemindaian frame berikutnya
+        }
+      }, 350);
     } catch {
       setCameraError(
         "Kamera tidak dapat diakses. Izinkan akses kamera di browser atau gunakan tab Kode Harian.",
@@ -684,20 +926,25 @@ export default function Attendance({
       const nowIso = new Date().toISOString();
 
       if (resolvedUid) {
-        await supabase
-          .from("gym_attendance_logs")
-          .update({
-            status: "checked_out",
-            checked_out_at: nowIso,
-            exit_reason: "manual_checkout",
-          })
-          .eq("user_id", resolvedUid)
-          .eq("check_in_date", todayStr)
-          .eq("status", "inside");
+        if (todayAttendance.id && typeof todayAttendance.id === "number") {
+          await updateCheckoutInSupabase(
+            "id",
+            todayAttendance.id,
+            nowIso,
+            "manual_checkout",
+          );
+        } else {
+          await updateCheckoutInSupabase(
+            "user_id",
+            resolvedUid,
+            nowIso,
+            "manual_checkout",
+          );
+        }
       }
 
       const updatedLogs = attendanceLogs.map((log) =>
-        log.date === todayStr
+        normalizeDateKey(log.date) === todayStr
           ? {
               ...log,
               status: "checked_out",
@@ -730,7 +977,8 @@ export default function Attendance({
 
     const presentMap = new Map();
     attendanceLogs.forEach((log) => {
-      if (log.date) presentMap.set(log.date, log);
+      const key = normalizeDateKey(log.date);
+      if (key) presentMap.set(key, log);
     });
 
     const cells = [];
@@ -831,7 +1079,7 @@ export default function Attendance({
               </h2>
             </div>
 
-            {/* TOMBOL TAB KAMERA QR & KODE HARIAN (DIMATIKAN / DIGELAPKAN SAAT SUDAH ABSEN) */}
+            {/* TOMBOL TAB KAMERA QR & KODE HARIAN */}
             <div
               title={
                 hasCheckedInToday
@@ -955,7 +1203,7 @@ export default function Attendance({
               </p>
             </div>
           ) : activeMode === "qr" ? (
-            /* MODE 1: PEMINDAI KAMERA QR */
+            /* MODE 1: PEMINDAI KAMERA QR OTOMATIS */
             <div className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 text-center space-y-4">
               {isCameraActive ? (
                 <div className="space-y-3">
@@ -968,19 +1216,13 @@ export default function Attendance({
                     />
                     <div className="absolute inset-6 border-2 border-emerald-400/80 rounded-2xl pointer-events-none" />
                     <span className="absolute bottom-2.5 left-1/2 -translate-x-1/2 bg-black/75 text-white text-[10px] font-bold px-3 py-1 rounded-full whitespace-nowrap">
-                      Arahkan kamera ke Kartu QR Resepsionis
+                      {isSubmitting
+                        ? "Memproses check-in..."
+                        : "Arahkan kamera ke Kartu QR — otomatis terbaca"}
                     </span>
                   </div>
 
                   <div className="flex items-center justify-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => processCheckIn("Kamera QR")}
-                      className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all cursor-pointer disabled:opacity-50"
-                    >
-                      {isSubmitting ? "Memproses..." : "✓ Konfirmasi Pindai QR"}
-                    </button>
                     <button
                       type="button"
                       onClick={stopQrCamera}
@@ -1019,7 +1261,8 @@ export default function Attendance({
                     </h3>
                     <p className="text-xs text-stone-500 leading-relaxed">
                       Aktifkan kamera dan arahkan ke kode QR yang tersedia di
-                      resepsionis untuk mencatat kehadiran hari ini.
+                      resepsionis untuk mencatat kehadiran hari ini secara
+                      otomatis.
                     </p>
                   </div>
 
@@ -1029,23 +1272,13 @@ export default function Attendance({
                     </p>
                   )}
 
-                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <div className="flex items-center justify-center">
                     <button
                       type="button"
                       onClick={handleStartQrCamera}
                       className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-5 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
                     >
                       Buka Kamera Pemindai QR
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveMode("code");
-                        setFeedbackError("");
-                      }}
-                      className="bg-white hover:bg-stone-100 text-stone-700 border border-stone-200 text-xs font-bold px-4 py-3 rounded-2xl transition-all cursor-pointer"
-                    >
-                      Gunakan Kode Harian
                     </button>
                   </div>
                 </div>
@@ -1159,7 +1392,7 @@ export default function Attendance({
               </span>
               {gpsStatus === "denied" && (
                 <span className="text-[10px] font-bold text-amber-700">
-                  GPS Nonaktif
+                  GPS Diblokir
                 </span>
               )}
             </div>

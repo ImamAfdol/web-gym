@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const PROGRESS_CATEGORIES = [
@@ -19,6 +25,8 @@ const DURATION_ONLY_CATEGORIES = [
   "Non-Beban / Bodyweight",
   "Full Body / Sesi Harian",
 ];
+
+const INITIAL_VISIBLE_LOGS = 10;
 
 const getLocalDateKey = (dateObj = new Date()) => {
   const year = dateObj.getFullYear();
@@ -85,9 +93,26 @@ export default function Progress({
   const [deletingId, setDeletingId] = useState(null);
 
   const [selectedCategory, setSelectedCategory] = useState("Semua Kategori");
+  const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
   const [chartMetric, setChartMetric] = useState("weight"); // "weight" | "volume" | "duration"
   const [searchQuery, setSearchQuery] = useState("");
   const [hoveredPointIdx, setHoveredPointIdx] = useState(null);
+  const [isLogsExpanded, setIsLogsExpanded] = useState(false);
+
+  const categoryDropdownRef = useRef(null);
+
+  useEffect(() => {
+    const handleClickOutside = (event) => {
+      if (
+        categoryDropdownRef.current &&
+        !categoryDropdownRef.current.contains(event.target)
+      ) {
+        setIsCategoryDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
 
   useEffect(() => {
     if (userId) {
@@ -215,7 +240,9 @@ export default function Progress({
   // Otomatis sesuaikan metrik grafik jika kategori non-beban dipilih
   const handleSelectCategory = (cat) => {
     setSelectedCategory(cat);
+    setIsCategoryDropdownOpen(false);
     setHoveredPointIdx(null);
+    setIsLogsExpanded(false);
     if (DURATION_ONLY_CATEGORIES.includes(cat)) {
       setChartMetric("duration");
     } else if (chartMetric === "duration") {
@@ -259,31 +286,12 @@ export default function Progress({
       String(l.date || "").startsWith(currentMonthPrefix),
     ).length;
 
-    const totalVolume = logs.reduce(
-      (sum, l) => sum + (Number(l.totalVolume) || 0),
-      0,
-    );
-
-    const totalDuration = logs.reduce(
-      (sum, l) => sum + (Number(l.duration) || 0),
-      0,
-    );
-
     const uniqueDays = new Set(logs.map((l) => l.date).filter(Boolean)).size;
-
-    const weightedLogs = logs.filter((l) => Number(l.weight) > 0);
-    const topLiftLog = weightedLogs.reduce(
-      (best, curr) => (!best || curr.weight > best.weight ? curr : best),
-      null,
-    );
 
     return {
       totalSessions,
       monthSessions,
-      totalVolume,
-      totalDuration,
       uniqueDays,
-      topLiftLog,
     };
   }, [logs]);
 
@@ -300,6 +308,11 @@ export default function Progress({
       return matchesCat && matchesQuery;
     });
   }, [logs, selectedCategory, searchQuery]);
+
+  const hasMoreLogs = categoryFilteredLogs.length > INITIAL_VISIBLE_LOGS;
+  const visibleLogs = isLogsExpanded
+    ? categoryFilteredLogs
+    : categoryFilteredLogs.slice(0, INITIAL_VISIBLE_LOGS);
 
   // Titik grafik dikelompokkan per tanggal (maksimal 12 tanggal terakhir, urut kronologis)
   const chartPoints = useMemo(() => {
@@ -454,8 +467,8 @@ export default function Progress({
         </button>
       </div>
 
-      {/* 4 KARTU KPI RINGKASAN */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 2 KARTU KPI RINGKASAN */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
           <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
             TOTAL SESI TERCATAT
@@ -468,38 +481,6 @@ export default function Progress({
           </p>
           <p className="text-[11px] font-semibold text-[#047857]">
             {stats.monthSessions} sesi pada bulan ini
-          </p>
-        </div>
-
-        <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-            TOTAL VOLUME BEBAN
-          </span>
-          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
-            {stats.totalVolume.toLocaleString("id-ID")}{" "}
-            <span className="text-xs font-sans font-semibold text-stone-500">
-              kg
-            </span>
-          </p>
-          <p className="text-[11px] text-stone-500 font-medium">
-            {stats.topLiftLog
-              ? `Rekor: ${stats.topLiftLog.weight} kg (${stats.topLiftLog.exercise})`
-              : "Akumulasi beban × set × reps"}
-          </p>
-        </div>
-
-        <div className="bg-white rounded-3xl p-5 border border-stone-200/80 shadow-xs space-y-1">
-          <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-            TOTAL DURASI LATIHAN
-          </span>
-          <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
-            {stats.totalDuration.toLocaleString("id-ID")}{" "}
-            <span className="text-xs font-sans font-semibold text-stone-500">
-              mnt
-            </span>
-          </p>
-          <p className="text-[11px] text-stone-500 font-medium">
-            Setara ±{(stats.totalDuration / 60).toFixed(1)} jam latihan aktif
           </p>
         </div>
 
@@ -557,18 +538,52 @@ export default function Progress({
               ))}
             </div>
 
-            {/* DROPDOWN KATEGORI */}
-            <select
-              value={selectedCategory}
-              onChange={(e) => handleSelectCategory(e.target.value)}
-              className="bg-stone-50 border border-stone-200 rounded-2xl px-3.5 py-2 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#047857] cursor-pointer"
-            >
-              {PROGRESS_CATEGORIES.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
+            {/* CUSTOM DROPDOWN KATEGORI */}
+            <div ref={categoryDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setIsCategoryDropdownOpen((prev) => !prev)}
+                className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all cursor-pointer shrink-0 flex items-center justify-between gap-2.5 border ${
+                  selectedCategory !== "Semua Kategori"
+                    ? "bg-[#047857] text-white border-[#047857] shadow-xs"
+                    : "bg-stone-50 hover:bg-stone-100 text-stone-800 border-stone-200"
+                }`}
+              >
+                <span>{selectedCategory}</span>
+                <span
+                  className={`text-[10px] transition-transform duration-150 ${
+                    isCategoryDropdownOpen ? "rotate-180" : ""
+                  }`}
+                >
+                  ▼
+                </span>
+              </button>
+
+              {isCategoryDropdownOpen && (
+                <div className="absolute right-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-2xl shadow-xl p-1.5 space-y-1 z-30 max-h-72 overflow-y-auto">
+                  {PROGRESS_CATEGORIES.map((cat) => {
+                    const isActive = selectedCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => handleSelectCategory(cat)}
+                        className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
+                          isActive
+                            ? "bg-[#047857] text-white"
+                            : "text-stone-700 hover:bg-stone-100"
+                        }`}
+                      >
+                        <span className="text-xs font-bold">{cat}</span>
+                        {isActive && (
+                          <span className="text-xs font-bold">✓</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -744,7 +759,10 @@ export default function Progress({
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setIsLogsExpanded(false);
+            }}
             placeholder="Cari nama alat atau kategori..."
             className="w-full sm:w-64 bg-stone-50 border border-stone-200 rounded-2xl px-4 py-2 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#047857] focus:bg-white"
           />
@@ -761,88 +779,125 @@ export default function Progress({
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-stone-200/80 text-[10px] font-black text-stone-400 uppercase tracking-wider">
-                  <th className="py-3 pr-4">TANGGAL</th>
-                  <th className="py-3 px-4">ALAT / GERAKAN</th>
-                  <th className="py-3 px-4">KATEGORI</th>
-                  <th className="py-3 px-4">BEBAN / RINCIAN</th>
-                  <th className="py-3 px-4">DURASI</th>
-                  <th className="py-3 pl-4 text-right">AKSI</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100 text-xs">
-                {categoryFilteredLogs.map((item) => {
-                  const isDailySummary =
-                    item.exercise === "Sesi Latihan Harian Selesai";
-                  const hasWeight = Number(item.weight) > 0;
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-stone-200/80 text-[10px] font-black text-stone-400 uppercase tracking-wider">
+                    <th className="py-3 pr-4">TANGGAL</th>
+                    <th className="py-3 px-4">ALAT / GERAKAN</th>
+                    <th className="py-3 px-4">KATEGORI</th>
+                    <th className="py-3 px-4">BEBAN / RINCIAN</th>
+                    <th className="py-3 px-4">DURASI</th>
+                    <th className="py-3 pl-4 text-right">AKSI</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100 text-xs">
+                  {visibleLogs.map((item) => {
+                    const isDailySummary =
+                      item.exercise === "Sesi Latihan Harian Selesai";
+                    const hasWeight = Number(item.weight) > 0;
 
-                  return (
-                    <tr
-                      key={item.id}
-                      className="hover:bg-stone-50/80 transition-colors"
-                    >
-                      <td className="py-3.5 pr-4 font-semibold text-stone-700 whitespace-nowrap">
-                        {formatFullIndoDate(item.date)}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span className="font-bold text-stone-900 block">
-                          {item.exercise}
-                        </span>
-                        {isDailySummary && (
-                          <span className="text-[10px] font-bold text-[#047857]">
-                            Konfirmasi Sesi Harian
+                    return (
+                      <tr
+                        key={item.id}
+                        className="hover:bg-stone-50/80 transition-colors"
+                      >
+                        <td className="py-3.5 pr-4 font-semibold text-stone-700 whitespace-nowrap">
+                          {formatFullIndoDate(item.date)}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span className="font-bold text-stone-900 block">
+                            {item.exercise}
                           </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        <span className="bg-[#E3F2ED] text-[#047857] text-[10px] font-bold px-2.5 py-1 rounded-full">
-                          {item.category}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        {hasWeight ? (
-                          <div>
-                            <span className="font-extrabold text-stone-900">
-                              {item.weight} kg
+                          {isDailySummary && (
+                            <span className="text-[10px] font-bold text-[#047857]">
+                              Konfirmasi Sesi Harian
                             </span>
-                            <span className="text-stone-500 ml-1.5">
-                              ({item.sets} set × {item.reps} reps ·{" "}
-                              {item.totalVolume.toLocaleString("id-ID")} kg)
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-stone-500 font-medium">
-                            {isDailySummary
-                              ? "Sesi harian selesai"
-                              : item.category === "Kardio"
-                                ? "Sesi Kardio"
-                                : `${item.sets} ronde / mandiri`}
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <span className="bg-[#E3F2ED] text-[#047857] text-[10px] font-bold px-2.5 py-1 rounded-full">
+                            {item.category}
                           </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 font-bold text-stone-700 whitespace-nowrap">
-                        {item.duration} mnt
-                      </td>
-                      <td className="py-3.5 pl-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          disabled={deletingId === item.id}
-                          onClick={() => handleDeleteLog(item.id)}
-                          title="Hapus catatan ini"
-                          className="text-red-500 hover:bg-red-50 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40"
-                        >
-                          {deletingId === item.id ? "..." : "Hapus"}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          {hasWeight ? (
+                            <div>
+                              <span className="font-extrabold text-stone-900">
+                                {item.weight} kg
+                              </span>
+                              <span className="text-stone-500 ml-1.5">
+                                ({item.sets} set × {item.reps} reps ·{" "}
+                                {item.totalVolume.toLocaleString("id-ID")} kg)
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-stone-500 font-medium">
+                              {isDailySummary
+                                ? "Sesi harian selesai"
+                                : item.category === "Kardio"
+                                  ? "Sesi Kardio"
+                                  : `${item.sets} ronde / mandiri`}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 font-bold text-stone-700 whitespace-nowrap">
+                          {item.duration} mnt
+                        </td>
+                        <td className="py-3.5 pl-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={deletingId === item.id}
+                            onClick={() => handleDeleteLog(item.id)}
+                            title="Hapus catatan ini"
+                            className="text-red-500 hover:bg-red-50 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-40"
+                          >
+                            {deletingId === item.id ? "..." : "Hapus"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {hasMoreLogs && (
+              <div className="border-t border-stone-100 pt-4 flex flex-col sm:flex-row items-center justify-between gap-3">
+                <span className="text-[11px] font-medium text-stone-400">
+                  Menampilkan {visibleLogs.length} dari{" "}
+                  {categoryFilteredLogs.length} sesi tercatat
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setIsLogsExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-2 bg-stone-50 hover:bg-[#E3F2ED] text-stone-700 hover:text-[#047857] border border-stone-200/90 hover:border-emerald-200 px-4 py-2 rounded-2xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <span>
+                    {isLogsExpanded
+                      ? "Tampilkan lebih sedikit (10 terbaru)"
+                      : `Tampilkan semua (${categoryFilteredLogs.length - INITIAL_VISIBLE_LOGS} lainnya)`}
+                  </span>
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 20 20"
+                    fill="currentColor"
+                    className={`w-4 h-4 transition-transform duration-200 ${
+                      isLogsExpanded ? "rotate-180" : ""
+                    }`}
+                  >
+                    <path
+                      fillRule="evenodd"
+                      d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

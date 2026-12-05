@@ -469,8 +469,14 @@ export default function Training({
   const dayIdxNow = new Date().getDay();
   const todayShortKey = SHORT_DAYS_MAP[dayIdxNow];
   const todayIndonesianDay =
-    dayIdxNow >= 1 && dayIdxNow <= 6 ? DAYS_OF_WEEK[dayIdxNow - 1] : null;
+    dayIdxNow >= 1 && dayIndexCheck(dayIdxNow)
+      ? DAYS_OF_WEEK[dayIdxNow - 1]
+      : null;
   const isRestDay = todayShortKey === "Min";
+
+  function dayIndexCheck(idx) {
+    return idx >= 1 && idx <= 6;
+  }
 
   const [authUserId, setAuthUserId] = useState(userId || null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
@@ -526,6 +532,20 @@ export default function Training({
   const [favorites, setFavorites] = useState({});
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
+
+  // Status Absensi Hari Ini (tombol Selesaikan Latihan Hari Ini mati sebelum absensi, hidup setelah absensi)
+  const [hasCheckedInToday, setHasCheckedInToday] = useState(() => {
+    const todayStr = getLocalDateKey();
+    const initialKey = (userId || accountKey || "guest").toLowerCase();
+    const cachedAtt = safeParseJson(
+      localStorage.getItem(`gym_attendance_${initialKey}`),
+      [],
+    );
+    return (
+      Array.isArray(cachedAtt) &&
+      cachedAtt.some((item) => item.date === todayStr)
+    );
+  });
 
   // Status Selesaikan Latihan Hari Ini (terkunci per tanggal YYYY-MM-DD, terhubung ke Home & Attendance)
   const [isTodayCompleted, setIsTodayCompleted] = useState(() => {
@@ -658,6 +678,61 @@ export default function Training({
   // State Riwayat & Jadwal Latihan
   const [workoutHistory, setWorkoutHistory] = useState([]);
   const [userSchedule, setUserSchedule] = useState(createEmptySchedule);
+
+  const checkLocalAttendanceToday = useCallback(
+    (explicitUid = null) => {
+      const todayStr = getLocalDateKey();
+      return getKeyVariants(explicitUid).some((k) => {
+        const cachedAtt = safeParseJson(
+          localStorage.getItem(`gym_attendance_${k}`),
+          [],
+        );
+        return (
+          Array.isArray(cachedAtt) &&
+          cachedAtt.some((item) => item.date === todayStr)
+        );
+      });
+    },
+    [getKeyVariants],
+  );
+
+  const verifyCheckedInToday = useCallback(async () => {
+    const todayStr = getLocalDateKey();
+
+    if (checkLocalAttendanceToday()) {
+      return true;
+    }
+
+    let activeUid = authUserId || userId;
+    if (!activeUid) {
+      try {
+        const { data } = await supabase.auth.getUser();
+        activeUid = data?.user?.id || null;
+      } catch {
+        activeUid = null;
+      }
+    }
+
+    if (activeUid) {
+      try {
+        const { data: todayRow } = await supabase
+          .from("gym_attendance_logs")
+          .select("id")
+          .eq("user_id", activeUid)
+          .eq("check_in_date", todayStr)
+          .limit(1)
+          .maybeSingle();
+
+        if (todayRow) {
+          return true;
+        }
+      } catch {
+        // Abaikan jika gagal koneksi
+      }
+    }
+
+    return false;
+  }, [checkLocalAttendanceToday, authUserId, userId]);
 
   const isWorkoutCompletedToday = useCallback(
     (item) => {
@@ -1323,6 +1398,13 @@ export default function Training({
         localStorage.getItem(`gym_week_streak_${keyToRead}`),
         {},
       );
+      const cachedAtt = safeParseJson(
+        localStorage.getItem(`gym_attendance_${keyToRead}`),
+        [],
+      );
+      const checkedInLocal =
+        Array.isArray(cachedAtt) &&
+        cachedAtt.some((item) => item.date === todayStr);
 
       const todayCountInHistory = Array.isArray(history)
         ? history.filter((item) => item.isoDate === todayStr).length
@@ -1340,6 +1422,7 @@ export default function Training({
       setCustomWorkouts(Array.isArray(custom) ? custom : []);
       setUserSchedule(schedule);
       setWorkoutHistory(Array.isArray(history) ? history : []);
+      setHasCheckedInToday(checkedInLocal);
       setIsTodayCompleted(isLockedDoneToday);
 
       return { fav, custom, schedule, history, streak };
@@ -1369,6 +1452,7 @@ export default function Training({
   const latestLoadHelpersRef = useRef({
     todayShortKey,
     isRestDay,
+    checkLocalAttendanceToday,
     applyLocalTrainingCache,
     restoreActiveSessionForKey,
     resetTransientUiState,
@@ -1380,6 +1464,7 @@ export default function Training({
     latestLoadHelpersRef.current = {
       todayShortKey,
       isRestDay,
+      checkLocalAttendanceToday,
       applyLocalTrainingCache,
       restoreActiveSessionForKey,
       resetTransientUiState,
@@ -1401,6 +1486,7 @@ export default function Training({
       const {
         todayShortKey: curTodayShortKey,
         isRestDay: curIsRestDay,
+        checkLocalAttendanceToday: curCheckLocalAtt,
         applyLocalTrainingCache: curApplyCache,
         restoreActiveSessionForKey: curRestoreSession,
         writeSharedLocalJson: curWriteLocal,
@@ -1427,25 +1513,37 @@ export default function Training({
 
       setIsSyncingCloud(true);
       try {
-        const [trainingRes, homeRes, todayProgressRes] = await Promise.all([
-          supabase
-            .from("user_training_data")
-            .select("*")
-            .eq("user_id", uid)
-            .maybeSingle(),
-          supabase
-            .from("user_home_states")
-            .select("workout_dates, week_streak")
-            .eq("user_id", uid)
-            .maybeSingle(),
-          supabase
-            .from("workout_progress_logs")
-            .select("id, exercise")
-            .eq("user_id", uid)
-            .eq("workout_date", todayStr),
-        ]);
+        const [trainingRes, homeRes, todayProgressRes, attendanceRes] =
+          await Promise.all([
+            supabase
+              .from("user_training_data")
+              .select("*")
+              .eq("user_id", uid)
+              .maybeSingle(),
+            supabase
+              .from("user_home_states")
+              .select("workout_dates, week_streak")
+              .eq("user_id", uid)
+              .maybeSingle(),
+            supabase
+              .from("workout_progress_logs")
+              .select("id, exercise")
+              .eq("user_id", uid)
+              .eq("workout_date", todayStr),
+            supabase
+              .from("gym_attendance_logs")
+              .select("id, check_in_at, checked_out_at, status")
+              .eq("user_id", uid)
+              .eq("check_in_date", todayStr)
+              .limit(1)
+              .maybeSingle(),
+          ]);
 
         if (!isMounted) return;
+
+        const hasCloudCheckInToday = Boolean(attendanceRes?.data?.id);
+        const hasLocalCheckInToday = curCheckLocalAtt(uid);
+        setHasCheckedInToday(hasCloudCheckInToday || hasLocalCheckInToday);
 
         const data = trainingRes.data;
         const homeData = homeRes.data;
@@ -1600,6 +1698,7 @@ export default function Training({
         setCustomWorkouts([]);
         setUserSchedule(createEmptySchedule());
         setWorkoutHistory([]);
+        setHasCheckedInToday(false);
         setIsTodayCompleted(false);
         return;
       }
@@ -1620,6 +1719,14 @@ export default function Training({
 
   useEffect(() => {
     const syncTodayStatus = () => {
+      if (checkLocalAttendanceToday()) {
+        setHasCheckedInToday(true);
+      } else {
+        verifyCheckedInToday().then((isChecked) => {
+          setHasCheckedInToday(Boolean(isChecked));
+        });
+      }
+
       if (isRestDay) {
         setIsTodayCompleted(false);
         return;
@@ -1659,13 +1766,21 @@ export default function Training({
     };
     window.addEventListener("storage", syncTodayStatus);
     window.addEventListener("gym_home_sync", syncTodayStatus);
+    window.addEventListener("gym_attendance_updated", syncTodayStatus);
     window.addEventListener("focus", syncTodayStatus);
     return () => {
       window.removeEventListener("storage", syncTodayStatus);
       window.removeEventListener("gym_home_sync", syncTodayStatus);
+      window.removeEventListener("gym_attendance_updated", syncTodayStatus);
       window.removeEventListener("focus", syncTodayStatus);
     };
-  }, [getKeyVariants, todayShortKey, isRestDay]);
+  }, [
+    getKeyVariants,
+    todayShortKey,
+    isRestDay,
+    checkLocalAttendanceToday,
+    verifyCheckedInToday,
+  ]);
 
   useEffect(() => {
     if (isRestDay) return;
@@ -1692,7 +1807,7 @@ export default function Training({
   ]);
 
   const handleConfirmToggleCompleteToday = async () => {
-    if (isRestDay || isUpdatingTodayStatus) return;
+    if (isRestDay || !hasCheckedInToday || isUpdatingTodayStatus) return;
     setIsUpdatingTodayStatus(true);
     try {
       const nextStatus = !isTodayCompleted;
@@ -1886,53 +2001,6 @@ export default function Training({
 
   const canCompleteSet = isSessionRunning;
 
-  const verifyCheckedInToday = useCallback(async () => {
-    const todayStr = getLocalDateKey();
-
-    for (const k of getKeyVariants()) {
-      const cachedAtt = safeParseJson(
-        localStorage.getItem(`gym_attendance_${k}`),
-        [],
-      );
-      if (
-        Array.isArray(cachedAtt) &&
-        cachedAtt.some((item) => item.date === todayStr)
-      ) {
-        return true;
-      }
-    }
-
-    let activeUid = authUserId || userId;
-    if (!activeUid) {
-      try {
-        const { data } = await supabase.auth.getUser();
-        activeUid = data?.user?.id || null;
-      } catch {
-        activeUid = null;
-      }
-    }
-
-    if (activeUid) {
-      try {
-        const { data: todayRow } = await supabase
-          .from("gym_attendance_logs")
-          .select("id")
-          .eq("user_id", activeUid)
-          .eq("check_in_date", todayStr)
-          .limit(1)
-          .maybeSingle();
-
-        if (todayRow) {
-          return true;
-        }
-      } catch {
-        // Abaikan jika gagal koneksi
-      }
-    }
-
-    return false;
-  }, [getKeyVariants, authUserId, userId]);
-
   const handleStartWorkout = async (
     workout,
     fromScheduleDay = null,
@@ -1947,6 +2015,7 @@ export default function Training({
     try {
       if (!options.skipCheckInVerification) {
         const hasCheckedIn = await verifyCheckedInToday();
+        setHasCheckedInToday(Boolean(hasCheckedIn));
         if (!hasCheckedIn) {
           sessionStorage.setItem(
             "gym_checkin_required_notice",
@@ -4742,11 +4811,20 @@ export default function Training({
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            disabled={isRestDay || isUpdatingTodayStatus}
-            onClick={() => !isRestDay && setShowCompleteTodayModal(true)}
-            className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center space-x-2 border ${
+            disabled={isRestDay || !hasCheckedInToday || isUpdatingTodayStatus}
+            onClick={() =>
+              !isRestDay && hasCheckedInToday && setShowCompleteTodayModal(true)
+            }
+            title={
               isRestDay
-                ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed"
+                ? "Hari Minggu adalah hari istirahat"
+                : !hasCheckedInToday
+                  ? "Lakukan absensi terlebih dahulu untuk mengaktifkan tombol ini"
+                  : ""
+            }
+            className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center space-x-2 border ${
+              isRestDay || !hasCheckedInToday
+                ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed opacity-75"
                 : isTodayCompleted
                   ? "bg-emerald-50 text-[#0e4d35] border-emerald-300 hover:bg-emerald-100 cursor-pointer shadow-2xs"
                   : "bg-[#0e4d35] hover:bg-[#093624] text-white border-[#0e4d35] cursor-pointer shadow-xs"
@@ -4755,9 +4833,11 @@ export default function Training({
             <span>
               {isRestDay
                 ? "Hari Istirahat (Minggu)"
-                : isTodayCompleted
-                  ? "✓ Latihan Hari Ini Selesai"
-                  : "Selesaikan Latihan Hari Ini"}
+                : !hasCheckedInToday
+                  ? "Selesaikan Latihan Hari Ini"
+                  : isTodayCompleted
+                    ? "✓ Latihan Hari Ini Selesai"
+                    : "Selesaikan Latihan Hari Ini"}
             </span>
           </button>
 
@@ -5016,7 +5096,7 @@ export default function Training({
       </div>
 
       {/* MODAL KONFIRMASI SELESAIKAN LATIHAN HARI INI */}
-      {showCompleteTodayModal && (
+      {showCompleteTodayModal && hasCheckedInToday && !isRestDay && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150">
             <div className="flex items-start justify-between gap-3">

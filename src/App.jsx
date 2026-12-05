@@ -83,6 +83,80 @@ const readCachedNutrition = (key) => {
   }
 };
 
+// Menentukan status VIP aktif dari gabungan tabel `profiles`, `gym_payments`, dan `user_home_states`
+const resolveActiveMembershipFromSources = ({
+  profileRow,
+  latestPaidTx,
+  homeRow,
+}) => {
+  const now = new Date();
+
+  const profileUntil = profileRow?.vip_until || null;
+  const isProfileNotExpired = !profileUntil || new Date(profileUntil) > now;
+  const profileVipActive = Boolean(profileRow?.is_vip) && isProfileNotExpired;
+
+  let txVipActive = false;
+  let txExpiryIso = null;
+  if (latestPaidTx) {
+    if (latestPaidTx.vip_until) {
+      const expiryDate = new Date(latestPaidTx.vip_until);
+      if (!Number.isNaN(expiryDate.getTime()) && expiryDate > now) {
+        txVipActive = true;
+        txExpiryIso = expiryDate.toISOString();
+      }
+    } else if (latestPaidTx.created_at) {
+      const created = new Date(latestPaidTx.created_at);
+      const days = Math.max(1, Number(latestPaidTx.duration_days) || 30);
+      const computedExpiry = new Date(
+        created.getFullYear(),
+        created.getMonth(),
+        created.getDate() + days,
+        0,
+        0,
+        0,
+        0,
+      );
+      if (computedExpiry > now) {
+        txVipActive = true;
+        txExpiryIso = computedExpiry.toISOString();
+      }
+    }
+  }
+
+  const homeVipActive =
+    Boolean(homeRow?.is_vip) && (!profileUntil || new Date(profileUntil) > now);
+
+  if (profileVipActive) {
+    return {
+      isVip: true,
+      vipUntil: profileUntil || txExpiryIso || null,
+      needsProfileRepair: false,
+    };
+  }
+
+  if (txVipActive) {
+    return {
+      isVip: true,
+      vipUntil: txExpiryIso,
+      needsProfileRepair: true,
+    };
+  }
+
+  if (homeVipActive) {
+    return {
+      isVip: true,
+      vipUntil: profileUntil || null,
+      needsProfileRepair: true,
+    };
+  }
+
+  return {
+    isVip: false,
+    vipUntil: null,
+    needsProfileRepair: false,
+  };
+};
+
 const MORE_MENU_ITEMS = [
   {
     id: "Attendance",
@@ -147,7 +221,7 @@ export default function App() {
 
   const [activeMenu, setActiveMenu] = useState(() => {
     const savedMenu = sessionStorage.getItem("gym_active_menu");
-    return VALID_MENUS.includes(savedMenu) ? savedMenu : "Membership";
+    return VALID_MENUS.includes(savedMenu) ? savedMenu : "Home";
   });
 
   useEffect(() => {
@@ -447,34 +521,51 @@ export default function App() {
   const refreshMembershipStatus = useCallback(async () => {
     if (!user.id || isAdmin) return;
     try {
-      try {
-        await supabase.rpc("check_my_vip_status");
-      } catch {
-        // Abaikan jika RPC belum tersedia
+      const [adminProfileRes, latestPayRes, homeRes] = await Promise.all([
+        supabase
+          .from("profiles")
+          .select("is_vip, vip_until")
+          .eq("id", user.id)
+          .maybeSingle(),
+        supabase
+          .from("gym_payments")
+          .select("plan_name, duration_days, vip_until, created_at")
+          .eq("user_id", user.id)
+          .in("status", ["verified", "settlement", "capture", "paid"])
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from("user_home_states")
+          .select("is_vip")
+          .eq("user_id", user.id)
+          .maybeSingle(),
+      ]);
+
+      const resolved = resolveActiveMembershipFromSources({
+        profileRow: adminProfileRes?.data,
+        latestPaidTx: latestPayRes?.data,
+        homeRow: homeRes?.data,
+      });
+
+      if (resolved.needsProfileRepair && resolved.isVip) {
+        await supabase
+          .from("profiles")
+          .update({
+            is_vip: true,
+            ...(resolved.vipUntil ? { vip_until: resolved.vipUntil } : {}),
+          })
+          .eq("id", user.id);
       }
 
-      const { data: adminProfileRes } = await supabase
-        .from("profiles")
-        .select("is_vip, vip_until")
-        .eq("id", user.id)
-        .maybeSingle();
-
-      if (adminProfileRes) {
-        const rawUntil = adminProfileRes.vip_until || null;
-        const isStillBeforeExpiry =
-          !rawUntil || new Date(rawUntil) > new Date();
-        const serverVip =
-          Boolean(adminProfileRes.is_vip) && isStillBeforeExpiry;
-
-        localStorage.setItem(
-          `gym_vip_${accountKey}`,
-          serverVip ? "true" : "false",
-        );
-        setIsVip(serverVip);
-        setVipUntil(serverVip ? rawUntil : null);
-        if (serverVip) {
-          setMembershipLockBanner("");
-        }
+      localStorage.setItem(
+        `gym_vip_${accountKey}`,
+        resolved.isVip ? "true" : "false",
+      );
+      setIsVip(resolved.isVip);
+      setVipUntil(resolved.isVip ? resolved.vipUntil : null);
+      if (resolved.isVip) {
+        setMembershipLockBanner("");
       }
     } catch (err) {
       console.error("Gagal menyegarkan status membership:", err);
@@ -522,14 +613,8 @@ export default function App() {
 
       if (user.id) {
         try {
-          try {
-            await supabase.rpc("check_my_vip_status");
-          } catch {
-            // Lanjutkan membaca tabel profiles
-          }
-
           const todayStr = getTodayDateString();
-          const [profileRes, logsRes, homeRes, adminProfileRes] =
+          const [profileRes, logsRes, homeRes, adminProfileRes, latestPayRes] =
             await Promise.all([
               supabase
                 .from("user_nutrition_profiles")
@@ -551,6 +636,14 @@ export default function App() {
                 .from("profiles")
                 .select("is_vip, vip_until")
                 .eq("id", user.id)
+                .maybeSingle(),
+              supabase
+                .from("gym_payments")
+                .select("plan_name, duration_days, vip_until, created_at")
+                .eq("user_id", user.id)
+                .in("status", ["verified", "settlement", "capture", "paid"])
+                .order("created_at", { ascending: false })
+                .limit(1)
                 .maybeSingle(),
             ]);
 
@@ -606,24 +699,35 @@ export default function App() {
             });
           }
 
-          const rawUntil = adminProfileRes?.data?.vip_until || null;
-          const isStillBeforeExpiry =
-            !rawUntil || new Date(rawUntil) > new Date();
-          const serverVip =
-            typeof adminProfileRes?.data?.is_vip === "boolean"
-              ? adminProfileRes.data.is_vip && isStillBeforeExpiry
-              : Boolean(homeRes?.data?.is_vip);
+          const resolvedMembership = resolveActiveMembershipFromSources({
+            profileRow: adminProfileRes?.data,
+            latestPaidTx: latestPayRes?.data,
+            homeRow: homeRes?.data,
+          });
+
+          if (
+            resolvedMembership.needsProfileRepair &&
+            resolvedMembership.isVip
+          ) {
+            await supabase
+              .from("profiles")
+              .update({
+                is_vip: true,
+                ...(resolvedMembership.vipUntil
+                  ? { vip_until: resolvedMembership.vipUntil }
+                  : {}),
+              })
+              .eq("id", user.id);
+          }
+
+          const serverVip = resolvedMembership.isVip;
 
           localStorage.setItem(
             `gym_vip_${accountKey}`,
             serverVip ? "true" : "false",
           );
           setIsVip(serverVip);
-          setVipUntil(serverVip ? rawUntil : null);
-
-          if (!serverVip) {
-            setActiveMenu("Membership");
-          }
+          setVipUntil(serverVip ? resolvedMembership.vipUntil : null);
 
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
@@ -709,7 +813,7 @@ export default function App() {
     };
   }, [user.id, accountKey, isAdmin, pushHomeStateToCloud]);
 
-  // Kunci otomatis ke menu Membership jika akun belum memiliki paket aktif
+  // Kunci otomatis ke menu Membership jika akun belum memiliki paket aktif setelah verifikasi cloud selesai
   useEffect(() => {
     if (
       currentView === "app" &&
@@ -876,7 +980,7 @@ export default function App() {
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
     setIsAdmin(false);
-    setActiveMenu("Membership");
+    setActiveMenu("Home");
     setCurrentView("landing");
   };
 
@@ -962,12 +1066,14 @@ export default function App() {
     if (isMembershipLocked) {
       return (
         <Membership
+          userId={user.id}
           isVip={isVip}
           setIsVip={setIsVip}
           accountKey={accountKey}
           onActivated={() => {
             setIsVip(true);
             setMembershipLockBanner("");
+            setActiveMenu("Home");
             refreshMembershipStatus();
           }}
         />
@@ -979,6 +1085,7 @@ export default function App() {
         return (
           <Home
             isVip={isVip}
+            userId={user.id}
             userName={user.fullName}
             accountKey={accountKey}
             nutritionData={nutritionData}
@@ -1050,6 +1157,7 @@ export default function App() {
       case "Membership":
         return (
           <Membership
+            userId={user.id}
             isVip={isVip}
             setIsVip={setIsVip}
             accountKey={accountKey}
@@ -1068,6 +1176,7 @@ export default function App() {
         return (
           <Home
             isVip={isVip}
+            userId={user.id}
             userName={user.fullName}
             accountKey={accountKey}
             nutritionData={nutritionData}
