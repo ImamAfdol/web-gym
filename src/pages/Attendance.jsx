@@ -3,21 +3,6 @@ import jsQR from "jsqr";
 import { supabase } from "../lib/supabaseClient";
 
 const INACTIVITY_LIMIT_MS = 2 * 60 * 60 * 1000; // 2 jam tanpa aktivitas -> auto check-out
-const MONTH_NAMES_ID = [
-  "Januari",
-  "Februari",
-  "Maret",
-  "April",
-  "Mei",
-  "Juni",
-  "Juli",
-  "Agustus",
-  "September",
-  "Oktober",
-  "November",
-  "Desember",
-];
-const CALENDAR_DAYS_HEADER = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 
 const getLocalDateKey = (dateObj = new Date()) => {
   const year = dateObj.getFullYear();
@@ -142,6 +127,7 @@ export default function Attendance({
   userEmail = "",
   setActiveMenu,
   onNavigate,
+  onRestrictedClick,
 }) {
   const [authUser, setAuthUser] = useState(null);
   const prevUidRef = useRef(null);
@@ -173,10 +159,6 @@ export default function Attendance({
   // State GPS Lokasi Gym
   const [gpsStatus, setGpsStatus] = useState("checking");
   const [userCoords, setUserCoords] = useState(null);
-
-  // State Modal Kalender Hadir
-  const [showCalendarModal, setShowCalendarModal] = useState(false);
-  const [calendarMonth, setCalendarMonth] = useState(() => new Date());
 
   // Identitas akun aktif
   const resolvedUid = authUser?.id || userId || null;
@@ -247,6 +229,34 @@ export default function Attendance({
     );
   };
 
+  // Navigasi langsung ke Menu Membership VIP
+  const handleGoToMembership = () => {
+    if (typeof setActiveMenu === "function") {
+      setActiveMenu("Membership");
+    } else if (typeof onNavigate === "function") {
+      onNavigate("Membership");
+    } else if (typeof onRestrictedClick === "function") {
+      onRestrictedClick();
+    }
+    window.dispatchEvent(
+      new CustomEvent("gym_navigate", { detail: { menu: "Membership" } }),
+    );
+  };
+
+  // Navigasi ke Halaman Riwayat Hadir (AttendanceHistory)
+  const handleGoToAttendanceHistory = () => {
+    if (typeof setActiveMenu === "function") {
+      setActiveMenu("AttendanceHistory");
+    } else if (typeof onNavigate === "function") {
+      onNavigate("AttendanceHistory");
+    }
+    window.dispatchEvent(
+      new CustomEvent("gym_navigate", {
+        detail: { menu: "AttendanceHistory" },
+      }),
+    );
+  };
+
   // Hentikan kamera QR secara aman
   const stopQrCamera = useCallback(() => {
     if (scanIntervalRef.current) {
@@ -271,7 +281,14 @@ export default function Attendance({
     };
   }, [stopQrCamera]);
 
-  // Hanya reset state ketika benar-benar berganti akun / logout (bukan saat pindah tab/window)
+  // Matikan kamera jika status VIP berubah menjadi non-VIP
+  useEffect(() => {
+    if (!isVip && isCameraActive) {
+      stopQrCamera();
+    }
+  }, [isVip, isCameraActive, stopQrCamera]);
+
+  // Hanya reset state ketika benar-benar berganti akun / logout
   useEffect(() => {
     const { data: listener } = supabase.auth.onAuthStateChange(
       (_event, session) => {
@@ -293,35 +310,33 @@ export default function Attendance({
   }, []);
 
   // Helper update status check-out di Supabase secara aman
-  const updateCheckoutInSupabase = async (
-    filterCol,
-    filterVal,
-    nowIso,
-    reason,
-  ) => {
-    const { error } = await supabase
-      .from("gym_attendance_logs")
-      .update({
-        status: "checked_out",
-        check_out_time: nowIso,
-        checked_out_at: nowIso,
-        exit_reason: reason,
-      })
-      .eq(filterCol, filterVal)
-      .eq("status", "inside");
-
-    if (error) {
-      await supabase
+  const updateCheckoutInSupabase = useCallback(
+    async (filterCol, filterVal, nowIso, reason) => {
+      const { error } = await supabase
         .from("gym_attendance_logs")
         .update({
           status: "checked_out",
+          check_out_time: nowIso,
           checked_out_at: nowIso,
           exit_reason: reason,
         })
         .eq(filterCol, filterVal)
         .eq("status", "inside");
-    }
-  };
+
+      if (error) {
+        await supabase
+          .from("gym_attendance_logs")
+          .update({
+            status: "checked_out",
+            checked_out_at: nowIso,
+            exit_reason: reason,
+          })
+          .eq(filterCol, filterVal)
+          .eq("status", "inside");
+      }
+    },
+    [],
+  );
 
   // Ambil data user Supabase & sinkronkan riwayat kehadiran
   const loadAttendanceData = useCallback(async () => {
@@ -426,7 +441,7 @@ export default function Attendance({
     } finally {
       setIsLoadingLogs(false);
     }
-  }, [userId, authUser?.id, getKeyVariants, writeLocalAttendance]);
+  }, [userId, getKeyVariants, writeLocalAttendance, updateCheckoutInSupabase]);
 
   useEffect(() => {
     loadAttendanceData();
@@ -440,10 +455,12 @@ export default function Attendance({
     window.addEventListener("storage", handleSync);
     window.addEventListener("gym_workout_completed", handleSync);
     window.addEventListener("gym_home_sync", handleSync);
+    window.addEventListener("gym_attendance_updated", handleSync);
     return () => {
       window.removeEventListener("storage", handleSync);
       window.removeEventListener("gym_workout_completed", handleSync);
       window.removeEventListener("gym_home_sync", handleSync);
+      window.removeEventListener("gym_attendance_updated", handleSync);
     };
   }, [loadAttendanceData]);
 
@@ -474,6 +491,74 @@ export default function Attendance({
   );
   const hasCheckedInToday = Boolean(todayAttendance);
   const isInsideGymToday = todayAttendance?.status === "inside";
+
+  // Pengecekan berkala tiap 1 menit untuk auto check-out bila diam 2 jam
+  useEffect(() => {
+    if (!isInsideGymToday || !todayAttendance) return undefined;
+
+    const timer = setInterval(async () => {
+      const keyPrimary = resolvedUid ? resolvedUid.toLowerCase() : storageKey;
+      const lastActRaw =
+        localStorage.getItem(`gym_last_activity_${keyPrimary}`) ||
+        todayAttendance.checkedInAt;
+      const lastActMs = Number(lastActRaw)
+        ? Number(lastActRaw)
+        : new Date(lastActRaw).getTime();
+
+      if (
+        !Number.isNaN(lastActMs) &&
+        Date.now() - lastActMs >= INACTIVITY_LIMIT_MS
+      ) {
+        const nowIso = new Date().toISOString();
+        if (resolvedUid) {
+          if (todayAttendance.id && typeof todayAttendance.id === "number") {
+            await updateCheckoutInSupabase(
+              "id",
+              todayAttendance.id,
+              nowIso,
+              "inactivity_2h",
+            );
+          } else {
+            await updateCheckoutInSupabase(
+              "user_id",
+              resolvedUid,
+              nowIso,
+              "inactivity_2h",
+            );
+          }
+        }
+
+        setAttendanceLogs((prev) => {
+          const next = prev.map((log) =>
+            normalizeDateKey(log.date) === todayStr
+              ? {
+                  ...log,
+                  status: "checked_out",
+                  checkedOutAt: nowIso,
+                  exitReason: "inactivity_2h",
+                }
+              : log,
+          );
+          writeLocalAttendance(next);
+          return next;
+        });
+
+        window.dispatchEvent(new Event("storage"));
+        window.dispatchEvent(new Event("gym_attendance_updated"));
+        window.dispatchEvent(new Event("gym_home_sync"));
+      }
+    }, 60 * 1000);
+
+    return () => clearInterval(timer);
+  }, [
+    isInsideGymToday,
+    todayAttendance,
+    resolvedUid,
+    storageKey,
+    todayStr,
+    updateCheckoutInSupabase,
+    writeLocalAttendance,
+  ]);
 
   // Matikan kamera otomatis begitu status berubah menjadi sudah absen hari ini
   useEffect(() => {
@@ -687,11 +772,15 @@ export default function Attendance({
     }
   };
 
-  // Proses utama Check-In (1x per hari per akun)
+  // Proses utama Check-In (1x per hari per akun VIP)
   const processCheckIn = async (
     methodLabel,
     options = { qrValue: "", dailyCode: "" },
   ) => {
+    if (!isVip) {
+      handleGoToMembership();
+      return;
+    }
     if (hasCheckedInToday || isSubmitting) return;
 
     setFeedbackError("");
@@ -802,6 +891,8 @@ export default function Attendance({
       setRedirectNotice("");
       setFeedbackSuccess("Check-in berhasil! Selamat berlatih di area gym.");
       window.dispatchEvent(new Event("storage"));
+      window.dispatchEvent(new Event("gym_attendance_updated"));
+      window.dispatchEvent(new Event("gym_home_sync"));
     } catch (err) {
       console.error("Gagal memproses check-in:", err);
       setFeedbackError("Terjadi kendala saat mencatat kehadiran. Coba lagi.");
@@ -813,6 +904,10 @@ export default function Attendance({
   // Submit Kode Harian (awalan GYM- tetap + angka dari user)
   const handleDailyCodeSubmit = async (e) => {
     e.preventDefault();
+    if (!isVip) {
+      handleGoToMembership();
+      return;
+    }
     if (hasCheckedInToday || isSubmitting) return;
 
     const cleanDigits = codeDigits.replace(/\D/g, "");
@@ -827,6 +922,10 @@ export default function Attendance({
 
   // Mulai Kamera Pemindai QR Otomatis (BarcodeDetector + fallback jsQR)
   const handleStartQrCamera = async () => {
+    if (!isVip) {
+      handleGoToMembership();
+      return;
+    }
     if (hasCheckedInToday) return;
     setCameraError("");
     setFeedbackError("");
@@ -960,6 +1059,8 @@ export default function Attendance({
         `Check-out berhasil dicatat pada pukul ${formatTimeWIB(nowIso)}.`,
       );
       window.dispatchEvent(new Event("storage"));
+      window.dispatchEvent(new Event("gym_attendance_updated"));
+      window.dispatchEvent(new Event("gym_home_sync"));
     } catch (err) {
       console.error("Gagal check-out manual:", err);
       setFeedbackError("Gagal mencatat check-out. Silakan coba lagi.");
@@ -968,63 +1069,7 @@ export default function Attendance({
     }
   };
 
-  // Pembantu render Kalender Hadir Bulanan
-  const renderMonthlyCalendarDays = () => {
-    const year = calendarMonth.getFullYear();
-    const month = calendarMonth.getMonth();
-    const firstDayIndex = new Date(year, month, 1).getDay();
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-
-    const presentMap = new Map();
-    attendanceLogs.forEach((log) => {
-      const key = normalizeDateKey(log.date);
-      if (key) presentMap.set(key, log);
-    });
-
-    const cells = [];
-    for (let i = 0; i < firstDayIndex; i += 1) {
-      cells.push(<div key={`empty-${i}`} className="h-10" />);
-    }
-
-    for (let day = 1; day <= daysInMonth; day += 1) {
-      const dateKey = `${year}-${String(month + 1).padStart(2, "0")}-${String(
-        day,
-      ).padStart(2, "0")}`;
-      const logForDay = presentMap.get(dateKey);
-      const isTodayCell = dateKey === todayStr;
-
-      cells.push(
-        <div
-          key={dateKey}
-          title={
-            logForDay
-              ? `Hadir • Masuk ${formatTimeWIB(logForDay.checkedInAt)}${
-                  logForDay.checkedOutAt
-                    ? ` • Keluar ${formatTimeWIB(logForDay.checkedOutAt)}`
-                    : ""
-                }`
-              : dateKey
-          }
-          className={`h-10 rounded-xl flex flex-col items-center justify-center text-xs font-bold border transition-all ${
-            logForDay
-              ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-2xs"
-              : isTodayCell
-                ? "bg-emerald-50 text-[#0e4d35] border-emerald-400"
-                : "bg-stone-50/70 text-stone-600 border-stone-200/70"
-          }`}
-        >
-          <span>{day}</span>
-          {logForDay && (
-            <span className="text-[8px] leading-none text-emerald-200 mt-0.5">
-              ✓
-            </span>
-          )}
-        </div>,
-      );
-    }
-
-    return cells;
-  };
+  const isScannerLocked = !isVip || hasCheckedInToday;
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
@@ -1067,7 +1112,7 @@ export default function Attendance({
 
       {/* GRID KONTEN UTAMA */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* KOLOM KIRI: PEMINDAI QR / KODE HARIAN ATAU STATUS SUDAH HADIR */}
+        {/* KOLOM KIRI: PEMINDAI QR / KODE HARIAN ATAU KUNCI VIP / STATUS HADIR */}
         <div className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
@@ -1082,26 +1127,28 @@ export default function Attendance({
             {/* TOMBOL TAB KAMERA QR & KODE HARIAN */}
             <div
               title={
-                hasCheckedInToday
-                  ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
-                  : "Pilih metode absen"
+                !isVip
+                  ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
+                  : hasCheckedInToday
+                    ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
+                    : "Pilih metode absen"
               }
               className={`inline-flex items-center p-1 rounded-2xl border transition-all self-start sm:self-auto ${
-                hasCheckedInToday
+                isScannerLocked
                   ? "bg-stone-200/80 border-stone-300/80 opacity-45 cursor-not-allowed select-none"
                   : "bg-stone-100 border-stone-200/80"
               }`}
             >
               <button
                 type="button"
-                disabled={hasCheckedInToday}
+                disabled={isScannerLocked}
                 onClick={() => {
-                  if (hasCheckedInToday) return;
+                  if (isScannerLocked) return;
                   setActiveMode("qr");
                   setFeedbackError("");
                 }}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  hasCheckedInToday
+                  isScannerLocked
                     ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
                     : activeMode === "qr"
                       ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
@@ -1113,15 +1160,15 @@ export default function Attendance({
 
               <button
                 type="button"
-                disabled={hasCheckedInToday}
+                disabled={isScannerLocked}
                 onClick={() => {
-                  if (hasCheckedInToday) return;
+                  if (isScannerLocked) return;
                   stopQrCamera();
                   setActiveMode("code");
                   setFeedbackError("");
                 }}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  hasCheckedInToday
+                  isScannerLocked
                     ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
                     : activeMode === "code"
                       ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
@@ -1146,8 +1193,52 @@ export default function Attendance({
             </div>
           )}
 
-          {/* KONTEN AREA UTAMA: SUDAH ABSEN VS BELUM ABSEN */}
-          {hasCheckedInToday ? (
+          {/* KONTEN AREA UTAMA: KUNCI VIP VS SUDAH ABSEN VS PEMINDAI */}
+          {!isVip ? (
+            /* MODE TERKUNCI UNTUK AKUN GRATIS */
+            <div className="bg-[#F7F5EE] border border-amber-200/80 rounded-3xl p-6 sm:p-8 text-center space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center mx-auto shadow-2xs">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="w-7 h-7"
+                >
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+              </div>
+
+              <div className="space-y-1.5 max-w-md mx-auto">
+                <span className="text-[10px] font-black text-amber-800 uppercase tracking-widest block">
+                  KHUSUS MEMBER VIP
+                </span>
+                <h3 className="text-xl sm:text-2xl font-serif font-bold text-stone-900">
+                  Absensi QR &amp; Kode Harian Terkunci
+                </h3>
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Fitur check-in area gym menggunakan pemindai kartu QR meja
+                  resepsionis maupun kode harian hanya tersedia bagi anggota
+                  Membership VIP aktif.
+                </p>
+              </div>
+
+              <div className="pt-1 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleGoToMembership}
+                  className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-6 py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer"
+                >
+                  Upgrade ke Membership VIP →
+                </button>
+              </div>
+            </div>
+          ) : hasCheckedInToday ? (
+            /* SUDAH ABSEN HARI INI */
             <div className="bg-[#EBF5F0] border border-emerald-900/10 rounded-3xl p-6 sm:p-8 text-center space-y-4">
               <div className="w-16 h-16 rounded-full bg-[#0e4d35] text-white flex items-center justify-center text-3xl mx-auto shadow-sm">
                 ✓
@@ -1203,7 +1294,7 @@ export default function Attendance({
               </p>
             </div>
           ) : activeMode === "qr" ? (
-            /* MODE 1: PEMINDAI KAMERA QR OTOMATIS */
+            /* MODE 1: PEMINDAI KAMERA QR OTOMATIS (VIP) */
             <div className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 text-center space-y-4">
               {isCameraActive ? (
                 <div className="space-y-3">
@@ -1285,7 +1376,7 @@ export default function Attendance({
               )}
             </div>
           ) : (
-            /* MODE 2: INPUT KODE HARIAN DENGAN AWALAN TETAP GYM- */
+            /* MODE 2: INPUT KODE HARIAN DENGAN AWALAN TETAP GYM- (VIP) */
             <form
               onSubmit={handleDailyCodeSubmit}
               className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 space-y-4"
@@ -1349,8 +1440,14 @@ export default function Attendance({
               <span className="text-[10px] font-black text-stone-500 uppercase tracking-widest">
                 STATUS HARI INI
               </span>
-              <span className="bg-amber-100 text-amber-900 text-[10px] font-extrabold px-3 py-1 rounded-full uppercase tracking-wider">
-                {isVip ? "MEMBER VIP" : "MEMBER AKTIF"}
+              <span
+                className={`text-[10px] font-extrabold px-3 py-1 rounded-full uppercase tracking-wider ${
+                  isVip
+                    ? "bg-amber-100 text-amber-900"
+                    : "bg-stone-100 text-stone-600"
+                }`}
+              >
+                {isVip ? "MEMBER VIP" : "AKUN GRATIS"}
               </span>
             </div>
 
@@ -1377,7 +1474,7 @@ export default function Attendance({
               </div>
             </div>
 
-            <div className="text-xs text-stone-600 font-medium flex items-center justify-between">
+            <div className="text-xs text-stone-600 font-medium flex items-center justify-between gap-2">
               <span>
                 {hasCheckedInToday ? (
                   <>
@@ -1386,12 +1483,14 @@ export default function Attendance({
                       Pukul {formatTimeWIB(todayAttendance.checkedInAt)}
                     </strong>
                   </>
+                ) : !isVip ? (
+                  "Upgrade ke Membership VIP untuk mulai check-in di area gym."
                 ) : (
                   "Silakan scan QR atau masukkan kode harian saat tiba."
                 )}
               </span>
               {gpsStatus === "denied" && (
-                <span className="text-[10px] font-bold text-amber-700">
+                <span className="text-[10px] font-bold text-amber-700 shrink-0">
                   GPS Diblokir
                 </span>
               )}
@@ -1415,7 +1514,9 @@ export default function Attendance({
                   1
                 </span>
                 <span>
-                  Pastikan berada di{" "}
+                  Pastikan status{" "}
+                  <strong className="text-stone-800">Membership VIP</strong>{" "}
+                  aktif dan kamu berada di{" "}
                   <strong className="text-stone-800">lokasi gedung gym</strong>{" "}
                   dengan layanan GPS aktif.
                 </span>
@@ -1446,7 +1547,7 @@ export default function Attendance({
             </ol>
           </div>
 
-          {/* KARTU 3: KEHADIRAN BULAN INI */}
+          {/* KARTU 3: KEHADIRAN BULAN INI -> LANGSUNG KE HALAMAN RIWAYAT HADIR */}
           <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex items-center justify-between gap-3">
             <div>
               <span className="text-[10px] font-black text-stone-400 uppercase tracking-widest block">
@@ -1464,107 +1565,14 @@ export default function Attendance({
 
             <button
               type="button"
-              onClick={() => {
-                setCalendarMonth(new Date());
-                setShowCalendarModal(true);
-              }}
-              className="bg-stone-50 hover:bg-stone-100 border border-stone-200 text-stone-800 text-xs font-bold px-4 py-2.5 rounded-2xl transition-all cursor-pointer"
+              onClick={handleGoToAttendanceHistory}
+              className="bg-stone-50 hover:bg-[#E6F0EC] border border-stone-200 hover:border-emerald-300 text-stone-800 hover:text-[#0e4d35] text-xs font-bold px-4 py-2.5 rounded-2xl transition-all cursor-pointer"
             >
-              Kalender Hadir →
+              Riwayat Hadir →
             </button>
           </div>
         </div>
       </div>
-
-      {/* MODAL KALENDER KEHADIRAN BULANAN */}
-      {showCalendarModal && (
-        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-              <div>
-                <span className="text-[10px] font-black text-[#0e4d35] uppercase tracking-widest block">
-                  REKAP ABSENSI
-                </span>
-                <h3 className="text-xl font-serif font-bold text-stone-900">
-                  Kalender Kehadiran
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCalendarModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 font-bold text-xs flex items-center justify-center cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() =>
-                  setCalendarMonth(
-                    new Date(
-                      calendarMonth.getFullYear(),
-                      calendarMonth.getMonth() - 1,
-                      1,
-                    ),
-                  )
-                }
-                className="px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-xs font-bold text-stone-700 cursor-pointer"
-              >
-                ‹ Sebelumnya
-              </button>
-              <span className="text-sm font-serif font-bold text-stone-900">
-                {MONTH_NAMES_ID[calendarMonth.getMonth()]}{" "}
-                {calendarMonth.getFullYear()}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setCalendarMonth(
-                    new Date(
-                      calendarMonth.getFullYear(),
-                      calendarMonth.getMonth() + 1,
-                      1,
-                    ),
-                  )
-                }
-                className="px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-xs font-bold text-stone-700 cursor-pointer"
-              >
-                Berikutnya ›
-              </button>
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5 text-center">
-              {CALENDAR_DAYS_HEADER.map((d) => (
-                <span
-                  key={d}
-                  className="text-[10px] font-bold text-stone-400 uppercase py-1"
-                >
-                  {d}
-                </span>
-              ))}
-              {renderMonthlyCalendarDays()}
-            </div>
-
-            <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-500">
-              <span>
-                Total hadir bulan ini:{" "}
-                <strong className="text-stone-900">
-                  {monthlyPresentCount} hari
-                </strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowCalendarModal(false)}
-                className="bg-[#0e4d35] text-white font-bold px-4 py-2 rounded-xl cursor-pointer"
-              >
-                Tutup
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

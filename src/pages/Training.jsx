@@ -841,6 +841,9 @@ export default function Training({
 
   const restoreActiveSessionForKey = useCallback(
     (keyToRead) => {
+      if (!isVip) {
+        return;
+      }
       if (!keyToRead || hasRestoredSessionForKeyRef.current === keyToRead) {
         return;
       }
@@ -954,7 +957,7 @@ export default function Training({
       setCustomCardioIntensity(saved.customCardioIntensity || "sedang");
       setOtherRounds(Number(saved.otherRounds) || 0);
     },
-    [accountKey],
+    [accountKey, isVip],
   );
 
   useEffect(() => {
@@ -1082,6 +1085,16 @@ export default function Training({
             "Gagal sinkronisasi data Training ke Supabase:",
             error.message,
           );
+        }
+
+        if (overrideFields.user_schedule !== undefined) {
+          await supabase
+            .from("user_home_states")
+            .update({
+              user_schedule: overrideFields.user_schedule,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("user_id", targetUserId);
         }
       } catch (err) {
         console.error("Gagal sinkronisasi data Training ke Supabase:", err);
@@ -1807,6 +1820,10 @@ export default function Training({
   ]);
 
   const handleConfirmToggleCompleteToday = async () => {
+    if (!isVip) {
+      if (onRestrictedClick) onRestrictedClick();
+      return;
+    }
     if (isRestDay || !hasCheckedInToday || isUpdatingTodayStatus) return;
     setIsUpdatingTodayStatus(true);
     try {
@@ -2007,6 +2024,10 @@ export default function Training({
     options = {},
   ) => {
     if (!workout) return;
+    if (!isVip) {
+      if (onRestrictedClick) onRestrictedClick();
+      return;
+    }
     if (!options.skipCheckInVerification && startingWorkoutId === workout.id) {
       return;
     }
@@ -2146,8 +2167,6 @@ export default function Training({
       duration: meta.duration,
       sets: meta.sets,
       target: customTarget.trim() || getDefaultTargetByCategory(customCategory),
-      level: "Semua Level",
-      isPremium: false,
       isCustom: true,
     };
 
@@ -2656,27 +2675,30 @@ export default function Training({
         reps: Math.max(1, Number(s.reps) || 1),
       }));
       const completedSets = normalizedSets.filter((s) => s.completed);
-      const activePool =
-        completedSets.length > 0 ? completedSets : normalizedSets;
 
-      const totalVolume = activePool.reduce(
+      const totalVolume = completedSets.reduce(
         (sum, s) => sum + s.weight * s.reps,
         0,
       );
 
-      const topSet = activePool.reduce(
+      const referencePool =
+        completedSets.length > 0 ? completedSets : normalizedSets;
+
+      const topSet = referencePool.reduce(
         (best, curr) =>
           curr.weight > best.weight ||
           (curr.weight === best.weight && curr.reps > best.reps)
             ? curr
             : best,
-        activePool[0] || { weight: 40, reps: 12 },
+        referencePool[0] || { weight: 0, reps: 1 },
       );
 
       durationMinutes = Math.max(1, Math.round(finalSessionSec / 60));
-      progressWeight = Number(topSet.weight) || 0;
-      progressSets = activePool.length;
-      progressReps = Math.max(1, Number(topSet.reps) || 1);
+      progressWeight =
+        completedSets.length > 0 ? Number(topSet.weight) || 0 : 0;
+      progressSets = completedSets.length;
+      progressReps =
+        completedSets.length > 0 ? Math.max(1, Number(topSet.reps) || 1) : 0;
       progressVolume = totalVolume;
 
       recordData = {
@@ -2769,17 +2791,26 @@ export default function Training({
 
     try {
       if (activeUid) {
-        await supabase.from("workout_progress_logs").insert({
-          user_id: activeUid,
-          workout_date: isoDate,
-          category: progressCategory,
-          exercise: selectedWorkout.title,
-          weight: progressWeight,
-          sets: progressSets,
-          reps: progressReps,
-          total_volume: progressVolume,
-          duration_minutes: durationMinutes,
-        });
+        const { error: insertProgressError } = await supabase
+          .from("workout_progress_logs")
+          .insert({
+            user_id: activeUid,
+            workout_date: isoDate,
+            category: progressCategory,
+            exercise: selectedWorkout.title,
+            weight: progressWeight,
+            sets: progressSets,
+            reps: progressReps,
+            total_volume: progressVolume,
+            duration_minutes: durationMinutes,
+          });
+
+        if (insertProgressError) {
+          console.error(
+            "Gagal menyimpan ke workout_progress_logs:",
+            insertProgressError.message,
+          );
+        }
 
         const { count } = await supabase
           .from("workout_progress_logs")
@@ -2917,7 +2948,6 @@ export default function Training({
       setIsSavingAndAdvancing(false);
     }
   };
-
   // DATA SELURUH 20 ALAT GYM BAWAAN
   const workoutList = [
     {
@@ -2927,8 +2957,6 @@ export default function Training({
       duration: "20 - 40 menit",
       sets: "Kardio & Endurance",
       target: "Jantung & otot kaki",
-      level: "Pemula",
-      isPremium: false,
       image: "/Treadmill.jpg",
       videoUrl: "/videos/treadmill.mp4",
       steps: [
@@ -2950,8 +2978,6 @@ export default function Training({
       duration: "15 - 30 menit",
       sets: "HIIT / Lari Statis",
       target: "Paha & pembakaran kalori",
-      level: "Pemula",
-      isPremium: false,
       image: "/Sepeda Statis.jpg",
       videoUrl: "/videos/sepeda-statis.mp4",
       steps: [
@@ -2971,8 +2997,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 10 - 12 reps",
       target: "Dada atas & bahu depan",
-      level: "Menengah",
-      isPremium: false,
       image: "/Iso-Lateral Chess Press Machine.jpg",
       videoUrl: "/videos/incline-chest-press-machine.mp4",
       steps: [
@@ -2992,8 +3016,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 10 - 12 reps",
       target: "Dada atas",
-      level: "Menengah",
-      isPremium: false,
       image: "/Incline Bench Press Rack.jpg",
       videoUrl: "/videos/incline-bench-press.mp4",
       steps: [
@@ -3015,8 +3037,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 8 - 12 reps",
       target: "Dada tengah (middle chest)",
-      level: "Pemula",
-      isPremium: false,
       image: "/Flat Bench Press Rack.jpg",
       videoUrl: "/videos/flat-bench-press.mp4",
       steps: [
@@ -3037,8 +3057,6 @@ export default function Training({
       duration: "12 menit",
       sets: "3 set × 12 reps",
       target: "Dada bawah & otot perut",
-      level: "Menengah",
-      isPremium: false,
       image: "/Decline Bench.jpg",
       videoUrl: "/videos/decline-bench.mp4",
       steps: [
@@ -3058,8 +3076,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 12 reps",
       target: "Dada & triceps",
-      level: "Pemula",
-      isPremium: false,
       image: "/Seated Chest Press Machine.jpg",
       videoUrl: "/videos/seated-chest-press.mp4",
       steps: [
@@ -3078,8 +3094,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 12 reps",
       target: "Punggung (latissimus dorsi)",
-      level: "Pemula",
-      isPremium: false,
       image: "/Latpull Down.jpg",
       videoUrl: "/videos/lat-pulldown.mp4",
       steps: [
@@ -3099,8 +3113,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 12 reps",
       target: "Punggung tengah & lats",
-      level: "Menengah",
-      isPremium: false,
       image: "/Plate-Loaded Chest-Supported Row Machine.jpg",
       videoUrl: "/videos/chest-supported-row.mp4",
       steps: [
@@ -3119,8 +3131,6 @@ export default function Training({
       duration: "20 menit",
       sets: "4 set × 15 reps",
       target: "Dada flyes, triceps & biceps",
-      level: "Menengah",
-      isPremium: false,
       image: "/Cable Crossover.jpg",
       videoUrl: "/videos/cable-crossover.mp4",
       steps: [
@@ -3139,8 +3149,6 @@ export default function Training({
       duration: "15 menit",
       sets: "3 set × 12 reps",
       target: "Isolasi kabel punggung & bahu",
-      level: "Pemula",
-      isPremium: false,
       image: "/Single Cable Station.jpg",
       videoUrl: "/videos/single-cable.mp4",
       steps: [
@@ -3159,8 +3167,6 @@ export default function Training({
       duration: "30 menit",
       sets: "Bebas variasi",
       target: "Lengan, bahu & free weights",
-      level: "Mahir",
-      isPremium: false,
       image: "/Dumbbell Set.jpg",
       videoUrl: "/videos/dumbbell-set.mp4",
       steps: [
@@ -3179,8 +3185,6 @@ export default function Training({
       duration: "20 menit",
       sets: "4 set × 10 - 12 reps",
       target: "Paha depan, hamstrings & bokong",
-      level: "Menengah",
-      isPremium: false,
       image: "/Leg Press Machine.jpg",
       videoUrl: "/videos/leg-press.mp4",
       steps: [
@@ -3200,8 +3204,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 10 reps",
       target: "Quadriceps & glutes",
-      level: "Mahir",
-      isPremium: true,
       image: "/Plate-Loaded Hack Squat Machine.jpg",
       videoUrl: "/videos/hack-squat.mp4",
       steps: [
@@ -3220,8 +3222,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 12 reps",
       target: "Bokong (glutes) & hamstrings",
-      level: "Menengah",
-      isPremium: false,
       image: "/Plate-Loaded Hip Thrust Machine.jpg",
       videoUrl: "/videos/hip-thrust.mp4",
       steps: [
@@ -3240,8 +3240,6 @@ export default function Training({
       duration: "15 menit",
       sets: "4 set × 15 reps",
       target: "Isolasi paha depan & belakang",
-      level: "Pemula",
-      isPremium: false,
       image: "/Leg Curl Machine.jpg",
       videoUrl: "/videos/leg-extension.mp4",
       steps: [
@@ -3260,8 +3258,6 @@ export default function Training({
       duration: "12 menit",
       sets: "4 set × 12 reps",
       target: "Paha belakang (hamstrings)",
-      level: "Pemula",
-      isPremium: false,
       image: "/Lying Leg Curl Machine.jpg",
       videoUrl: "/videos/lying-leg-curl.mp4",
       steps: [
@@ -3279,8 +3275,6 @@ export default function Training({
       duration: "12 menit",
       sets: "3 set × 15 reps",
       target: "Paha luar & paha dalam",
-      level: "Pemula",
-      isPremium: false,
       image: "/Seated Hip Abductor & Adductor Machine.jpg",
       videoUrl: "/videos/hip-abductor.mp4",
       steps: [
@@ -3299,8 +3293,6 @@ export default function Training({
       duration: "25 menit",
       sets: "5 set × 5 - 8 reps",
       target: "Barbell squats & full body",
-      level: "Mahir",
-      isPremium: true,
       image: "/Squat Rack.jpg",
       videoUrl: "/videos/squat-rack.mp4",
       steps: [
@@ -3319,8 +3311,6 @@ export default function Training({
       duration: "10 menit",
       sets: "3 set × 1 menit",
       target: "Perut samping (obliques)",
-      level: "Pemula",
-      isPremium: false,
       image: "/Standing Waist Twister.jpg",
       videoUrl: "/videos/waist-twister.mp4",
       steps: [
@@ -3526,11 +3516,11 @@ export default function Training({
             <span className="bg-[#E6F0EC] text-[#0e4d35] text-xs font-bold px-3 py-1 rounded-full">
               {selectedWorkout.duration}
             </span>
-            <span className="bg-[#E6F0EC] text-[#0e4d35] text-xs font-bold px-3 py-1 rounded-full">
-              {selectedWorkout.isCustom
-                ? `Mode: ${selectedWorkout.sessionBadge || "Kustom"}`
-                : selectedWorkout.level}
-            </span>
+            {selectedWorkout.isCustom && (
+              <span className="bg-[#E6F0EC] text-[#0e4d35] text-xs font-bold px-3 py-1 rounded-full">
+                Mode: {selectedWorkout.sessionBadge || "Kustom"}
+              </span>
+            )}
           </div>
         </div>
 
@@ -4788,10 +4778,19 @@ export default function Training({
 
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center flex-wrap gap-2">
             <span className="text-[10px] font-black text-emerald-700 uppercase tracking-widest">
               KATALOG LATIHAN
             </span>
+            {!isVip && (
+              <button
+                type="button"
+                onClick={() => onRestrictedClick && onRestrictedClick()}
+                className="inline-flex items-center gap-1 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300/90 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full transition-all shadow-2xs cursor-pointer"
+              >
+                <span>Upgrade VIP</span>
+              </button>
+            )}
             {isSyncingCloud && (
               <span className="text-[10px] font-bold text-stone-400">
                 • Menyinkronkan...
@@ -4803,41 +4802,57 @@ export default function Training({
             gym.
           </h1>
           <p className="text-xs text-stone-500 max-w-lg">
-            Semua panduan alat dan latihan tersedia gratis untuk mendukung
-            progres kebugaranmu.
+            {isVip
+              ? "Susun jadwal latihan mingguanmu, mulai sesi latihan terpandu, dan catat progres harian secara otomatis."
+              : "Catat jadwal latihan harianmu secara gratis. Upgrade ke VIP untuk memulai sesi latihan interaktif & mencatat progres."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            disabled={isRestDay || !hasCheckedInToday || isUpdatingTodayStatus}
-            onClick={() =>
-              !isRestDay && hasCheckedInToday && setShowCompleteTodayModal(true)
+            disabled={
+              isVip &&
+              (isRestDay || !hasCheckedInToday || isUpdatingTodayStatus)
             }
+            onClick={() => {
+              if (!isVip) {
+                if (onRestrictedClick) onRestrictedClick();
+                return;
+              }
+              if (!isRestDay && hasCheckedInToday) {
+                setShowCompleteTodayModal(true);
+              }
+            }}
             title={
-              isRestDay
-                ? "Hari Minggu adalah hari istirahat"
-                : !hasCheckedInToday
-                  ? "Lakukan absensi terlebih dahulu untuk mengaktifkan tombol ini"
-                  : ""
+              !isVip
+                ? "Fitur khusus Member VIP"
+                : isRestDay
+                  ? "Hari Minggu adalah hari istirahat"
+                  : !hasCheckedInToday
+                    ? "Lakukan absensi terlebih dahulu untuk mengaktifkan tombol ini"
+                    : ""
             }
             className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center space-x-2 border ${
-              isRestDay || !hasCheckedInToday
-                ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed opacity-75"
-                : isTodayCompleted
-                  ? "bg-emerald-50 text-[#0e4d35] border-emerald-300 hover:bg-emerald-100 cursor-pointer shadow-2xs"
-                  : "bg-[#0e4d35] hover:bg-[#093624] text-white border-[#0e4d35] cursor-pointer shadow-xs"
+              !isVip
+                ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300/80 cursor-pointer shadow-2xs"
+                : isRestDay || !hasCheckedInToday
+                  ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed opacity-75"
+                  : isTodayCompleted
+                    ? "bg-emerald-50 text-[#0e4d35] border-emerald-300 hover:bg-emerald-100 cursor-pointer shadow-2xs"
+                    : "bg-[#0e4d35] hover:bg-[#093624] text-white border-[#0e4d35] cursor-pointer shadow-xs"
             }`}
           >
             <span>
-              {isRestDay
-                ? "Hari Istirahat (Minggu)"
-                : !hasCheckedInToday
-                  ? "Selesaikan Latihan Hari Ini"
-                  : isTodayCompleted
-                    ? "✓ Latihan Hari Ini Selesai"
-                    : "Selesaikan Latihan Hari Ini"}
+              {!isVip
+                ? "Selesaikan Latihan Hari Ini (VIP)"
+                : isRestDay
+                  ? "Hari Istirahat (Minggu)"
+                  : !hasCheckedInToday
+                    ? "Selesaikan Latihan Hari Ini"
+                    : isTodayCompleted
+                      ? "✓ Latihan Hari Ini Selesai"
+                      : "Selesaikan Latihan Hari Ini"}
             </span>
           </button>
 
@@ -4901,7 +4916,7 @@ export default function Training({
             </button>
 
             {isTypeDropdownOpen && (
-              <div className="absolute left-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-2xl shadow-xl p-1.5 space-y-1 z-30">
+              <div className="absolute left-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-2xl shadow-xl p-1.5 space-y-1 z-30 overscroll-contain">
                 {TYPE_FILTER_OPTIONS.map((opt) => {
                   const isActive = selectedTypeFilter === opt.id;
                   return (
@@ -4912,10 +4927,10 @@ export default function Training({
                         setSelectedTypeFilter(opt.id);
                         setIsTypeDropdownOpen(false);
                       }}
-                      className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
+                      className={`group w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between transition-colors cursor-pointer ${
                         isActive
                           ? "bg-[#0e4d35] text-white"
-                          : "text-stone-700 hover:bg-stone-100"
+                          : "text-stone-700 hover:bg-[#E6F0EC] hover:text-[#0e4d35]"
                       }`}
                     >
                       <div>
@@ -4924,7 +4939,9 @@ export default function Training({
                         </span>
                         <span
                           className={`text-[10px] block ${
-                            isActive ? "text-emerald-100" : "text-stone-400"
+                            isActive
+                              ? "text-emerald-100"
+                              : "text-stone-400 group-hover:text-[#0e4d35]/80"
                           }`}
                         >
                           {opt.sub}
@@ -4937,7 +4954,6 @@ export default function Training({
               </div>
             )}
           </div>
-
           <button
             type="button"
             onClick={openCustomExerciseModal}
@@ -5037,10 +5053,6 @@ export default function Training({
                         </span>
                       </button>
                     </div>
-
-                    <span className="absolute bottom-3 left-3 bg-stone-900/75 backdrop-blur-xs text-white text-[10px] font-bold px-2.5 py-1 rounded-lg">
-                      {item.level}
-                    </span>
                   </div>
                 )}
 
@@ -5083,11 +5095,19 @@ export default function Training({
 
                 <button
                   type="button"
-                  disabled={isStartingThis}
+                  disabled={isVip && isStartingThis}
                   onClick={() => handleStartWorkout(item)}
-                  className="flex-1 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer shadow-2xs bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white"
+                  className={`flex-1 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer shadow-2xs ${
+                    isVip
+                      ? "bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-60 text-white"
+                      : "bg-stone-100 hover:bg-amber-50 text-stone-700 hover:text-amber-900 border border-stone-200 hover:border-amber-300"
+                  }`}
                 >
-                  {isStartingThis ? "Memeriksa..." : "Mulai ➔"}
+                  {!isVip
+                    ? "Mulai (VIP)"
+                    : isStartingThis
+                      ? "Memeriksa..."
+                      : "Mulai ➔"}
                 </button>
               </div>
             </div>
@@ -5096,7 +5116,7 @@ export default function Training({
       </div>
 
       {/* MODAL KONFIRMASI SELESAIKAN LATIHAN HARI INI */}
-      {showCompleteTodayModal && hasCheckedInToday && !isRestDay && (
+      {isVip && showCompleteTodayModal && hasCheckedInToday && !isRestDay && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150">
             <div className="flex items-start justify-between gap-3">
@@ -5292,7 +5312,7 @@ export default function Training({
                 </button>
 
                 {isCategoryDropdownOpen && (
-                  <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-56 overflow-y-auto z-30 p-1.5 space-y-1">
+                  <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-56 overflow-y-auto overscroll-contain z-30 p-1.5 space-y-1">
                     {filteredMuscleCategories.map((cat) => {
                       const isSelected = customCategory === cat.id;
                       return (
@@ -5306,10 +5326,10 @@ export default function Training({
                             setIsManualExerciseInput(false);
                             setIsCategoryDropdownOpen(false);
                           }}
-                          className={`w-full px-3 py-2.5 rounded-xl text-left transition-colors flex items-center justify-between cursor-pointer ${
+                          className={`group w-full px-3 py-2.5 rounded-xl text-left transition-colors flex items-center justify-between cursor-pointer ${
                             isSelected
                               ? "bg-[#0e4d35] text-white"
-                              : "hover:bg-stone-100 text-stone-800"
+                              : "hover:bg-[#E6F0EC] hover:text-[#0e4d35] text-stone-800"
                           }`}
                         >
                           <div>
@@ -5320,7 +5340,7 @@ export default function Training({
                               className={`text-[10px] block ${
                                 isSelected
                                   ? "text-emerald-100"
-                                  : "text-stone-400"
+                                  : "text-stone-400 group-hover:text-[#0e4d35]/80"
                               }`}
                             >
                               {cat.sub}
@@ -5399,7 +5419,7 @@ export default function Training({
                     </button>
 
                     {isExerciseDropdownOpen && (
-                      <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-52 overflow-y-auto z-30 p-1.5 space-y-1">
+                      <div className="absolute left-0 right-0 mt-1 bg-white border border-stone-200 rounded-2xl shadow-xl max-h-52 overflow-y-auto overscroll-contain z-30 p-1.5 space-y-1">
                         {currentPresetList.map((preset) => (
                           <button
                             key={preset.name}
@@ -5409,10 +5429,10 @@ export default function Training({
                               setCustomTarget(preset.target);
                               setIsExerciseDropdownOpen(false);
                             }}
-                            className={`w-full px-3 py-2 rounded-xl text-left transition-colors flex flex-col cursor-pointer ${
+                            className={`group w-full px-3 py-2 rounded-xl text-left transition-colors flex flex-col cursor-pointer ${
                               customTitle === preset.name
-                                ? "bg-[#0e4d35] text-white"
-                                : "hover:bg-stone-100 text-stone-800"
+                                ? "bg-[#E6F0EC] text-[#0e4d35]"
+                                : "hover:bg-[#E6F0EC] hover:text-[#0e4d35] text-stone-800"
                             }`}
                           >
                             <span className="text-xs font-bold">
@@ -5421,8 +5441,8 @@ export default function Training({
                             <span
                               className={`text-[10px] ${
                                 customTitle === preset.name
-                                  ? "text-emerald-100"
-                                  : "text-stone-400"
+                                  ? "text-[#0e4d35]/80"
+                                  : "text-stone-400 group-hover:text-[#0e4d35]/80"
                               }`}
                             >
                               {preset.target}
@@ -5734,16 +5754,26 @@ export default function Training({
                         <button
                           type="button"
                           onClick={() => {
+                            if (!isVip) {
+                              if (onRestrictedClick) onRestrictedClick();
+                              return;
+                            }
                             setShowScheduleModal(false);
                             handleStartWorkout(item, selectedScheduleDay);
                           }}
                           className={`text-xs font-bold px-3 py-1.5 rounded-xl cursor-pointer ml-1 transition-all ${
-                            isItemDoneToday
-                              ? "bg-white hover:bg-emerald-100 text-[#0e4d35] border border-emerald-300"
-                              : "bg-[#0e4d35] hover:bg-[#093624] text-white"
+                            !isVip
+                              ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300/80"
+                              : isItemDoneToday
+                                ? "bg-white hover:bg-emerald-100 text-[#0e4d35] border border-emerald-300"
+                                : "bg-[#0e4d35] hover:bg-[#093624] text-white"
                           }`}
                         >
-                          {isItemDoneToday ? "Ulangi" : "Mulai"}
+                          {!isVip
+                            ? "VIP"
+                            : isItemDoneToday
+                              ? "Ulangi"
+                              : "Mulai"}
                         </button>
                         <button
                           type="button"

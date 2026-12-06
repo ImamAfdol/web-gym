@@ -1,38 +1,84 @@
+import React from "react";
+
 export default function UpgradeModal({ isOpen, onClose, onUpgrade }) {
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fade-in">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4 font-sans"
+    >
       <div
-        className="absolute inset-0 bg-gray-950/80 backdrop-blur-sm transition-opacity duration-300"
-        onClick={onClose}
-      ></div>
-      <div className="bg-gray-900 rounded-3xl max-w-lg w-full p-10 text-center shadow-2xl border border-orange-950/40 relative z-50 transform transition-all duration-300">
-        <div className="w-24 h-24 bg-orange-600 rounded-full flex items-center justify-center text-6xl mx-auto mb-8 shadow-2xl shadow-orange-950">
-          👑
-        </div>
-        <h2 className="text-4xl font-extrabold text-white tracking-tighter mb-4">
-          Unlock Potensi Penuh Anda!
-        </h2>
-        <p className="text-gray-300 mb-10 text-lg leading-relaxed">
-          Tingkatkan keanggotaan Anda ke{" "}
-          <span className="font-bold text-orange-400">VIP Pro</span> sekarang
-          untuk mengakses pelatih AI pintar, analisis nutrisi otomatis, dan
-          fitur premium lainnya.
-        </p>
-        <div className="flex flex-col sm:flex-row gap-4 justify-center">
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl max-w-md w-full overflow-hidden shadow-2xl border border-stone-200/80 animate-in fade-in zoom-in-95 duration-200"
+      >
+        {/* HEADER DARK FOREST GREEN */}
+        <div className="bg-[#112217] text-white p-6 sm:p-7 relative">
           <button
+            type="button"
             onClick={onClose}
-            className="w-full sm:flex-1 px-8 py-4 rounded-2xl text-gray-300 font-semibold hover:bg-gray-800 transition-colors text-base border border-gray-700"
+            aria-label="Tutup modal"
+            className="absolute top-5 right-5 w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-stone-200 hover:text-white flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
           >
-            Nanti Dulu
+            ✕
           </button>
-          <button
-            onClick={onUpgrade}
-            className="w-full sm:flex-1 px-8 py-4 bg-orange-600 text-white rounded-2xl font-bold hover:bg-orange-500 transition-all shadow-lg shadow-orange-900/50 text-base flex items-center justify-center gap-2"
-          >
-            Upgrade ke VIP Pro 🚀
-          </button>
+
+          <span className="inline-block bg-emerald-800/60 text-emerald-200 border border-emerald-600/30 text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full mb-3">
+            GYM. VIP MEMBERSHIP
+          </span>
+
+          <h3 className="text-2xl sm:text-3xl font-serif font-bold text-white tracking-tight leading-snug">
+            Buka Akses Penuh Member VIP.
+          </h3>
+          <p className="text-xs text-stone-300 mt-2 leading-relaxed">
+            Aktifkan keanggotaan VIP untuk menggunakan fitur check-in gym dan
+            pendampingan latihan secara menyeluruh.
+          </p>
+        </div>
+
+        {/* DAFTAR MANFAAT VIP */}
+        <div className="p-6 sm:p-7 space-y-5">
+          <div className="bg-[#E6F0EC]/70 border border-emerald-200/60 rounded-2xl p-4 space-y-2.5">
+            <div className="flex items-start space-x-2.5 text-xs text-stone-800">
+              <span className="text-emerald-800 font-black mt-0.5">✓</span>
+              <span>
+                <strong>Scan QR Absensi Gym</strong> untuk check-in dan
+                pencatatan kehadiran otomatis.
+              </span>
+            </div>
+            <div className="flex items-start space-x-2.5 text-xs text-stone-800">
+              <span className="text-emerald-800 font-black mt-0.5">✓</span>
+              <span>
+                <strong>Pelatih AI &amp; Modifikasi Gerakan</strong> yang
+                disesuaikan dengan target latihanmu.
+              </span>
+            </div>
+            <div className="flex items-start space-x-2.5 text-xs text-stone-800">
+              <span className="text-emerald-800 font-black mt-0.5">✓</span>
+              <span>
+                <strong>Pencatatan Konsistensi &amp; Jurnal Lengkap</strong>{" "}
+                untuk memantau progres harian.
+              </span>
+            </div>
+          </div>
+
+          {/* TOMBOL AKSI */}
+          <div className="grid grid-cols-2 gap-3 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs py-3.5 rounded-2xl transition-colors cursor-pointer"
+            >
+              Nanti Dulu
+            </button>
+            <button
+              type="button"
+              onClick={onUpgrade}
+              className="w-full bg-[#D4AF37] hover:bg-[#c29f30] text-stone-950 font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer"
+            >
+              Upgrade ke VIP ➔
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -60,6 +60,17 @@ const safeJsonParse = (raw, fallback) => {
   }
 };
 
+const parseExpiryDate = (rawDate) => {
+  if (!rawDate) return null;
+  const str = String(rawDate).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const [y, m, d] = str.split("-").map(Number);
+    return new Date(y, m - 1, d, 23, 59, 59, 999);
+  }
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+};
+
 const readCachedNutrition = (key) => {
   try {
     const raw = localStorage.getItem(`gym_nutrition_${key}`);
@@ -83,53 +94,83 @@ const readCachedNutrition = (key) => {
   }
 };
 
-// Menentukan status VIP aktif dari gabungan tabel `profiles`, `gym_payments`, dan `user_home_states`
 const resolveActiveMembershipFromSources = ({
   profileRow,
   latestPaidTx,
   homeRow,
+  cachedMembership,
 }) => {
   const now = new Date();
 
-  const profileUntil = profileRow?.vip_until || null;
-  const isProfileNotExpired = !profileUntil || new Date(profileUntil) > now;
+  const profileExpiry = parseExpiryDate(profileRow?.vip_until);
+  const isProfileNotExpired = !profileExpiry || profileExpiry > now;
   const profileVipActive = Boolean(profileRow?.is_vip) && isProfileNotExpired;
 
   let txVipActive = false;
   let txExpiryIso = null;
   if (latestPaidTx) {
-    if (latestPaidTx.vip_until) {
-      const expiryDate = new Date(latestPaidTx.vip_until);
-      if (!Number.isNaN(expiryDate.getTime()) && expiryDate > now) {
+    const txExpiry = parseExpiryDate(latestPaidTx.vip_until);
+    if (txExpiry) {
+      if (txExpiry > now) {
         txVipActive = true;
-        txExpiryIso = expiryDate.toISOString();
+        txExpiryIso = txExpiry.toISOString();
       }
     } else if (latestPaidTx.created_at) {
       const created = new Date(latestPaidTx.created_at);
-      const days = Math.max(1, Number(latestPaidTx.duration_days) || 30);
-      const computedExpiry = new Date(
-        created.getFullYear(),
-        created.getMonth(),
-        created.getDate() + days,
-        0,
-        0,
-        0,
-        0,
-      );
-      if (computedExpiry > now) {
-        txVipActive = true;
-        txExpiryIso = computedExpiry.toISOString();
+      if (!Number.isNaN(created.getTime())) {
+        const days = Math.max(1, Number(latestPaidTx.duration_days) || 30);
+        const computedExpiry = new Date(
+          created.getFullYear(),
+          created.getMonth(),
+          created.getDate() + days,
+          23,
+          59,
+          59,
+          999,
+        );
+        if (computedExpiry > now) {
+          txVipActive = true;
+          txExpiryIso = computedExpiry.toISOString();
+        }
       }
     }
   }
 
+  const homeExpiry = parseExpiryDate(homeRow?.vip_until);
   const homeVipActive =
-    Boolean(homeRow?.is_vip) && (!profileUntil || new Date(profileUntil) > now);
+    Boolean(homeRow?.is_vip) && (!homeExpiry || homeExpiry > now);
+
+  let cacheVipActive = false;
+  let cacheExpiryIso = null;
+  if (cachedMembership && typeof cachedMembership === "object") {
+    const rawCacheExpiry =
+      cachedMembership.vip_until ||
+      cachedMembership.vipUntil ||
+      cachedMembership.expiresAt ||
+      cachedMembership.expires_at ||
+      null;
+    const parsedCacheExpiry = parseExpiryDate(rawCacheExpiry);
+    const isCacheActiveFlag =
+      cachedMembership.isVip === true ||
+      cachedMembership.is_vip === true ||
+      String(cachedMembership.status || "").toLowerCase() === "active";
+
+    if (isCacheActiveFlag && (!parsedCacheExpiry || parsedCacheExpiry > now)) {
+      cacheVipActive = true;
+      cacheExpiryIso = parsedCacheExpiry
+        ? parsedCacheExpiry.toISOString()
+        : null;
+    }
+  }
 
   if (profileVipActive) {
     return {
       isVip: true,
-      vipUntil: profileUntil || txExpiryIso || null,
+      vipUntil:
+        (profileExpiry ? profileExpiry.toISOString() : null) ||
+        txExpiryIso ||
+        cacheExpiryIso ||
+        null,
       needsProfileRepair: false,
     };
   }
@@ -145,7 +186,18 @@ const resolveActiveMembershipFromSources = ({
   if (homeVipActive) {
     return {
       isVip: true,
-      vipUntil: profileUntil || null,
+      vipUntil:
+        (homeExpiry ? homeExpiry.toISOString() : null) ||
+        cacheExpiryIso ||
+        null,
+      needsProfileRepair: true,
+    };
+  }
+
+  if (cacheVipActive) {
+    return {
+      isVip: true,
+      vipUntil: cacheExpiryIso,
       needsProfileRepair: true,
     };
   }
@@ -157,36 +209,50 @@ const resolveActiveMembershipFromSources = ({
   };
 };
 
+// Menu khusus Member Aktif (VIP)
+const VIP_ONLY_MENUS = [
+  "Attendance",
+  "AttendanceHistory",
+  "Progress",
+  "AICoach",
+];
+
 const MORE_MENU_ITEMS = [
   {
     id: "Attendance",
     label: "Absensi & QR Gym",
     desc: "Scan QR check-in di lokasi gym",
+    vipOnly: true,
   },
   {
     id: "AttendanceHistory",
     label: "Riwayat Hadir",
     desc: "Kalender kehadiran harian & bulanan",
+    vipOnly: true,
   },
   {
     id: "Progress",
     label: "Progres & Statistik",
     desc: "Grafik beban angkatan & durasi latihan",
+    vipOnly: true,
   },
   {
     id: "Membership",
     label: "Membership VIP & Harga",
     desc: "Paket VIP, benefit & status member",
+    vipOnly: false,
   },
   {
     id: "Facilities",
     label: "Info Fasilitas",
     desc: "Area alat, loker, jam buka & kontak",
+    vipOnly: false,
   },
   {
     id: "Rules",
     label: "Panduan & Tata Tertib",
     desc: "Etika gym & aturan keselamatan alat",
+    vipOnly: false,
   },
 ];
 
@@ -341,7 +407,8 @@ export default function App() {
     if (!vipUntil || !isVip || isAdmin) return undefined;
 
     const verifyVipExpiry = async () => {
-      if (new Date(vipUntil) <= new Date()) {
+      const expiryDate = parseExpiryDate(vipUntil);
+      if (expiryDate && expiryDate <= new Date()) {
         try {
           await supabase.rpc("check_my_vip_status");
         } catch (err) {
@@ -349,7 +416,10 @@ export default function App() {
         }
         setIsVip(false);
         setVipUntil(null);
-        setActiveMenu("Membership");
+        setIsChatOpen(false);
+        if (VIP_ONLY_MENUS.includes(activeMenu)) {
+          setActiveMenu("Membership");
+        }
         if (accountKey && accountKey !== "guest") {
           localStorage.setItem(`gym_vip_${accountKey}`, "false");
           localStorage.removeItem(`gym_membership_${accountKey}`);
@@ -360,7 +430,7 @@ export default function App() {
     verifyVipExpiry();
     const timer = setInterval(verifyVipExpiry, 15000);
     return () => clearInterval(timer);
-  }, [vipUntil, isVip, isAdmin, accountKey]);
+  }, [vipUntil, isVip, isAdmin, accountKey, activeMenu]);
 
   // ==================== STATE AI CHATBOT MELAYANG ====================
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -382,6 +452,11 @@ export default function App() {
 
   const handleSendGlobalChatMessage = async (e) => {
     e.preventDefault();
+    if (!isVip && !isAdmin) {
+      setIsChatOpen(false);
+      setShowModal(true);
+      return;
+    }
     if (!chatInput.trim() || isChatLoading) return;
 
     const userText = chatInput.trim();
@@ -529,12 +604,10 @@ export default function App() {
           .maybeSingle(),
         supabase
           .from("gym_payments")
-          .select("plan_name, duration_days, vip_until, created_at")
+          .select("plan_name, duration_days, vip_until, created_at, status")
           .eq("user_id", user.id)
-          .in("status", ["verified", "settlement", "capture", "paid"])
           .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle(),
+          .limit(5),
         supabase
           .from("user_home_states")
           .select("is_vip")
@@ -542,10 +615,34 @@ export default function App() {
           .maybeSingle(),
       ]);
 
+      const validStatuses = [
+        "verified",
+        "settlement",
+        "capture",
+        "paid",
+        "success",
+        "active",
+      ];
+      const latestPaidTx = Array.isArray(latestPayRes?.data)
+        ? latestPayRes.data.find((tx) =>
+            validStatuses.includes(
+              String(tx.status || "")
+                .toLowerCase()
+                .trim(),
+            ),
+          )
+        : null;
+
+      const cachedMembership = safeJsonParse(
+        localStorage.getItem(`gym_membership_${accountKey}`),
+        null,
+      );
+
       const resolved = resolveActiveMembershipFromSources({
         profileRow: adminProfileRes?.data,
-        latestPaidTx: latestPayRes?.data,
+        latestPaidTx,
         homeRow: homeRes?.data,
+        cachedMembership,
       });
 
       if (resolved.needsProfileRepair && resolved.isVip) {
@@ -639,12 +736,12 @@ export default function App() {
                 .maybeSingle(),
               supabase
                 .from("gym_payments")
-                .select("plan_name, duration_days, vip_until, created_at")
+                .select(
+                  "plan_name, duration_days, vip_until, created_at, status",
+                )
                 .eq("user_id", user.id)
-                .in("status", ["verified", "settlement", "capture", "paid"])
                 .order("created_at", { ascending: false })
-                .limit(1)
-                .maybeSingle(),
+                .limit(5),
             ]);
 
           if (!isMounted) return;
@@ -699,10 +796,34 @@ export default function App() {
             });
           }
 
+          const validStatuses = [
+            "verified",
+            "settlement",
+            "capture",
+            "paid",
+            "success",
+            "active",
+          ];
+          const latestPaidTx = Array.isArray(latestPayRes?.data)
+            ? latestPayRes.data.find((tx) =>
+                validStatuses.includes(
+                  String(tx.status || "")
+                    .toLowerCase()
+                    .trim(),
+                ),
+              )
+            : null;
+
+          const cachedMembership = safeJsonParse(
+            localStorage.getItem(`gym_membership_${accountKey}`),
+            null,
+          );
+
           const resolvedMembership = resolveActiveMembershipFromSources({
             profileRow: adminProfileRes?.data,
-            latestPaidTx: latestPayRes?.data,
+            latestPaidTx,
             homeRow: homeRes?.data,
+            cachedMembership,
           });
 
           if (
@@ -720,7 +841,11 @@ export default function App() {
               .eq("id", user.id);
           }
 
-          const serverVip = resolvedMembership.isVip;
+          const hasExplicitDbDenial =
+            (adminProfileRes?.data && adminProfileRes.data.is_vip === false) ||
+            (homeRes?.data && homeRes.data.is_vip === false);
+          const serverVip =
+            resolvedMembership.isVip || (initialVip && !hasExplicitDbDenial);
 
           localStorage.setItem(
             `gym_vip_${accountKey}`,
@@ -813,7 +938,7 @@ export default function App() {
     };
   }, [user.id, accountKey, isAdmin, pushHomeStateToCloud]);
 
-  // Kunci otomatis ke menu Membership jika akun belum memiliki paket aktif setelah verifikasi cloud selesai
+  // Alihkan ke halaman Membership hanya jika akun gratis membuka menu khusus VIP
   useEffect(() => {
     if (
       currentView === "app" &&
@@ -822,7 +947,7 @@ export default function App() {
       loadedAccountKey === accountKey &&
       !isAdmin &&
       !isVip &&
-      activeMenu !== "Membership"
+      VIP_ONLY_MENUS.includes(activeMenu)
     ) {
       setActiveMenu("Membership");
     }
@@ -1033,8 +1158,9 @@ export default function App() {
     );
   }
 
-  const isMembershipLocked = !isAdmin && !isVip;
-  const effectiveActiveMenu = isMembershipLocked ? "Membership" : activeMenu;
+  const isFreeUser = !isAdmin && !isVip;
+  const isCurrentMenuLocked = isFreeUser && VIP_ONLY_MENUS.includes(activeMenu);
+  const effectiveActiveMenu = isCurrentMenuLocked ? "Membership" : activeMenu;
 
   const primaryMenuItems = [
     { id: "Home", label: "Home" },
@@ -1051,10 +1177,10 @@ export default function App() {
 
   const handleSelectMenu = (id) => {
     setIsMoreDropdownOpen(false);
-    if (isMembershipLocked && id !== "Membership") {
+    if (isFreeUser && VIP_ONLY_MENUS.includes(id)) {
       setActiveMenu("Membership");
       setMembershipLockBanner(
-        "Menu terkunci. Silakan pilih dan aktifkan paket Membership terlebih dahulu untuk membuka seluruh fitur gym.",
+        "Fitur ini khusus Member Aktif. Silakan pilih dan aktifkan paket Membership di bawah untuk membuka Absensi QR, Riwayat Hadir, Progres, dan AI Coach.",
       );
       return;
     }
@@ -1063,7 +1189,7 @@ export default function App() {
   };
 
   const renderMiddleContent = () => {
-    if (isMembershipLocked) {
+    if (isCurrentMenuLocked) {
       return (
         <Membership
           userId={user.id}
@@ -1073,7 +1199,6 @@ export default function App() {
           onActivated={() => {
             setIsVip(true);
             setMembershipLockBanner("");
-            setActiveMenu("Home");
             refreshMembershipStatus();
           }}
         />
@@ -1125,15 +1250,20 @@ export default function App() {
             isVip={isVip}
             userId={user.id}
             userName={user.fullName}
+            userEmail={user.email}
             accountKey={accountKey}
             setActiveMenu={handleSelectMenu}
+            onRestrictedClick={handleRestrictedClick}
           />
         );
       case "AttendanceHistory":
         return (
           <AttendanceHistory
+            isVip={isVip}
+            userId={user.id}
             accountKey={accountKey}
             setActiveMenu={handleSelectMenu}
+            onRestrictedClick={handleRestrictedClick}
           />
         );
       case "AICoach":
@@ -1149,6 +1279,7 @@ export default function App() {
       case "Progress":
         return (
           <Progress
+            isVip={isVip}
             userId={user.id}
             accountKey={accountKey}
             setActiveMenu={handleSelectMenu}
@@ -1201,11 +1332,26 @@ export default function App() {
       {/* ==================== TOP NAVBAR ATAS ==================== */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-stone-200/80 px-6 sm:px-8 py-3.5 flex items-center justify-between shadow-xs gap-4 font-sans-clean">
         <div className="flex items-center space-x-6 lg:space-x-8">
+          {/* LOGO GYM (.JPG TRANSPARAN DENGAN MIX-BLEND-MULTIPLY) */}
           <div
             className="flex items-center space-x-2.5 cursor-pointer shrink-0"
             onClick={() => handleSelectMenu("Home")}
           >
-            <div className="w-8 h-8 rounded-xl bg-[#047857] text-white flex items-center justify-center font-black text-sm shadow-xs">
+            <img
+              src="/logo-gym.jpg"
+              alt="Logo GYM"
+              onError={(e) => {
+                e.currentTarget.style.display = "none";
+                if (e.currentTarget.nextElementSibling) {
+                  e.currentTarget.nextElementSibling.style.display = "flex";
+                }
+              }}
+              className="w-10 h-8 object-contain mix-blend-multiply contrast-110"
+            />
+            <div
+              style={{ display: "none" }}
+              className="w-8 h-8 rounded-xl bg-[#047857] text-white items-center justify-center font-black text-sm shadow-xs"
+            >
               ⚡
             </div>
             <span className="text-xl font-black tracking-tight text-stone-900">
@@ -1221,17 +1367,12 @@ export default function App() {
                   key={item.id}
                   onClick={() => handleSelectMenu(item.id)}
                   className={`px-4 py-2 rounded-2xl text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer ${
-                    isMembershipLocked
-                      ? "text-stone-400 bg-stone-50/80 hover:bg-stone-100"
-                      : isActive
-                        ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
-                        : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
+                    isActive
+                      ? "bg-[#E3F2ED] text-[#047857] font-extrabold shadow-2xs"
+                      : "text-stone-600 hover:text-stone-900 hover:bg-stone-100/70"
                   }`}
                 >
                   <span>{item.label}</span>
-                  {isMembershipLocked && (
-                    <span className="text-[10px]">🔒</span>
-                  )}
                 </button>
               );
             })}
@@ -1269,8 +1410,7 @@ export default function App() {
                 <div className="absolute left-0 mt-2 w-64 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
                   {MORE_MENU_ITEMS.map((subItem) => {
                     const isSubActive = effectiveActiveMenu === subItem.id;
-                    const isSubLocked =
-                      isMembershipLocked && subItem.id !== "Membership";
+                    const isSubLocked = isFreeUser && subItem.vipOnly;
                     return (
                       <button
                         key={subItem.id}
@@ -1287,14 +1427,10 @@ export default function App() {
                         <span className="text-xs font-bold block truncate">
                           {subItem.label}
                         </span>
-                        {isSubLocked ? (
-                          <span className="text-[10px] shrink-0 ml-2">🔒</span>
-                        ) : (
-                          isSubActive && (
-                            <span className="text-[11px] font-black shrink-0 ml-2">
-                              ✓
-                            </span>
-                          )
+                        {!isSubLocked && isSubActive && (
+                          <span className="text-[11px] font-black shrink-0 ml-2">
+                            ✓
+                          </span>
                         )}
                       </button>
                     );
@@ -1349,7 +1485,7 @@ export default function App() {
                 {user.fullName}
               </h4>
               <p className="text-[9px] text-stone-500 font-medium">
-                {isVip ? "Member Aktif" : "Belum Aktif"}
+                {isVip ? "Member Aktif" : "Member Gratis"}
               </p>
             </div>
             <span className="text-stone-400 text-xs font-bold group-hover:translate-x-0.5 transition-transform">
@@ -1368,16 +1504,12 @@ export default function App() {
               key={item.id}
               onClick={() => handleSelectMenu(item.id)}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                isMembershipLocked
-                  ? "text-stone-400"
-                  : isActive
-                    ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
-                    : "text-stone-500 hover:text-stone-900"
+                isActive
+                  ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
+                  : "text-stone-500 hover:text-stone-900"
               }`}
             >
-              <span>
-                {item.label} {isMembershipLocked ? "🔒" : ""}
-              </span>
+              <span>{item.label}</span>
             </button>
           );
         })}
@@ -1413,8 +1545,7 @@ export default function App() {
           <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
             {MORE_MENU_ITEMS.map((subItem) => {
               const isSubActive = effectiveActiveMenu === subItem.id;
-              const isSubLocked =
-                isMembershipLocked && subItem.id !== "Membership";
+              const isSubLocked = isFreeUser && subItem.vipOnly;
               return (
                 <button
                   key={subItem.id}
@@ -1429,11 +1560,7 @@ export default function App() {
                   }`}
                 >
                   <span>{subItem.label}</span>
-                  {isSubLocked ? (
-                    <span>🔒</span>
-                  ) : (
-                    isSubActive && <span>✓</span>
-                  )}
+                  {!isSubLocked && isSubActive && <span>✓</span>}
                 </button>
               );
             })}
@@ -1443,118 +1570,120 @@ export default function App() {
 
       {/* ==================== KONTEN UTAMA DASHBOARD ==================== */}
       <main className="flex-1 p-6 sm:p-8 max-w-7xl mx-auto w-full font-sans-clean mb-12 md:mb-0 space-y-5">
-        {isMembershipLocked && (
+        {membershipLockBanner && isCurrentMenuLocked && (
           <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-2xs">
-            <span>
-              🔒{" "}
-              {membershipLockBanner ||
-                "Akses fitur aplikasi terkunci. Aktifkan salah satu paket Membership di bawah ini untuk mulai check-in, latihan, dan memantau progres."}
-            </span>
-            {membershipLockBanner && (
-              <button
-                type="button"
-                onClick={() => setMembershipLockBanner("")}
-                className="text-xs font-black opacity-60 hover:opacity-100 cursor-pointer shrink-0"
-              >
-                ✕
-              </button>
-            )}
+            <span>{membershipLockBanner}</span>
+            <button
+              type="button"
+              onClick={() => setMembershipLockBanner("")}
+              className="text-xs font-black opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+            >
+              ✕
+            </button>
           </div>
         )}
 
         {renderMiddleContent()}
       </main>
 
-      {/* ==================== WIDGET CHATBOT MELAYANG GLOBAL (N8N) ==================== */}
-      {!isMembershipLocked && (
-        <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
-          {!isChatOpen && (
-            <button
-              onClick={() => setIsChatOpen(true)}
-              className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
-              title="Tanya GYM AI Coach"
-            >
-              🤖
-            </button>
-          )}
+      {/* ==================== WIDGET CHATBOT MELAYANG GLOBAL (N8N - KHUSUS VIP) ==================== */}
+      <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
+        {!isChatOpen && (
+          <button
+            onClick={() => {
+              if (isFreeUser) {
+                handleRestrictedClick();
+                return;
+              }
+              setIsChatOpen(true);
+            }}
+            className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
+            title={
+              isFreeUser
+                ? "GYM AI Coach (Khusus Member VIP)"
+                : "Tanya GYM AI Coach"
+            }
+          >
+            🤖
+          </button>
+        )}
 
-          {isChatOpen && (
-            <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
-              <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
-                <div className="flex items-center space-x-2.5">
-                  <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
-                    🤖
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-black tracking-wide">
-                      GYM AI COACH
-                    </h4>
-                    <p className="text-[10px] text-emerald-100 font-medium">
-                      Online • Siap membantu
-                    </p>
-                  </div>
+        {isChatOpen && !isFreeUser && (
+          <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
+            <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
+                  🤖
                 </div>
-                <button
-                  onClick={() => setIsChatOpen(false)}
-                  className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
-                >
-                  ✕
-                </button>
+                <div>
+                  <h4 className="text-xs font-black tracking-wide">
+                    GYM AI COACH
+                  </h4>
+                  <p className="text-[10px] text-emerald-100 font-medium">
+                    Online • Siap membantu
+                  </p>
+                </div>
               </div>
+              <button
+                onClick={() => setIsChatOpen(false)}
+                className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-xs font-bold transition-colors cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
 
-              <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
-                {chatMessages.map((msg, index) => (
+            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
+              {chatMessages.map((msg, index) => (
+                <div
+                  key={index}
+                  className={`flex ${
+                    msg.sender === "user" ? "justify-end" : "justify-start"
+                  }`}
+                >
                   <div
-                    key={index}
-                    className={`flex ${
-                      msg.sender === "user" ? "justify-end" : "justify-start"
+                    className={`max-w-[85%] p-3 rounded-2xl ${
+                      msg.sender === "user"
+                        ? "bg-[#047857] text-white rounded-br-none font-medium"
+                        : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
                     }`}
                   >
-                    <div
-                      className={`max-w-[85%] p-3 rounded-2xl ${
-                        msg.sender === "user"
-                          ? "bg-[#047857] text-white rounded-br-none font-medium"
-                          : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
-                      }`}
-                    >
-                      {msg.text}
-                    </div>
+                    {msg.text}
                   </div>
-                ))}
+                </div>
+              ))}
 
-                {isChatLoading && (
-                  <div className="flex justify-start">
-                    <div className="bg-white border border-stone-200 text-stone-400 p-2.5 rounded-2xl text-xs animate-pulse">
-                      AI sedang mengetik...
-                    </div>
+              {isChatLoading && (
+                <div className="flex justify-start">
+                  <div className="bg-white border border-stone-200 text-stone-400 p-2.5 rounded-2xl text-xs animate-pulse">
+                    AI sedang mengetik...
                   </div>
-                )}
-                <div ref={globalChatEndRef} />
-              </div>
-
-              <form
-                onSubmit={handleSendGlobalChatMessage}
-                className="p-3 bg-white border-t border-stone-100 flex gap-2"
-              >
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder="Tanyakan jadwal gym, gerakan..."
-                  className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
-                />
-                <button
-                  type="submit"
-                  disabled={isChatLoading || !chatInput.trim()}
-                  className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
-                >
-                  ➔
-                </button>
-              </form>
+                </div>
+              )}
+              <div ref={globalChatEndRef} />
             </div>
-          )}
-        </div>
-      )}
+
+            <form
+              onSubmit={handleSendGlobalChatMessage}
+              className="p-3 bg-white border-t border-stone-100 flex gap-2"
+            >
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Tanyakan jadwal gym, gerakan..."
+                className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
+              />
+              <button
+                type="submit"
+                disabled={isChatLoading || !chatInput.trim()}
+                className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+              >
+                ➔
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
 
       <UpgradeModal
         isOpen={showModal}

@@ -20,7 +20,7 @@ const FULL_SCHEDULE_DAYS = [
   "Sabtu",
 ];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
-const MAX_MISSED_EDITABLE_DAYS = 2;
+const MAX_MISSED_EDITABLE_DAYS = 1;
 
 const EMPTY_SCHEDULES = [];
 
@@ -300,6 +300,8 @@ export default function Home({
   const parsedInputMl = Math.max(0, parseInt(inputWaterMl, 10) || 0);
   const isCloudHydratedRef = useRef(false);
   const isTogglingStreakRef = useRef(false);
+  const isUpdatingWaterRef = useRef(false);
+  const waterSyncTimerRef = useRef(null);
   const manualUncheckedDatesRef = useRef(new Set());
   const prevTodayCompletedPropRef = useRef(Boolean(todayWorkout?.completed));
 
@@ -327,6 +329,14 @@ export default function Home({
       mounted = false;
     };
   }, [userId, accountKey]);
+
+  useEffect(() => {
+    return () => {
+      if (waterSyncTimerRef.current) {
+        clearTimeout(waterSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   const effectiveKey = (resolvedUserId || accountKey || "guest").toLowerCase();
 
@@ -378,8 +388,10 @@ export default function Home({
     async (overrides = {}, uidOverride = resolvedUserId) => {
       const activeUid = uidOverride || resolvedUserId;
       if (!activeUid) {
-        window.dispatchEvent(new Event("gym_home_local_change"));
-        window.dispatchEvent(new Event("gym_home_sync"));
+        if (!overrides.skipSyncEvent) {
+          window.dispatchEvent(new Event("gym_home_local_change"));
+          window.dispatchEvent(new Event("gym_home_sync"));
+        }
         return;
       }
 
@@ -552,12 +564,14 @@ export default function Home({
   }, [effectiveKey, workoutSchedules]);
 
   const loadHydrationAndVipFromStorage = useCallback(() => {
-    const savedWater = Number(
-      localStorage.getItem(`gym_water_intake_${effectiveKey}`),
-    );
-    setWaterIntake(
-      Number.isFinite(savedWater) && savedWater >= 0 ? savedWater : 0,
-    );
+    if (!isUpdatingWaterRef.current) {
+      const savedWater = Number(
+        localStorage.getItem(`gym_water_intake_${effectiveKey}`),
+      );
+      setWaterIntake(
+        Number.isFinite(savedWater) && savedWater >= 0 ? savedWater : 0,
+      );
+    }
 
     const savedTarget = Number(
       localStorage.getItem(`gym_target_water_${effectiveKey}`),
@@ -647,7 +661,10 @@ export default function Home({
       Number(localStorage.getItem(`gym_vip_streak_${effectiveKey}`)) || 0;
 
     if (data) {
-      if (typeof data.water_intake === "number") {
+      if (
+        typeof data.water_intake === "number" &&
+        !isUpdatingWaterRef.current
+      ) {
         resolvedWater = Math.max(0, data.water_intake);
         setWaterIntake(resolvedWater);
         localStorage.setItem(
@@ -833,36 +850,57 @@ export default function Home({
     fetchCloudHomeState,
   ]);
 
+  const syncWaterValue = useCallback(
+    (nextValue) => {
+      isUpdatingWaterRef.current = true;
+      setWaterIntake(nextValue);
+
+      getStorageKeyVariants().forEach((k) => {
+        localStorage.setItem(`gym_water_intake_${k}`, String(nextValue));
+      });
+
+      if (waterSyncTimerRef.current) {
+        clearTimeout(waterSyncTimerRef.current);
+      }
+
+      waterSyncTimerRef.current = setTimeout(async () => {
+        try {
+          await persistHomeToSupabase({
+            water_intake: nextValue,
+            skipSyncEvent: true,
+          });
+          window.dispatchEvent(new Event("gym_home_local_change"));
+        } finally {
+          setTimeout(() => {
+            isUpdatingWaterRef.current = false;
+          }, 300);
+        }
+      }, 350);
+    },
+    [getStorageKeyVariants, persistHomeToSupabase],
+  );
+
   const handleAddWater = (amount) => {
     const validAmount = Number(amount);
     if (!Number.isFinite(validAmount) || validAmount <= 0) return;
-    setWaterIntake((prev) => {
-      const next = Math.min(targetWater, prev + validAmount);
-      localStorage.setItem(`gym_water_intake_${effectiveKey}`, next.toString());
-      persistHomeToSupabase({ water_intake: next });
-      return next;
-    });
+    const next = Math.min(targetWater, waterIntake + validAmount);
+    syncWaterValue(next);
   };
 
   const handleReduceWater = (amount) => {
     const validAmount = Number(amount);
     if (!Number.isFinite(validAmount) || validAmount <= 0) return;
-    setWaterIntake((prev) => {
-      const next = Math.max(0, prev - validAmount);
-      localStorage.setItem(`gym_water_intake_${effectiveKey}`, next.toString());
-      persistHomeToSupabase({ water_intake: next });
-      return next;
-    });
+    const next = Math.max(0, waterIntake - validAmount);
+    syncWaterValue(next);
   };
 
   const handleSaveWaterTarget = (e) => {
     e.preventDefault();
     const newTarget = Math.max(100, parseInt(tempWaterTarget, 10) || 2500);
     setTargetWater(newTarget);
-    localStorage.setItem(
-      `gym_target_water_${effectiveKey}`,
-      newTarget.toString(),
-    );
+    getStorageKeyVariants().forEach((k) => {
+      localStorage.setItem(`gym_target_water_${k}`, newTarget.toString());
+    });
     persistHomeToSupabase({ target_water: newTarget });
     setShowWaterModal(false);
   };
@@ -908,9 +946,10 @@ export default function Home({
     setStreakCount(activeFireCount);
   }, [workoutDates]);
 
-  // Simpan langsung ke localStorage + Supabase saat pengguna mengklik kotak hari Senin - Sabtu
-  // Hanya berlaku untuk hari ini (0 hari) atau latihan terlewat maksimal 1–2 hari (diffDays 1..2)
+  // Simpan langsung ke localStorage + Supabase saat Member VIP mengklik kotak hari Senin - Sabtu
+  // Dimatikan untuk akun gratis/baru; aktif kembali setelah membership aktif dengan kompensasi maksimal 1 hari sebelum
   const toggleDayStreak = async (dayKey) => {
+    if (!isVip) return;
     if (!STREAK_DAYS.includes(dayKey)) return;
     if (isTogglingStreakRef.current) return;
 
@@ -920,7 +959,7 @@ export default function Home({
     const targetDateStr = getDateStrForWeekDay(dayKey, now);
     const diffDays = getCalendarDaysDiff(targetDateStr, todayStr);
 
-    // Tolak hari masa depan (< 0) maupun hari yang sudah terlewat lebih dari 2 hari (> 2)
+    // Tolak hari masa depan (< 0) maupun hari yang sudah terlewat lebih dari 1 hari (> 1)
     if (diffDays < 0 || diffDays > MAX_MISSED_EDITABLE_DAYS) return;
 
     isTogglingStreakRef.current = true;
@@ -962,8 +1001,8 @@ export default function Home({
         activeUid,
       );
 
-      // Jika kotak hari ini dicentang/dibatalkan dari Beranda, sinkronkan juga ke Progres & Absensi
-      if (activeUid && targetDateStr === todayStr) {
+      // Sinkronkan ke Progres pada tanggal yang diubah (hari ini / kompensasi 1 hari sebelum) & Absensi jika hari ini
+      if (activeUid) {
         const progressStorageKey = `gym_progress_logs_${(activeUid || effectiveKey).toLowerCase()}`;
         const existingProgressLocal = safeParseJson(
           localStorage.getItem(progressStorageKey),
@@ -971,17 +1010,17 @@ export default function Home({
         );
 
         if (willBeCompleted) {
-          const { data: existingTodayLogs } = await supabase
+          const { data: existingDateLogs } = await supabase
             .from("workout_progress_logs")
             .select("id")
             .eq("user_id", activeUid)
-            .eq("workout_date", todayStr)
+            .eq("workout_date", targetDateStr)
             .limit(1);
 
-          if (!existingTodayLogs || existingTodayLogs.length === 0) {
+          if (!existingDateLogs || existingDateLogs.length === 0) {
             const summaryLog = {
               id: Date.now(),
-              date: todayStr,
+              date: targetDateStr,
               category: "Full Body / Sesi Harian",
               exercise: "Sesi Latihan Harian Selesai",
               weight: 0,
@@ -998,7 +1037,7 @@ export default function Home({
 
             await supabase.from("workout_progress_logs").insert({
               user_id: activeUid,
-              workout_date: todayStr,
+              workout_date: targetDateStr,
               category: summaryLog.category,
               exercise: summaryLog.exercise,
               weight: 0,
@@ -1009,36 +1048,41 @@ export default function Home({
             });
           }
 
-          const nowIso = new Date().toISOString();
-          await supabase
-            .from("gym_attendance_logs")
-            .update({
-              status: "checked_out",
-              checked_out_at: nowIso,
-              exit_reason: "workout_completed",
-            })
-            .eq("user_id", activeUid)
-            .eq("check_in_date", todayStr)
-            .eq("status", "inside");
+          if (targetDateStr === todayStr) {
+            const nowIso = new Date().toISOString();
+            await supabase
+              .from("gym_attendance_logs")
+              .update({
+                status: "checked_out",
+                checked_out_at: nowIso,
+                exit_reason: "workout_completed",
+              })
+              .eq("user_id", activeUid)
+              .eq("check_in_date", todayStr)
+              .eq("status", "inside");
 
-          const attStorageKey = `gym_attendance_${(activeUid || effectiveKey).toLowerCase()}`;
-          const cachedAttendance = safeParseJson(
-            localStorage.getItem(attStorageKey),
-            [],
-          );
-          if (Array.isArray(cachedAttendance) && cachedAttendance.length > 0) {
-            const updatedAtt = cachedAttendance.map((log) =>
-              log.date === todayStr && log.status !== "checked_out"
-                ? { ...log, status: "checked_out", checkedOutAt: nowIso }
-                : log,
+            const attStorageKey = `gym_attendance_${(activeUid || effectiveKey).toLowerCase()}`;
+            const cachedAttendance = safeParseJson(
+              localStorage.getItem(attStorageKey),
+              [],
             );
-            localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
+            if (
+              Array.isArray(cachedAttendance) &&
+              cachedAttendance.length > 0
+            ) {
+              const updatedAtt = cachedAttendance.map((log) =>
+                log.date === todayStr && log.status !== "checked_out"
+                  ? { ...log, status: "checked_out", checkedOutAt: nowIso }
+                  : log,
+              );
+              localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
+            }
           }
         } else {
           const filteredProgress = existingProgressLocal.filter(
             (item) =>
               !(
-                item.date === todayStr &&
+                item.date === targetDateStr &&
                 item.exercise === "Sesi Latihan Harian Selesai"
               ),
           );
@@ -1051,7 +1095,7 @@ export default function Home({
             .from("workout_progress_logs")
             .delete()
             .eq("user_id", activeUid)
-            .eq("workout_date", todayStr)
+            .eq("workout_date", targetDateStr)
             .eq("exercise", "Sesi Latihan Harian Selesai");
         }
       }
@@ -1199,7 +1243,14 @@ export default function Home({
 
         <div>
           <button
-            onClick={() => setActiveMenu && setActiveMenu("Attendance")}
+            onClick={() => {
+              if (!isVip) {
+                if (onRestrictedClick) onRestrictedClick();
+                else if (setActiveMenu) setActiveMenu("Membership");
+                return;
+              }
+              if (setActiveMenu) setActiveMenu("Attendance");
+            }}
             className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3.5 rounded-2xl shadow-sm transition-all flex items-center space-x-2 cursor-pointer"
           >
             <span className="text-sm">📷</span>
@@ -1619,16 +1670,18 @@ export default function Home({
               const isToday = diffDays === 0;
               const isFutureDay = diffDays < 0;
               const isExpiredPastDay = diffDays > MAX_MISSED_EDITABLE_DAYS;
-              const isDisabled = isFutureDay || isExpiredPastDay;
+              const isDisabled = !isVip || isFutureDay || isExpiredPastDay;
               const isCompleted = !isFutureDay && weekStreak[day] === true;
 
-              const tooltipText = isFutureDay
-                ? `Hari ${day} belum tiba`
-                : isExpiredPastDay
-                  ? `Hari ${day} sudah terlewat lebih dari ${MAX_MISSED_EDITABLE_DAYS} hari (tidak dapat diubah)`
-                  : isToday
-                    ? `Klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ini (${day})`
-                    : `Terlewat ${diffDays} hari lalu — klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ${day}`;
+              const tooltipText = !isVip
+                ? "Aktifkan Membership untuk mencatat konsistensi latihan"
+                : isFutureDay
+                  ? `Hari ${day} belum tiba`
+                  : isExpiredPastDay
+                    ? `Hari ${day} sudah terlewat lebih dari ${MAX_MISSED_EDITABLE_DAYS} hari (tidak dapat diubah)`
+                    : isToday
+                      ? `Klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ini (${day})`
+                      : `Kompensasi 1 hari sebelum — klik untuk ${isCompleted ? "membatalkan" : "menandai"} latihan hari ${day}`;
 
               return (
                 <button
@@ -1652,7 +1705,9 @@ export default function Home({
                           ? "bg-emerald-800/90 text-white shadow-sm"
                           : "bg-emerald-800 group-hover:bg-emerald-900 text-white shadow-sm"
                         : isToday
-                          ? "bg-emerald-700 group-hover:bg-emerald-800 text-white ring-2 ring-emerald-400 font-black"
+                          ? isDisabled
+                            ? "bg-emerald-700 text-white ring-2 ring-emerald-400 font-black"
+                            : "bg-emerald-700 group-hover:bg-emerald-800 text-white ring-2 ring-emerald-400 font-black"
                           : isDisabled
                             ? "bg-emerald-950/5 border border-emerald-900/10 text-stone-400"
                             : "bg-emerald-950/5 group-hover:bg-emerald-950/15 border border-emerald-900/15 text-stone-500"
@@ -1681,17 +1736,22 @@ export default function Home({
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between pt-2 border-t border-emerald-950/10 gap-2">
-            {isWorkoutDayOfWeek ? (
+            {!isVip ? (
+              <span className="text-xs text-stone-600 font-medium">
+                Aktifkan Membership untuk mencatat sesi latihan dan menyalakan
+                api konsistensi.
+              </span>
+            ) : isWorkoutDayOfWeek ? (
               <span className="text-xs text-stone-600 font-medium">
                 {weekStreak[todayKey]
-                  ? "🎉 Latihan hari ini sudah ditandai selesai!"
-                  : `Belum latihan untuk hari ${todayFullName}? Selesaikan sesi latihanmu (atau selesaikan 3 latihan) di halaman Latihan.`}
+                  ? "🎉 Latihan hari ini sudah ditandai selesai! (Tersedia kompensasi 1 hari sebelum jika lupa menekan selesai)."
+                  : `Belum latihan untuk hari ${todayFullName}? Selesaikan sesi latihanmu (atau selesaikan 3 latihan) di halaman Latihan. Tersedia kompensasi 1 hari sebelum jika lupa.`}
               </span>
             ) : (
               <div className="flex items-center justify-between w-full gap-2">
                 <span className="text-xs text-stone-600 font-medium">
-                  Hari Minggu tutup (libur). Centang minggu ini tetap tersimpan
-                  hingga Senin.
+                  Hari Minggu tutup (libur). Tersedia kompensasi centang 1 hari
+                  sebelumnya (Sabtu) jika lupa menyelesaikan latihan kemarin.
                 </span>
                 <span className="bg-stone-200/80 text-stone-700 text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full shrink-0">
                   Tutup
