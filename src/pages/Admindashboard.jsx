@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const VALID_NAV_IDS = [
@@ -12,6 +12,15 @@ const VALID_NAV_IDS = [
 ];
 
 const ADMIN_NAV_STORAGE_KEY = "gym_admin_active_nav";
+const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
+const PAID_STATUSES = [
+  "verified",
+  "settlement",
+  "capture",
+  "paid",
+  "success",
+  "active",
+];
 
 const clearAdminHashFromUrl = () => {
   if (typeof window === "undefined") return;
@@ -65,7 +74,7 @@ const getMidnightExpiryIso = (daysToAdd = 30) => {
   ).toISOString();
 };
 
-const formatVipUntilIndo = (value) => {
+const formatVipUntilIndo = (value, isVipActive = true) => {
   if (!value) return "—";
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return String(value);
@@ -77,12 +86,86 @@ const formatVipUntilIndo = (value) => {
   const diffMs = d.getTime() - Date.now();
   if (diffMs > 0) {
     const remainingDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    if (!isVipActive) {
+      return `Dijeda · Sisa ${remainingDays} hari (${dateLabel})`;
+    }
     return `${dateLabel} (${remainingDays} hari lagi)`;
   }
   return `${dateLabel} (Kedaluwarsa)`;
 };
 
-const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
+const formatDateTimeIndo = (value) => {
+  if (!value) return "-";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleString("id-ID", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+};
+
+const formatDateOnlyIndo = (dateStr) => {
+  if (!dateStr) return "Tanpa batas waktu";
+  const d = new Date(`${dateStr}T23:59:59`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+};
+
+const formatHariTanggalBulan = (dateStr) => {
+  if (!dateStr) return "-";
+  const cleanDate = String(dateStr).slice(0, 10);
+  const d = new Date(`${cleanDate}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString("id-ID", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+};
+
+const formatCheckInTimeOnly = (log) => {
+  const raw = log?.check_in_time || log?.checked_in_at || log?.created_at;
+  if (!raw) return "-";
+  const str = String(raw).trim();
+
+  const simpleMatch = str.match(/^(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?$/);
+  if (simpleMatch) {
+    return `${simpleMatch[1].padStart(2, "0")}.${simpleMatch[2]}`;
+  }
+
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleTimeString("id-ID", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  return str;
+};
+
+const formatAttendanceMethodLabel = (method) => {
+  const m = String(method || "")
+    .toLowerCase()
+    .trim();
+  if (m === "qr_scan" || m === "qr" || m.includes("kamera qr")) {
+    return "Scan QR + GPS";
+  }
+  if (m === "daily_code" || m === "code" || m.includes("kode harian")) {
+    return "Kode Harian + GPS";
+  }
+  if (m === "manual_admin") {
+    return "Manual Admin";
+  }
+  return "Absensi Member (QR / Kode)";
+};
 
 const formatRupiahShort = (amount) => {
   const num = Number(amount) || 0;
@@ -91,6 +174,344 @@ const formatRupiahShort = (amount) => {
   }
   return `Rp ${num.toLocaleString("id-ID")}`;
 };
+
+const formatRupiahFull = (amount) =>
+  `Rp ${(Number(amount) || 0).toLocaleString("id-ID")}`;
+
+const formatPaymentMethodLabel = (pay) => {
+  const rawType = String(pay?.payment_type || "").toLowerCase();
+  const rawMethod = String(pay?.payment_method || "");
+  if (rawType === "cash" || rawMethod.toLowerCase().includes("cash")) {
+    return "Tunai (Cash Kasir)";
+  }
+  if (rawType === "credit_card") return "Midtrans · Kartu Kredit/Debit";
+  if (rawType === "bank_transfer" || rawType === "echannel") {
+    return "Midtrans · Transfer Bank (VA)";
+  }
+  if (rawType === "qris" || rawType === "gopay" || rawType === "shopeepay") {
+    return `Midtrans · ${rawType.toUpperCase()}`;
+  }
+  return rawMethod || "Midtrans Online";
+};
+
+const matchesTextByPrefix = (candidates = [], rawQuery = "") => {
+  const q = String(rawQuery || "")
+    .toLowerCase()
+    .trim();
+  if (!q) return true;
+
+  return candidates.some((val) => {
+    const clean = String(val || "")
+      .toLowerCase()
+      .trim();
+    if (!clean) return false;
+    if (clean.startsWith(q)) return true;
+    const words = clean.split(/[\s._-]+/).filter(Boolean);
+    return words.some((w) => w.startsWith(q));
+  });
+};
+
+const matchesMemberQuery = (member, rawQuery) => {
+  const q = String(rawQuery || "")
+    .toLowerCase()
+    .trim();
+  if (!q) return true;
+  const fullName = String(member?.full_name || "");
+  const fullEmail = String(member?.email || "");
+  const emailUsername = fullEmail.split("@")[0] || "";
+
+  if (q.includes("@")) {
+    return fullEmail.toLowerCase().startsWith(q);
+  }
+  return matchesTextByPrefix([fullName, emailUsername], q);
+};
+
+function AdminDropdown({
+  value,
+  options,
+  onChange,
+  placeholder = "Pilih opsi...",
+  className = "",
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
+
+  const selectedOption = options.find((opt) => opt.value === value);
+
+  return (
+    <div ref={containerRef} className={`relative ${className}`}>
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="w-full bg-[#F4F2EC] hover:bg-[#ebe7dd] border border-stone-200/80 rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800 flex items-center justify-between gap-2 transition-all cursor-pointer"
+      >
+        <span className="truncate">
+          {selectedOption ? selectedOption.label : placeholder}
+        </span>
+        <svg
+          className={`w-3.5 h-3.5 text-stone-500 shrink-0 transition-transform duration-200 ${
+            isOpen ? "rotate-180" : ""
+          }`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          viewBox="0 0 24 24"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M19 9l-7 7-7-7"
+          />
+        </svg>
+      </button>
+
+      {isOpen && (
+        <div className="animate-dropdownPop absolute right-0 left-0 mt-1.5 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-40 max-h-60 overflow-y-auto">
+          {options.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  onChange(opt.value);
+                  setIsOpen(false);
+                }}
+                className={`w-full px-3.5 py-2.5 rounded-xl text-left text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                  isSelected
+                    ? "bg-[#0e4d35] text-white"
+                    : "text-stone-700 hover:bg-[#E3F1EA] hover:text-[#0e4d35]"
+                }`}
+              >
+                <span className="truncate">{opt.label}</span>
+                {isSelected && <span className="text-[10px]">✓</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AnnouncementCalendarDropdown({ valueDateStr, onChangeDateStr }) {
+  const [isOpen, setIsOpen] = useState(false);
+  const containerRef = useRef(null);
+
+  const initialDate = useMemo(() => {
+    if (valueDateStr) {
+      const parsed = new Date(`${valueDateStr}T00:00:00`);
+      if (!Number.isNaN(parsed.getTime())) return parsed;
+    }
+    return new Date();
+  }, [valueDateStr]);
+
+  const [viewYear, setViewYear] = useState(initialDate.getFullYear());
+  const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
+
+  const todayStr = getTodayDateString();
+
+  const applyPresetDays = (days) => {
+    if (days === null) {
+      onChangeDateStr("");
+      setIsOpen(false);
+      return;
+    }
+    const target = new Date();
+    target.setDate(target.getDate() + days);
+    const y = target.getFullYear();
+    const m = String(target.getMonth() + 1).padStart(2, "0");
+    const d = String(target.getDate()).padStart(2, "0");
+    const formatted = `${y}-${m}-${d}`;
+    onChangeDateStr(formatted);
+    setViewYear(y);
+    setViewMonth(target.getMonth());
+    setIsOpen(false);
+  };
+
+  const monthLabel = new Date(viewYear, viewMonth, 1).toLocaleDateString(
+    "id-ID",
+    {
+      month: "long",
+      year: "numeric",
+    },
+  );
+
+  const firstDayOfMonth = new Date(viewYear, viewMonth, 1).getDay();
+  const startOffset = firstDayOfMonth === 0 ? 6 : firstDayOfMonth - 1;
+  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+
+  const calendarCells = [];
+  for (let i = 0; i < startOffset; i += 1) {
+    calendarCells.push(null);
+  }
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const cellDateStr = `${viewYear}-${String(viewMonth + 1).padStart(
+      2,
+      "0",
+    )}-${String(day).padStart(2, "0")}`;
+    calendarCells.push({ day, dateStr: cellDateStr });
+  }
+
+  const handlePrevMonth = () => {
+    if (viewMonth === 0) {
+      setViewMonth(11);
+      setViewYear((y) => y - 1);
+    } else {
+      setViewMonth((m) => m - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (viewMonth === 11) {
+      setViewMonth(0);
+      setViewYear((y) => y + 1);
+    } else {
+      setViewMonth((m) => m + 1);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="w-full bg-[#F4F2EC] hover:bg-[#ebe7dd] border border-stone-200/80 rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800 flex items-center justify-between gap-2 transition-all cursor-pointer"
+      >
+        <span className="truncate">
+          {valueDateStr
+            ? `Berlaku s/d ${formatDateOnlyIndo(valueDateStr)}`
+            : "Tanpa batas waktu (Aktif terus)"}
+        </span>
+        <svg
+          className={`w-3.5 h-3.5 text-stone-500 shrink-0 transition-transform duration-200 ${
+            isOpen ? "rotate-180" : ""
+          }`}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          viewBox="0 0 24 24"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M19 9l-7 7-7-7"
+          />
+        </svg>
+      </button>
+
+      {isOpen && (
+        <div className="animate-dropdownPop absolute left-0 mt-1.5 w-80 bg-white border border-stone-200/90 rounded-2xl shadow-2xl p-3.5 z-50 space-y-3">
+          <div className="flex flex-wrap gap-1.5 border-b border-stone-100 pb-2.5">
+            {[
+              { label: "1 Hari", days: 1 },
+              { label: "3 Hari", days: 3 },
+              { label: "7 Hari", days: 7 },
+              { label: "30 Hari", days: 30 },
+              { label: "Tanpa Batas", days: null },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => applyPresetDays(preset.days)}
+                className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition-colors ${
+                  preset.days === null && !valueDateStr
+                    ? "bg-[#0e4d35] text-white"
+                    : "bg-[#F4F2EC] hover:bg-[#E3F1EA] text-stone-700 hover:text-[#0e4d35]"
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between px-1">
+            <button
+              type="button"
+              onClick={handlePrevMonth}
+              className="w-7 h-7 rounded-lg bg-[#F4F2EC] hover:bg-stone-200 text-stone-700 text-xs font-bold flex items-center justify-center cursor-pointer"
+            >
+              ‹
+            </button>
+            <span className="text-xs font-bold text-stone-900 capitalize">
+              {monthLabel}
+            </span>
+            <button
+              type="button"
+              onClick={handleNextMonth}
+              className="w-7 h-7 rounded-lg bg-[#F4F2EC] hover:bg-stone-200 text-stone-700 text-xs font-bold flex items-center justify-center cursor-pointer"
+            >
+              ›
+            </button>
+          </div>
+
+          <div className="grid grid-cols-7 gap-1 text-center">
+            {["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"].map((dName) => (
+              <span
+                key={dName}
+                className="text-[10px] font-bold text-stone-400 py-1"
+              >
+                {dName}
+              </span>
+            ))}
+
+            {calendarCells.map((cell, idx) => {
+              if (!cell) {
+                return <span key={`empty-${idx}`} className="h-7" />;
+              }
+              const isPast = cell.dateStr < todayStr;
+              const isSelected = cell.dateStr === valueDateStr;
+              const isToday = cell.dateStr === todayStr;
+
+              return (
+                <button
+                  key={cell.dateStr}
+                  type="button"
+                  disabled={isPast}
+                  onClick={() => {
+                    onChangeDateStr(cell.dateStr);
+                    setIsOpen(false);
+                  }}
+                  className={`h-7 rounded-lg text-[11px] font-bold transition-colors ${
+                    isPast
+                      ? "text-stone-300 cursor-not-allowed"
+                      : isSelected
+                        ? "bg-[#0e4d35] text-white cursor-pointer"
+                        : isToday
+                          ? "bg-[#E3F1EA] text-[#0e4d35] cursor-pointer"
+                          : "text-stone-700 hover:bg-[#F4F2EC] cursor-pointer"
+                  }`}
+                >
+                  {cell.day}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function AdminDashboard({
   isAdmin = false,
@@ -103,11 +524,40 @@ export default function AdminDashboard({
   const [isLoading, setIsLoading] = useState(true);
   const [dbError, setDbError] = useState("");
   const [toastMessage, setToastMessage] = useState("");
-  const [globalSearch, setGlobalSearch] = useState("");
+  const [printMode, setPrintMode] = useState("report");
+
+  const [isBellOpen, setIsBellOpen] = useState(false);
+  const [seenMidtransIds, setSeenMidtransIds] = useState(() => {
+    try {
+      const saved = localStorage.getItem("gym_admin_seen_midtrans");
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+  const bellDropdownRef = useRef(null);
+
+  const [isAllTodayCheckInModalOpen, setIsAllTodayCheckInModalOpen] =
+    useState(false);
+  const [dashboardCheckInSearch, setDashboardCheckInSearch] = useState("");
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (
+        bellDropdownRef.current &&
+        !bellDropdownRef.current.contains(e.target)
+      ) {
+        setIsBellOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
 
   const setActiveNav = useCallback((nextNav) => {
     const resolved = VALID_NAV_IDS.includes(nextNav) ? nextNav : "dashboard";
     setActiveNavState(resolved);
+    setIsBellOpen(false);
     try {
       localStorage.setItem(ADMIN_NAV_STORAGE_KEY, resolved);
       clearAdminHashFromUrl();
@@ -127,37 +577,31 @@ export default function AdminDashboard({
     }
   };
 
-  const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false);
-  const exportDropdownRef = useRef(null);
+  const cleanAdminDisplayName = useMemo(() => {
+    const raw = String(adminEmail || "").trim();
+    if (!raw) return "Akses penuh";
+    return raw.replace(/@gmail\.com$/i, "");
+  }, [adminEmail]);
 
-  useEffect(() => {
-    const handleOutside = (e) => {
-      if (
-        exportDropdownRef.current &&
-        !exportDropdownRef.current.contains(e.target)
-      ) {
-        setIsExportDropdownOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
-  }, []);
-
+  // Data Utama
   const [members, setMembers] = useState([]);
   const [todayLogs, setTodayLogs] = useState([]);
-  const [weekLogs, setWeekLogs] = useState([]);
+  const [allLogs, setAllLogs] = useState([]);
   const [payments, setPayments] = useState([]);
   const [announcements, setAnnouncements] = useState([]);
   const [gymSettings, setGymSettings] = useState({
     gym_name: "GYM.",
     gym_address: "",
+    whatsapp_number: "",
+    operational_hours: "Senin–Sabtu, 08.00 – 23.00 WIB",
     latitude: "",
     longitude: "",
     radius_meters: 80,
-    max_capacity: 30,
     auto_checkout_minutes: 120,
+    gps_validation_enabled: true,
   });
 
+  // State Halaman QR & Absensi
   const [dailySalt, setDailySalt] = useState(() => {
     const saved = localStorage.getItem(
       `gym_daily_salt_${getTodayDateString()}`,
@@ -169,21 +613,68 @@ export default function AdminDashboard({
   );
   const [isSyncingCode, setIsSyncingCode] = useState(false);
   const [manualMemberId, setManualMemberId] = useState("");
+  const [manualMemberQuery, setManualMemberQuery] = useState("");
+  const [isManualDropdownOpen, setIsManualDropdownOpen] = useState(false);
+  const [qrAttendanceSearch, setQrAttendanceSearch] = useState("");
+  const manualDropdownRef = useRef(null);
   const [chartRange, setChartRange] = useState("week");
 
-  const [memberFilter, setMemberFilter] = useState("all");
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (
+        manualDropdownRef.current &&
+        !manualDropdownRef.current.contains(e.target)
+      ) {
+        setIsManualDropdownOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
 
+  // State Halaman Member (VIP, Bekukan Akun, & Hapus Akun Kosong)
+  const [memberFilter, setMemberFilter] = useState("all");
+  const [memberSearch, setMemberSearch] = useState("");
+  const [vipConfirmModal, setVipConfirmModal] = useState(null);
+  const [isUpdatingVip, setIsUpdatingVip] = useState(false);
+  const [suspendConfirmModal, setSuspendConfirmModal] = useState(null);
+  const [suspendReasonInput, setSuspendReasonInput] = useState("");
+  const [isUpdatingSuspend, setIsUpdatingSuspend] = useState(false);
+  const [deleteMemberModal, setDeleteMemberModal] = useState(null);
+  const [isDeletingMember, setIsDeletingMember] = useState(false);
+
+  // State Halaman Pengumuman
   const [annTitle, setAnnTitle] = useState("");
   const [annTag, setAnnTag] = useState("INFO GYM");
+  const [annTarget, setAnnTarget] = useState("home");
+  const [annExpireDate, setAnnExpireDate] = useState("");
   const [annContent, setAnnContent] = useState("");
   const [isSavingAnn, setIsSavingAnn] = useState(false);
 
+  // State Halaman Membership & Pembayaran
+  const [paymentSearch, setPaymentSearch] = useState("");
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState("all");
+  const [paymentConfirmModal, setPaymentConfirmModal] = useState(null);
+  const [receiptPreview, setReceiptPreview] = useState(null);
+  const [isProcessingPaymentAction, setIsProcessingPaymentAction] =
+    useState(false);
+
+  // State Halaman Laporan
+  const [reportPeriod, setReportPeriod] = useState("month");
+  const [reportTab, setReportTab] = useState("finance");
+  const [isReportTableExpanded, setIsReportTableExpanded] = useState(false);
+
+  useEffect(() => {
+    setIsReportTableExpanded(false);
+  }, [reportPeriod, reportTab]);
+
+  // State Halaman Pengaturan
   const [isGettingGps, setIsGettingGps] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
   const showToast = (msg) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(""), 3200);
+    setTimeout(() => setToastMessage(""), 3400);
   };
 
   const ensureDailyCodeInDb = useCallback(
@@ -228,6 +719,20 @@ export default function AdminDashboard({
     [userId],
   );
 
+  const ensureFreshSession = useCallback(async () => {
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      const expiresAtMs = (session?.expires_at || 0) * 1000;
+      if (!session || expiresAtMs - Date.now() < 120_000) {
+        await supabase.auth.refreshSession();
+      }
+    } catch {
+      // Abaikan jika refresh berjalan di latar belakang
+    }
+  }, []);
+
   const fetchAllAdminData = useCallback(
     async (silent = false) => {
       if (!isAdmin) return;
@@ -235,73 +740,78 @@ export default function AdminDashboard({
       setDbError("");
 
       try {
+        await ensureFreshSession();
         const today = getTodayDateString();
-        const nowObj = new Date();
-        const dayOfWeek = nowObj.getDay();
-        const diffToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
-        const mondayObj = new Date(
-          nowObj.getFullYear(),
-          nowObj.getMonth(),
-          nowObj.getDate() - diffToMonday,
-        );
-        const firstOfMonthObj = new Date(
-          nowObj.getFullYear(),
-          nowObj.getMonth(),
-          1,
-        );
-        const earliestChartDate =
-          mondayObj < firstOfMonthObj ? mondayObj : firstOfMonthObj;
-        const earliestChartDateStr = `${earliestChartDate.getFullYear()}-${String(
-          earliestChartDate.getMonth() + 1,
-        ).padStart(2, "0")}-${String(earliestChartDate.getDate()).padStart(
-          2,
-          "0",
-        )}`;
 
-        const [
+        const runQueries = async () =>
+          Promise.all([
+            supabase
+              .from("profiles")
+              .select("*")
+              .neq("role", "admin")
+              .order("created_at", { ascending: false }),
+            supabase
+              .from("gym_attendance_logs")
+              .select("*")
+              .eq("check_in_date", today)
+              .order("created_at", { ascending: false }),
+            supabase
+              .from("gym_attendance_logs")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .limit(1000),
+            supabase
+              .from("gym_payments")
+              .select("*")
+              .order("created_at", { ascending: false }),
+            supabase
+              .from("gym_announcements")
+              .select("*")
+              .order("created_at", { ascending: false }),
+            supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
+          ]);
+
+        let [
           membersRes,
           todayLogsRes,
-          historyLogsRes,
+          allLogsRes,
           paymentsRes,
           annRes,
           settingsRes,
-        ] = await Promise.all([
-          supabase
-            .from("profiles")
-            .select("*")
-            .neq("role", "admin")
-            .order("created_at", { ascending: false }),
-          supabase
-            .from("gym_attendance_logs")
-            .select("*")
-            .eq("check_in_date", today)
-            .order("created_at", { ascending: false }),
-          supabase
-            .from("gym_attendance_logs")
-            .select("id, check_in_date")
-            .gte("check_in_date", earliestChartDateStr),
-          supabase
-            .from("gym_payments")
-            .select("*")
-            .order("created_at", { ascending: false }),
-          supabase
-            .from("gym_announcements")
-            .select("*")
-            .order("created_at", { ascending: false }),
-          supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
-        ]);
+        ] = await runQueries();
 
-        const firstError =
+        const rawErr =
+          membersRes.error ||
+          todayLogsRes.error ||
+          settingsRes.error ||
+          paymentsRes.error;
+
+        if (
+          rawErr &&
+          String(rawErr.message || "")
+            .toLowerCase()
+            .includes("jwt")
+        ) {
+          await supabase.auth.refreshSession();
+          [
+            membersRes,
+            todayLogsRes,
+            allLogsRes,
+            paymentsRes,
+            annRes,
+            settingsRes,
+          ] = await runQueries();
+        }
+
+        const finalError =
           membersRes.error || todayLogsRes.error || settingsRes.error;
 
-        if (firstError) {
-          setDbError(
-            `Database admin belum lengkap atau akses ditolak: ${firstError.message}`,
-          );
+        if (finalError) {
+          setDbError(`Kendala memuat data: ${finalError.message}`);
         } else {
           setMembers(membersRes.data || []);
           setTodayLogs(todayLogsRes.data || []);
-          setWeekLogs(historyLogsRes.data || []);
+          setAllLogs(allLogsRes.data || []);
           setPayments(paymentsRes.data || []);
           setAnnouncements(annRes.data || []);
 
@@ -315,12 +825,20 @@ export default function AdminDashboard({
                 settingsRes.data.gym_address !== null
                   ? settingsRes.data.gym_address
                   : fallbackAddress,
+              whatsapp_number: settingsRes.data.whatsapp_number || "",
+              operational_hours:
+                settingsRes.data.operational_hours ||
+                "Senin–Sabtu, 08.00 – 23.00 WIB",
               latitude: settingsRes.data.latitude ?? "",
               longitude: settingsRes.data.longitude ?? "",
               radius_meters: settingsRes.data.radius_meters ?? 80,
-              max_capacity: settingsRes.data.max_capacity ?? 30,
               auto_checkout_minutes:
                 settingsRes.data.auto_checkout_minutes ?? 120,
+              gps_validation_enabled:
+                settingsRes.data.gps_validation_enabled !== undefined &&
+                settingsRes.data.gps_validation_enabled !== null
+                  ? Boolean(settingsRes.data.gps_validation_enabled)
+                  : true,
             });
           }
 
@@ -330,13 +848,13 @@ export default function AdminDashboard({
       } catch (err) {
         console.error("Gagal memuat dashboard admin:", err);
         if (!silent) {
-          setDbError("Terjadi kendala saat menghubungkan ke Supabase.");
+          setDbError("Terjadi kendala saat menghubungkan ke server.");
         }
       } finally {
         if (!silent) setIsLoading(false);
       }
     },
-    [isAdmin, dailySalt, ensureDailyCodeInDb],
+    [isAdmin, dailySalt, ensureDailyCodeInDb, ensureFreshSession],
   );
 
   useEffect(() => {
@@ -375,8 +893,11 @@ export default function AdminDashboard({
     );
   }
 
-  // ==================== KALKULASI KPI & STATUS REAL-TIME ====================
+  // ==================== KALKULASI KPI & NOTIFIKASI REAL-TIME ====================
   const nowMs = Date.now();
+  const todayStr = getTodayDateString();
+  const currentMonthPrefix = todayStr.slice(0, 7);
+
   const autoTimeoutMs =
     (Number(gymSettings.auto_checkout_minutes) || 120) * 60 * 1000;
 
@@ -390,35 +911,63 @@ export default function AdminDashboard({
   });
 
   const insideCount = currentlyInsideLogs.length;
-  const maxCapacity = Math.max(1, Number(gymSettings.max_capacity) || 30);
-  const capacityPercent = Math.min(
-    100,
-    Math.round((insideCount / maxCapacity) * 100),
-  );
-
   const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
-  const newMembersThisWeek = members.filter(
+  const newAccountsThisWeek = members.filter(
     (m) => new Date(m.created_at).getTime() >= sevenDaysAgoMs,
   ).length;
 
-  const vipMembersCount = members.filter((m) => Boolean(m.is_vip)).length;
-  const todayStr = getTodayDateString();
-  const currentMonthPrefix = todayStr.slice(0, 7);
+  const vipMembersCount = members.filter(
+    (m) => Boolean(m.is_vip) && !m.is_suspended,
+  ).length;
 
-  const paidStatuses = ["verified", "settlement", "capture", "paid"];
   const monthlyRevenue = payments
     .filter(
       (p) =>
-        paidStatuses.includes((p.status || "").toLowerCase()) &&
-        (p.created_at || "").startsWith(currentMonthPrefix),
+        PAID_STATUSES.includes(String(p.status || "").toLowerCase()) &&
+        String(p.created_at || "").startsWith(currentMonthPrefix),
     )
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
+  const monthlyLogsCount = allLogs.filter((l) =>
+    String(l.check_in_date || "").startsWith(currentMonthPrefix),
+  ).length;
+
   const pendingPayments = payments.filter(
-    (p) => (p.status || "").toLowerCase() === "pending",
+    (p) => String(p.status || "").toLowerCase() === "pending",
   );
 
-  // Kalkulasi Grafik Kunjungan (Reset setiap Senin untuk "Minggu ini" & tanggal 1 untuk "Bulan ini")
+  const unreadMidtransToday = payments.filter((p) => {
+    const statusLower = String(p.status || "").toLowerCase();
+    const isPaid = PAID_STATUSES.includes(statusLower);
+    const isCash =
+      String(p.payment_type || "").toLowerCase() === "cash" ||
+      String(p.payment_method || "")
+        .toLowerCase()
+        .includes("cash");
+    const isToday = String(p.created_at || "").startsWith(todayStr);
+    const txKey = String(p.id || p.order_id);
+    return isPaid && !isCash && isToday && !seenMidtransIds.includes(txKey);
+  });
+
+  const totalBellNotifications =
+    pendingPayments.length + unreadMidtransToday.length;
+
+  const handleMarkMidtransSeen = () => {
+    const newIds = Array.from(
+      new Set([
+        ...seenMidtransIds,
+        ...unreadMidtransToday.map((p) => String(p.id || p.order_id)),
+      ]),
+    );
+    setSeenMidtransIds(newIds);
+    try {
+      localStorage.setItem("gym_admin_seen_midtrans", JSON.stringify(newIds));
+    } catch {
+      // Abaikan
+    }
+  };
+
+  // Kalkulasi Grafik Kunjungan
   const nowDateObj = new Date();
   const currentDow = nowDateObj.getDay();
   const diffToMonday = currentDow === 0 ? 6 : currentDow - 1;
@@ -431,7 +980,7 @@ export default function AdminDashboard({
     mondayDateObj.getMonth() + 1,
   ).padStart(2, "0")}-${String(mondayDateObj.getDate()).padStart(2, "0")}`;
 
-  const filteredChartLogs = weekLogs.filter((l) => {
+  const filteredChartLogs = allLogs.filter((l) => {
     if (!l.check_in_date) return false;
     if (chartRange === "week") {
       return l.check_in_date >= startOfWeekStr;
@@ -451,43 +1000,136 @@ export default function AdminDashboard({
   });
   const maxChartVal = Math.max(10, ...dailyChartData.map((d) => d.count));
 
-  // ==================== EXPORT EXCEL (.XLS) & PDF ====================
+  // ==================== FILTER & DATA HALAMAN LAPORAN ====================
+  const reportPayments = useMemo(() => {
+    return payments.filter((p) => {
+      const isPaid = PAID_STATUSES.includes(
+        String(p.status || "").toLowerCase(),
+      );
+      if (!isPaid) return false;
+      const created = String(p.created_at || "");
+      if (reportPeriod === "today") return created.startsWith(todayStr);
+      if (reportPeriod === "month")
+        return created.startsWith(currentMonthPrefix);
+      return true;
+    });
+  }, [payments, reportPeriod, todayStr, currentMonthPrefix]);
+
+  const reportLogs = useMemo(() => {
+    return allLogs.filter((l) => {
+      const dStr = String(l.check_in_date || "");
+      if (reportPeriod === "today") return dStr === todayStr;
+      if (reportPeriod === "month") return dStr.startsWith(currentMonthPrefix);
+      return true;
+    });
+  }, [allLogs, reportPeriod, todayStr, currentMonthPrefix]);
+
+  const reportRevenueTotal = useMemo(
+    () => reportPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0),
+    [reportPayments],
+  );
+
+  const packageBreakdown = useMemo(() => {
+    const groups = [
+      {
+        id: "new_member",
+        label: "Member Baru",
+        desc: "Paket registrasi + bulan ke-1",
+        count: 0,
+        total: 0,
+      },
+      {
+        id: "renewal",
+        label: "Member Lama",
+        desc: "Perpanjangan bulanan",
+        count: 0,
+        total: 0,
+      },
+      {
+        id: "daily",
+        label: "Harian (Visit)",
+        desc: "Tiket akses kunjungan harian",
+        count: 0,
+        total: 0,
+      },
+    ];
+
+    reportPayments.forEach((p) => {
+      const nameLower = String(p.plan_name || "").toLowerCase();
+      const amt = Number(p.amount) || 0;
+      if (nameLower.includes("member lama")) {
+        groups[1].count += 1;
+        groups[1].total += amt;
+      } else if (nameLower.includes("harian")) {
+        groups[2].count += 1;
+        groups[2].total += amt;
+      } else {
+        groups[0].count += 1;
+        groups[0].total += amt;
+      }
+    });
+
+    return groups;
+  }, [reportPayments]);
+
+  const reportPeriodLabel =
+    reportPeriod === "today"
+      ? `Hari Ini (${todayStr})`
+      : reportPeriod === "month"
+        ? `Bulan Ini (${currentMonthPrefix})`
+        : "Semua Waktu";
+
+  const activeReportListCount =
+    reportTab === "finance" ? reportPayments.length : reportLogs.length;
+
+  const displayedReportPayments = isReportTableExpanded
+    ? reportPayments
+    : reportPayments.slice(0, 5);
+
+  const displayedReportLogs = isReportTableExpanded
+    ? reportLogs
+    : reportLogs.slice(0, 5);
+
+  // ==================== EXPORT EXCEL (.XLS) & PRINT ====================
   const handleExportExcel = () => {
-    setIsExportDropdownOpen(false);
     const reportHtml = `
       <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
       <head><meta charset="UTF-8" /></head>
       <body>
-        <h2>LAPORAN OPERASIONAL ${gymSettings.gym_name} (${todayStr})</h2>
+        <h2>LAPORAN OPERASIONAL ${gymSettings.gym_name} — ${reportPeriodLabel}</h2>
         <table border="1">
-          <tr><th>Total Member</th><th>Member VIP</th><th>Check-In Hari Ini</th><th>Pendapatan Bulan Ini</th></tr>
-          <tr><td>${members.length}</td><td>${vipMembersCount}</td><td>${todayLogs.length}</td><td>Rp ${monthlyRevenue.toLocaleString("id-ID")}</td></tr>
+          <tr><th>Total Pendapatan</th><th>Transaksi Lunas</th><th>Total Kunjungan Bulan Ini</th><th>Member VIP Aktif</th></tr>
+          <tr><td>Rp ${reportRevenueTotal.toLocaleString("id-ID")}</td><td>${reportPayments.length} transaksi</td><td>${monthlyLogsCount} kunjungan</td><td>${vipMembersCount} dari ${members.length} akun</td></tr>
         </table>
         <br/>
-        <h3>DAFTAR KEHADIRAN HARI INI (${todayStr})</h3>
+        <h3>RINCIAN TRANSAKSI KEUANGAN (${reportPeriodLabel})</h3>
         <table border="1">
-          <tr><th>Nama Member</th><th>Email</th><th>Status VIP</th><th>Jam Masuk</th><th>Status</th><th>Metode</th></tr>
+          <tr><th>No. Invoice</th><th>Tanggal</th><th>Nama Member</th><th>Paket</th><th>Metode</th><th>Nominal</th></tr>
           ${
-            todayLogs.length === 0
-              ? `<tr><td colspan="6">Belum ada kehadiran hari ini</td></tr>`
-              : todayLogs
+            reportPayments.length === 0
+              ? `<tr><td colspan="6">Belum ada transaksi lunas pada periode ini</td></tr>`
+              : reportPayments
                   .map(
-                    (l) =>
-                      `<tr><td>${l.member_name}</td><td>${l.member_email || "-"}</td><td>${l.is_vip ? "VIP" : "Gratis"}</td><td>${l.check_in_time}</td><td>${l.status === "checked_out" ? "Sudah Keluar" : "Di Dalam Gym"}</td><td>${l.method}</td></tr>`,
+                    (p) =>
+                      `<tr><td>${p.order_id || "-"}</td><td>${formatDateTimeIndo(p.created_at)}</td><td>${p.member_name || "-"}</td><td>${p.plan_name || "-"}</td><td>${formatPaymentMethodLabel(p)}</td><td>Rp ${(Number(p.amount) || 0).toLocaleString("id-ID")}</td></tr>`,
                   )
                   .join("")
           }
         </table>
         <br/>
-        <h3>DATA SELURUH MEMBER</h3>
+        <h3>DAFTAR KEHADIRAN (${reportPeriodLabel})</h3>
         <table border="1">
-          <tr><th>Nama</th><th>Email</th><th>Paket</th><th>VIP Berlaku Hingga</th></tr>
-          ${members
-            .map(
-              (m) =>
-                `<tr><td>${m.full_name || "Member"}</td><td>${m.email}</td><td>${m.is_vip ? "VIP" : "Gratis"}</td><td>${formatVipUntilIndo(m.vip_until)}</td></tr>`,
-            )
-            .join("")}
+          <tr><th>Tanggal</th><th>Nama Member</th><th>Email</th><th>Status VIP</th><th>Jam Masuk</th><th>Metode</th></tr>
+          ${
+            reportLogs.length === 0
+              ? `<tr><td colspan="6">Belum ada kehadiran pada periode ini</td></tr>`
+              : reportLogs
+                  .map(
+                    (l) =>
+                      `<tr><td>${formatHariTanggalBulan(l.check_in_date)}</td><td>${l.member_name}</td><td>${l.member_email || "-"}</td><td>${l.is_vip ? "VIP" : "Gratis"}</td><td>${formatCheckInTimeOnly(l)}</td><td>${formatAttendanceMethodLabel(l.method)}</td></tr>`,
+                  )
+                  .join("")
+          }
         </table>
       </body>
       </html>
@@ -499,7 +1141,7 @@ export default function AdminDashboard({
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `Laporan-GYM-${todayStr}.xls`;
+    link.download = `Laporan-GYM-${reportPeriod}-${todayStr}.xls`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -507,8 +1149,15 @@ export default function AdminDashboard({
     showToast("Laporan Excel berhasil diunduh!");
   };
 
-  const handlePrintPdf = () => {
-    setIsExportDropdownOpen(false);
+  const handlePrintQrPoster = () => {
+    setPrintMode("qr");
+    setTimeout(() => {
+      window.print();
+    }, 150);
+  };
+
+  const handlePrintReportPdf = () => {
+    setPrintMode("report");
     setTimeout(() => {
       window.print();
     }, 150);
@@ -554,11 +1203,46 @@ export default function AdminDashboard({
     }
   };
 
+  const manualFilteredMembers = useMemo(() => {
+    return members.filter(
+      (m) => !m.is_suspended && matchesMemberQuery(m, manualMemberQuery),
+    );
+  }, [members, manualMemberQuery]);
+
+  const filteredQrTodayLogs = useMemo(() => {
+    if (!qrAttendanceSearch.trim()) return todayLogs;
+    return todayLogs.filter((l) => {
+      const emailUser = String(l.member_email || "").split("@")[0];
+      return matchesTextByPrefix(
+        [l.member_name, emailUser],
+        qrAttendanceSearch,
+      );
+    });
+  }, [todayLogs, qrAttendanceSearch]);
+
+  const filteredDashboardModalLogs = useMemo(() => {
+    if (!dashboardCheckInSearch.trim()) return todayLogs;
+    return todayLogs.filter((l) => {
+      const emailUser = String(l.member_email || "").split("@")[0];
+      return matchesTextByPrefix(
+        [l.member_name, emailUser],
+        dashboardCheckInSearch,
+      );
+    });
+  }, [todayLogs, dashboardCheckInSearch]);
+
   const handleManualCheckIn = async (e) => {
     e.preventDefault();
     if (!manualMemberId) return;
     const targetMember = members.find((m) => m.id === manualMemberId);
     if (!targetMember) return;
+
+    if (targetMember.is_suspended) {
+      showToast(
+        `Akun ${targetMember.full_name || targetMember.email} sedang dibekukan dan tidak dapat check-in.`,
+      );
+      return;
+    }
 
     const alreadyInside = currentlyInsideLogs.some(
       (l) => l.user_id === targetMember.id,
@@ -599,7 +1283,9 @@ export default function AdminDashboard({
       showToast(`Gagal check-in: ${error.message}`);
     } else if (data) {
       setTodayLogs((prev) => [data, ...prev]);
+      setAllLogs((prev) => [data, ...prev]);
       setManualMemberId("");
+      setManualMemberQuery("");
       showToast(`Check-in berhasil untuk ${data.member_name}`);
     }
   };
@@ -632,173 +1318,213 @@ export default function AdminDashboard({
     }
   };
 
-  // ==================== HANDLER MEMBER & PEMBAYARAN ====================
-  const handleToggleVip = async (member) => {
-    const nextVip = !member.is_vip;
-    const hasRemainingDays =
-      member.vip_until && new Date(member.vip_until).getTime() > Date.now();
+  // ==================== HANDLER KONFIRMASI TOGGLE VIP MEMBER ====================
+  const handleConfirmToggleVip = async () => {
+    if (!vipConfirmModal || isUpdatingVip) return;
+    const { member, nextVip, hasRemaining } = vipConfirmModal;
+    setIsUpdatingVip(true);
 
-    // Pertahankan vip_until yang masih tersisa saat dinonaktifkan maupun saat diaktifkan kembali
-    const nextExpiry = nextVip
-      ? hasRemainingDays
-        ? member.vip_until
-        : getMidnightExpiryIso(30)
-      : hasRemainingDays
-        ? member.vip_until
-        : null;
-
-    const { error } = await supabase
-      .from("profiles")
-      .update({
-        is_vip: nextVip,
-        vip_until: nextExpiry,
-        is_registered_member: nextVip ? true : member.is_registered_member,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", member.id);
-
-    if (!error) {
-      setMembers((prev) =>
-        prev.map((m) =>
-          m.id === member.id
-            ? { ...m, is_vip: nextVip, vip_until: nextExpiry }
-            : m,
-        ),
-      );
-      showToast(
-        nextVip
-          ? hasRemainingDays
-            ? `VIP diaktifkan kembali (${formatVipUntilIndo(nextExpiry)}) untuk ${member.full_name || member.email}`
-            : `VIP aktif 30 hari untuk ${member.full_name || member.email}`
-          : `Status VIP dinonaktifkan sementara (sisa durasi tetap tersimpan).`,
-      );
-    } else {
-      showToast(`Gagal mengubah status VIP: ${error.message}`);
-    }
-  };
-
-  const handleVerifyPayment = async (payment) => {
-    const durationDays =
-      Number(payment.duration_days) ||
-      ((payment.plan_name || "").toLowerCase().includes("harian") ? 1 : 30);
-    const nextExpiry = getMidnightExpiryIso(durationDays);
-
-    const { error: payErr } = await supabase
-      .from("gym_payments")
-      .update({ status: "verified", vip_until: nextExpiry })
-      .eq("id", payment.id);
-
-    if (!payErr) {
-      if (payment.user_id) {
-        await supabase
-          .from("profiles")
-          .update({
-            is_vip: true,
-            vip_until: nextExpiry,
-            is_registered_member: durationDays >= 30,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", payment.user_id);
-      }
-      setPayments((prev) =>
-        prev.map((p) =>
-          p.id === payment.id
-            ? { ...p, status: "verified", vip_until: nextExpiry }
-            : p,
-        ),
-      );
-      setMembers((prev) =>
-        prev.map((m) =>
-          m.id === payment.user_id
-            ? { ...m, is_vip: true, vip_until: nextExpiry }
-            : m,
-        ),
-      );
-      showToast(`Pembayaran diverifikasi & VIP aktif!`);
-    }
-  };
-
-  // ==================== HANDLER KOORDINAT GEOFENCING & PENGATURAN ====================
-  const handleCaptureCurrentLocation = () => {
-    if (!navigator.geolocation) {
-      showToast("Browser tidak mendukung GPS / Geolocation.");
-      return;
-    }
-    setIsGettingGps(true);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGymSettings((prev) => ({
-          ...prev,
-          latitude: Number(pos.coords.latitude.toFixed(6)),
-          longitude: Number(pos.coords.longitude.toFixed(6)),
-        }));
-        setIsGettingGps(false);
-        showToast(
-          "Koordinat terdeteksi! Klik 'Simpan Alamat & Koordinat' untuk menyimpan ke database.",
-        );
-      },
-      (err) => {
-        setIsGettingGps(false);
-        showToast(`Gagal mengambil GPS: ${err.message}`);
-      },
-      { enableHighAccuracy: true, timeout: 10000 },
-    );
-  };
-
-  const handleSaveSettings = async (e) => {
-    e.preventDefault();
-    setIsSavingSettings(true);
     try {
-      const cleanedAddress = (gymSettings.gym_address || "").trim();
-      localStorage.setItem("gym_saved_address", cleanedAddress);
+      const nextExpiry = nextVip
+        ? hasRemaining
+          ? member.vip_until
+          : getMidnightExpiryIso(30)
+        : hasRemaining
+          ? member.vip_until
+          : null;
 
-      const payload = {
-        id: 1,
-        gym_name: (gymSettings.gym_name || "").trim() || "GYM.",
-        gym_address: cleanedAddress,
-        latitude:
-          gymSettings.latitude === "" || gymSettings.latitude === null
-            ? null
-            : Number(gymSettings.latitude),
-        longitude:
-          gymSettings.longitude === "" || gymSettings.longitude === null
-            ? null
-            : Number(gymSettings.longitude),
-        radius_meters: Math.max(20, Number(gymSettings.radius_meters) || 80),
-        max_capacity: Math.max(5, Number(gymSettings.max_capacity) || 30),
-        auto_checkout_minutes: Math.max(
-          30,
-          Number(gymSettings.auto_checkout_minutes) || 120,
-        ),
-        updated_at: new Date().toISOString(),
-      };
-
-      const { data, error } = await supabase
-        .from("gym_settings")
-        .upsert(payload, { onConflict: "id" })
-        .select()
-        .single();
+      const { error } = await supabase
+        .from("profiles")
+        .update({
+          is_vip: nextVip,
+          vip_until: nextExpiry,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", member.id);
 
       if (error) {
-        showToast(`Gagal menyimpan ke database: ${error.message}`);
+        showToast(`Gagal mengubah status VIP: ${error.message}`);
       } else {
-        if (data) {
-          setGymSettings((prev) => ({
-            ...prev,
-            gym_name: data.gym_name || prev.gym_name,
-            gym_address: data.gym_address ?? cleanedAddress,
-            latitude: data.latitude ?? "",
-            longitude: data.longitude ?? "",
-            radius_meters: data.radius_meters ?? prev.radius_meters,
-            max_capacity: data.max_capacity ?? prev.max_capacity,
-            auto_checkout_minutes:
-              data.auto_checkout_minutes ?? prev.auto_checkout_minutes,
-          }));
-        }
-        showToast("Alamat & koordinat geofencing gym tersimpan ke database!");
+        await supabase.from("user_home_states").upsert(
+          {
+            user_id: member.id,
+            is_vip: nextVip,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id" },
+        );
+
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === member.id
+              ? { ...m, is_vip: nextVip, vip_until: nextExpiry }
+              : m,
+          ),
+        );
+        showToast(
+          nextVip
+            ? `Akses VIP milik ${member.full_name || member.email} berhasil diaktifkan kembali.`
+            : `Akses VIP milik ${member.full_name || member.email} berhasil dijeda.`,
+        );
       }
     } finally {
-      setIsSavingSettings(false);
+      setIsUpdatingVip(false);
+      setVipConfirmModal(null);
+    }
+  };
+
+  // ==================== HANDLER BEKUKAN / PULIHKAN AKUN MEMBER ====================
+  const handleConfirmSuspendMember = async () => {
+    if (!suspendConfirmModal || isUpdatingSuspend) return;
+    const { member, nextSuspended } = suspendConfirmModal;
+    setIsUpdatingSuspend(true);
+
+    try {
+      const cleanedReason = nextSuspended
+        ? suspendReasonInput.trim() || "Pelanggaran tata tertib gym"
+        : null;
+      const suspendedAt = nextSuspended ? new Date().toISOString() : null;
+
+      const { error } = await supabase
+        .from("profiles")
+        .update({
+          is_suspended: nextSuspended,
+          suspended_reason: cleanedReason,
+          suspended_at: suspendedAt,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", member.id);
+
+      if (error) {
+        showToast(`Gagal memperbarui status akun: ${error.message}`);
+      } else {
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === member.id
+              ? {
+                  ...m,
+                  is_suspended: nextSuspended,
+                  suspended_reason: cleanedReason,
+                  suspended_at: suspendedAt,
+                }
+              : m,
+          ),
+        );
+        showToast(
+          nextSuspended
+            ? `Akun milik ${member.full_name || member.email} berhasil dibekukan.`
+            : `Akun milik ${member.full_name || member.email} berhasil dipulihkan.`,
+        );
+      }
+    } finally {
+      setIsUpdatingSuspend(false);
+      setSuspendConfirmModal(null);
+      setSuspendReasonInput("");
+    }
+  };
+
+  // ==================== HANDLER HAPUS AKUN KOSONG (TANPA AKTIVITAS) ====================
+  const handleConfirmDeleteEmptyMember = async () => {
+    if (!deleteMemberModal || isDeletingMember) return;
+    const target = deleteMemberModal;
+    setIsDeletingMember(true);
+
+    try {
+      const { error } = await supabase.rpc("admin_delete_empty_member", {
+        target_user_id: target.id,
+      });
+
+      if (error) {
+        showToast(`Gagal menghapus akun: ${error.message}`);
+      } else {
+        setMembers((prev) => prev.filter((m) => m.id !== target.id));
+        showToast(
+          `Akun kosong milik ${target.full_name || target.email} berhasil dihapus permanen.`,
+        );
+      }
+    } finally {
+      setIsDeletingMember(false);
+      setDeleteMemberModal(null);
+    }
+  };
+
+  // ==================== HANDLER VERIFIKASI & TOLAK PEMBAYARAN ====================
+  const handleConfirmPaymentAction = async () => {
+    if (!paymentConfirmModal || isProcessingPaymentAction) return;
+    const { payment, action } = paymentConfirmModal;
+    setIsProcessingPaymentAction(true);
+
+    try {
+      if (action === "verify") {
+        const durationDays =
+          Number(payment.duration_days) ||
+          ((payment.plan_name || "").toLowerCase().includes("harian") ? 1 : 30);
+        const nextExpiry = getMidnightExpiryIso(durationDays);
+
+        const { error: payErr } = await supabase
+          .from("gym_payments")
+          .update({ status: "verified", vip_until: nextExpiry })
+          .eq("id", payment.id);
+
+        if (payErr) {
+          showToast(`Gagal memverifikasi pembayaran: ${payErr.message}`);
+        } else {
+          if (payment.user_id) {
+            await supabase
+              .from("profiles")
+              .update({
+                is_vip: true,
+                vip_until: nextExpiry,
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", payment.user_id);
+
+            await supabase.from("user_home_states").upsert(
+              {
+                user_id: payment.user_id,
+                is_vip: true,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: "user_id" },
+            );
+          }
+
+          setPayments((prev) =>
+            prev.map((p) =>
+              p.id === payment.id
+                ? { ...p, status: "verified", vip_until: nextExpiry }
+                : p,
+            ),
+          );
+          setMembers((prev) =>
+            prev.map((m) =>
+              m.id === payment.user_id
+                ? { ...m, is_vip: true, vip_until: nextExpiry }
+                : m,
+            ),
+          );
+          showToast("Pembayaran tunai dikonfirmasi & VIP member aktif!");
+        }
+      } else {
+        const { error: rejectErr } = await supabase
+          .from("gym_payments")
+          .update({ status: "rejected" })
+          .eq("id", payment.id);
+
+        if (rejectErr) {
+          showToast(`Gagal membatalkan pesanan: ${rejectErr.message}`);
+        } else {
+          setPayments((prev) =>
+            prev.map((p) =>
+              p.id === payment.id ? { ...p, status: "rejected" } : p,
+            ),
+          );
+          showToast("Pesanan pembayaran tunai ditolak / dibatalkan.");
+        }
+      }
+    } finally {
+      setIsProcessingPaymentAction(false);
+      setPaymentConfirmModal(null);
     }
   };
 
@@ -808,23 +1534,55 @@ export default function AdminDashboard({
     if (!annTitle.trim() || !annContent.trim() || isSavingAnn) return;
     setIsSavingAnn(true);
     try {
-      const { data, error } = await supabase
+      const expiresAtIso = annExpireDate
+        ? new Date(`${annExpireDate}T23:59:59`).toISOString()
+        : null;
+
+      const basePayload = {
+        title: annTitle.trim(),
+        tag: annTag,
+        content: annContent.trim(),
+        is_active: true,
+      };
+
+      const fullPayload = {
+        ...basePayload,
+        target_page: annTarget,
+        expires_at: expiresAtIso,
+      };
+
+      let { data, error } = await supabase
         .from("gym_announcements")
-        .insert([
-          {
-            title: annTitle.trim(),
-            tag: annTag,
-            content: annContent.trim(),
-            is_active: true,
-          },
-        ])
+        .insert([fullPayload])
         .select()
         .single();
 
+      if (
+        error &&
+        (String(error.message || "").includes("target_page") ||
+          String(error.message || "").includes("expires_at"))
+      ) {
+        const retry = await supabase
+          .from("gym_announcements")
+          .insert([basePayload])
+          .select()
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
+
       if (!error && data) {
-        setAnnouncements((prev) => [data, ...prev]);
+        setAnnouncements((prev) => [
+          {
+            ...data,
+            target_page: data.target_page || annTarget,
+            expires_at: data.expires_at ?? expiresAtIso,
+          },
+          ...prev,
+        ]);
         setAnnTitle("");
         setAnnContent("");
+        setAnnExpireDate("");
         showToast("Pengumuman berhasil diterbitkan!");
       } else if (error) {
         showToast(`Gagal menerbitkan pengumuman: ${error.message}`);
@@ -845,19 +1603,182 @@ export default function AdminDashboard({
     }
   };
 
-  const filteredMembers = members.filter((m) => {
-    const q = globalSearch.toLowerCase().trim();
-    const matchQ =
-      !q ||
-      (m.full_name || "").toLowerCase().includes(q) ||
-      (m.email || "").toLowerCase().includes(q);
-    if (!matchQ) return false;
-    if (memberFilter === "vip") return Boolean(m.is_vip);
-    if (memberFilter === "regular") return !m.is_vip;
-    return true;
-  });
+  // ==================== HANDLER KOORDINAT & PENGATURAN ====================
+  const handleCaptureCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      showToast("Browser tidak mendukung GPS / Geolocation.");
+      return;
+    }
+    setIsGettingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGymSettings((prev) => ({
+          ...prev,
+          latitude: Number(pos.coords.latitude.toFixed(6)),
+          longitude: Number(pos.coords.longitude.toFixed(6)),
+        }));
+        setIsGettingGps(false);
+        showToast(
+          "Koordinat terdeteksi! Klik 'Simpan Alamat & Pengaturan' untuk menyimpan.",
+        );
+      },
+      (err) => {
+        setIsGettingGps(false);
+        showToast(`Gagal mengambil GPS: ${err.message}`);
+      },
+      { enableHighAccuracy: true, timeout: 10000 },
+    );
+  };
 
-  const permanentQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=12&color=0e4d35&data=${encodeURIComponent(
+  const handleSaveSettings = async (e) => {
+    e.preventDefault();
+    setIsSavingSettings(true);
+    try {
+      const cleanedAddress = (gymSettings.gym_address || "").trim();
+      localStorage.setItem("gym_saved_address", cleanedAddress);
+
+      const corePayload = {
+        id: 1,
+        gym_name: (gymSettings.gym_name || "").trim() || "GYM.",
+        gym_address: cleanedAddress,
+        latitude:
+          gymSettings.latitude === "" || gymSettings.latitude === null
+            ? null
+            : Number(gymSettings.latitude),
+        longitude:
+          gymSettings.longitude === "" || gymSettings.longitude === null
+            ? null
+            : Number(gymSettings.longitude),
+        radius_meters: Math.max(20, Number(gymSettings.radius_meters) || 80),
+        auto_checkout_minutes: Math.max(
+          30,
+          Number(gymSettings.auto_checkout_minutes) || 120,
+        ),
+        updated_at: new Date().toISOString(),
+      };
+
+      const extendedPayload = {
+        ...corePayload,
+        whatsapp_number: (gymSettings.whatsapp_number || "").trim(),
+        operational_hours: (gymSettings.operational_hours || "").trim(),
+        gps_validation_enabled: Boolean(gymSettings.gps_validation_enabled),
+      };
+
+      let { data, error } = await supabase
+        .from("gym_settings")
+        .upsert(extendedPayload, { onConflict: "id" })
+        .select()
+        .single();
+
+      if (
+        error &&
+        (String(error.message || "").includes("whatsapp_number") ||
+          String(error.message || "").includes("operational_hours") ||
+          String(error.message || "").includes("gps_validation_enabled"))
+      ) {
+        const retry = await supabase
+          .from("gym_settings")
+          .upsert(corePayload, { onConflict: "id" })
+          .select()
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) {
+        showToast(`Gagal menyimpan pengaturan: ${error.message}`);
+      } else {
+        if (data) {
+          setGymSettings((prev) => ({
+            ...prev,
+            gym_name: data.gym_name || prev.gym_name,
+            gym_address: data.gym_address ?? cleanedAddress,
+            whatsapp_number: data.whatsapp_number ?? prev.whatsapp_number,
+            operational_hours: data.operational_hours ?? prev.operational_hours,
+            latitude: data.latitude ?? "",
+            longitude: data.longitude ?? "",
+            radius_meters: data.radius_meters ?? prev.radius_meters,
+            auto_checkout_minutes:
+              data.auto_checkout_minutes ?? prev.auto_checkout_minutes,
+            gps_validation_enabled:
+              data.gps_validation_enabled !== undefined &&
+              data.gps_validation_enabled !== null
+                ? Boolean(data.gps_validation_enabled)
+                : prev.gps_validation_enabled,
+          }));
+        }
+        showToast("Pengaturan lokasi & operasional gym berhasil disimpan!");
+      }
+    } finally {
+      setIsSavingSettings(false);
+    }
+  };
+
+  // ==================== FILTER LIST MEMBER & AKTIVITAS ====================
+  const paidUserIdsSet = useMemo(() => {
+    const set = new Set();
+    payments.forEach((p) => {
+      if (
+        p.user_id &&
+        PAID_STATUSES.includes(String(p.status || "").toLowerCase())
+      ) {
+        set.add(p.user_id);
+      }
+    });
+    return set;
+  }, [payments]);
+
+  const userIdsWithActivitySet = useMemo(() => {
+    const set = new Set();
+    payments.forEach((p) => {
+      if (p.user_id) set.add(p.user_id);
+    });
+    allLogs.forEach((l) => {
+      if (l.user_id) set.add(l.user_id);
+    });
+    todayLogs.forEach((l) => {
+      if (l.user_id) set.add(l.user_id);
+    });
+    return set;
+  }, [payments, allLogs, todayLogs]);
+
+  const filteredMembers = useMemo(() => {
+    return members.filter((m) => {
+      if (!matchesMemberQuery(m, memberSearch)) return false;
+      if (memberFilter === "vip") return Boolean(m.is_vip) && !m.is_suspended;
+      if (memberFilter === "regular") return !m.is_vip && !m.is_suspended;
+      if (memberFilter === "suspended") return Boolean(m.is_suspended);
+      return true;
+    });
+  }, [members, memberSearch, memberFilter]);
+
+  const filteredPayments = useMemo(() => {
+    return payments.filter((pay) => {
+      const matchedMember = members.find((m) => m.id === pay.user_id);
+      const q = paymentSearch.toLowerCase().trim();
+      if (q) {
+        const emailUser = String(matchedMember?.email || "").split("@")[0];
+        const prefixMatch = matchesTextByPrefix(
+          [pay.member_name, matchedMember?.full_name, emailUser, pay.plan_name],
+          q,
+        );
+        const invoiceMatch = String(pay.order_id || "")
+          .toLowerCase()
+          .includes(q);
+        if (!prefixMatch && !invoiceMatch) return false;
+      }
+
+      const statusLower = String(pay.status || "").toLowerCase();
+      if (paymentStatusFilter === "pending") return statusLower === "pending";
+      if (paymentStatusFilter === "paid")
+        return PAID_STATUSES.includes(statusLower);
+      if (paymentStatusFilter === "rejected")
+        return ["rejected", "cancel", "expire", "deny"].includes(statusLower);
+      return true;
+    });
+  }, [payments, members, paymentSearch, paymentStatusFilter]);
+
+  const permanentQrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=12&color=0e4d35&data=${encodeURIComponent(
     PERMANENT_QR_TOKEN,
   )}`;
 
@@ -891,18 +1812,142 @@ export default function AdminDashboard({
     },
   ];
 
+  const getTargetPageLabel = (target) => {
+    if (target === "landing") return "Landing Page";
+    if (target === "both") return "Landing & Home";
+    return "Home Member";
+  };
+
   return (
     <div className="min-h-screen bg-[#F7F5EE] text-stone-900 font-sans flex">
+      {/* ANIMASI HALUS & STYLE CETAK */}
+      <style>{`
+        @keyframes fadeSlideIn {
+          from {
+            opacity: 0;
+            transform: translateY(10px);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+        @keyframes modalPop {
+          from {
+            opacity: 0;
+            transform: scale(0.95) translateY(6px);
+          }
+          to {
+            opacity: 1;
+            transform: scale(1) translateY(0);
+          }
+        }
+        @keyframes dropdownPop {
+          from {
+            opacity: 0;
+            transform: translateY(-4px) scale(0.98);
+          }
+          to {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+          }
+        }
+        .animate-fadeSlideIn {
+          animation: fadeSlideIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        .animate-modalPop {
+          animation: modalPop 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        .animate-dropdownPop {
+          animation: dropdownPop 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        @media print {
+          body * {
+            visibility: hidden;
+          }
+          ${
+            printMode === "qr"
+              ? `
+            #printable-qr-poster, #printable-qr-poster * {
+              visibility: visible;
+            }
+            #printable-qr-poster {
+              position: fixed;
+              left: 50%;
+              top: 50%;
+              transform: translate(-50%, -50%);
+              width: 360px;
+              background: #ffffff !important;
+              border: 2px solid #0e4d35 !important;
+              border-radius: 28px !important;
+              padding: 32px !important;
+              text-align: center !important;
+              box-shadow: none !important;
+            }
+          `
+              : `
+            #printable-report-area, #printable-report-area * {
+              visibility: visible;
+            }
+            #printable-report-area {
+              position: fixed;
+              left: 0;
+              top: 0;
+              width: 100%;
+              background: #ffffff !important;
+              padding: 20px !important;
+              box-shadow: none !important;
+            }
+            .no-print {
+              display: none !important;
+            }
+          `
+          }
+        }
+      `}</style>
+
+      {/* AREA CETAK TERSEMBUNYI KHUSUS POSTER QR PERMANEN */}
+      <div id="printable-qr-poster" className="hidden print:block">
+        <div className="space-y-4">
+          <p className="text-xs font-bold tracking-widest uppercase text-[#0e4d35]">
+            ABSENSI RESMI MEMBER
+          </p>
+          <h2 className="text-3xl font-serif font-bold text-stone-900">
+            {gymSettings.gym_name || "GYM."}
+          </h2>
+          <div className="p-3 bg-white border border-stone-200 rounded-2xl inline-block">
+            <img
+              src={permanentQrImageUrl}
+              alt="QR Absensi Gym"
+              className="w-56 h-56 object-contain mx-auto"
+            />
+          </div>
+          <p className="text-xs text-stone-600 leading-relaxed">
+            Buka menu <strong>Absensi &amp; QR Gym</strong> di aplikasi, lalu
+            arahkan kamera ke kode QR ini untuk mencatat kehadiran.
+          </p>
+        </div>
+      </div>
+
       {/* TOAST */}
       {toastMessage && (
-        <div className="fixed bottom-5 right-5 z-50 bg-[#0e382b] text-white text-xs font-bold px-4 py-3 rounded-2xl shadow-xl border border-emerald-700/60">
+        <div className="animate-modalPop fixed bottom-5 right-5 z-50 bg-[#0e382b] text-white text-xs font-bold px-4 py-3 rounded-2xl shadow-xl border border-emerald-700/60">
           ✓ {toastMessage}
         </div>
       )}
 
+      {/* BACKDROP SIDEBAR MOBILE */}
+      {isMobileSidebarOpen && (
+        <div
+          onClick={() => setIsMobileSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-stone-900/40 backdrop-blur-2xs lg:hidden"
+        />
+      )}
+
       {/* ==================== SIDEBAR KIRI ==================== */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 bg-[#0e382b] text-white flex flex-col justify-between transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 w-64 bg-[#0e382b] text-white flex flex-col justify-between transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0 ${
           isMobileSidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
@@ -948,15 +1993,15 @@ export default function AdminDashboard({
                           setActiveNav(item.id);
                           setIsMobileSidebarOpen(false);
                         }}
-                        className={`w-full px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-all cursor-pointer ${
+                        className={`w-full px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-all duration-150 cursor-pointer ${
                           isActive
-                            ? "bg-[#1a5240] text-white shadow-2xs"
+                            ? "bg-[#1a5240] text-white shadow-2xs translate-x-0.5"
                             : "text-emerald-100/75 hover:bg-[#144536] hover:text-white"
                         }`}
                       >
                         <span>{item.label}</span>
                         {item.badge > 0 && (
-                          <span className="bg-[#D4AF37] text-stone-950 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                          <span className="bg-[#D4AF37] text-stone-950 text-[10px] font-extrabold px-2 py-0.5 rounded-full animate-pulse">
                             {item.badge}
                           </span>
                         )}
@@ -969,7 +2014,7 @@ export default function AdminDashboard({
           </nav>
         </div>
 
-        <div className="p-4 border-t border-emerald-900/80 space-y-3">
+        <div className="p-4 border-t border-emerald-900/80 space-y-3 shrink-0">
           <div className="flex items-center space-x-3 px-2">
             <div className="w-9 h-9 rounded-full bg-[#D4AF37] text-stone-950 font-bold text-xs flex items-center justify-center shrink-0">
               O
@@ -977,7 +2022,7 @@ export default function AdminDashboard({
             <div className="min-w-0">
               <p className="text-xs font-bold text-white truncate">Owner</p>
               <p className="text-[10px] text-emerald-300/70 truncate">
-                {adminEmail || "Akses penuh"}
+                {cleanAdminDisplayName}
               </p>
             </div>
           </div>
@@ -995,31 +2040,19 @@ export default function AdminDashboard({
       </aside>
 
       {/* ==================== KONTEN KANAN ==================== */}
-      <main className="flex-1 min-w-0 p-4 sm:p-7 space-y-6 max-w-7xl mx-auto">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-md">
+      <main className="flex-1 min-w-0 p-4 sm:p-7 pb-14 space-y-6 max-w-7xl mx-auto">
+        <div className="flex items-center justify-between gap-3">
+          <div>
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(true)}
-              className="lg:hidden bg-white border border-stone-200/80 px-3 py-2.5 rounded-2xl text-xs font-bold"
+              className="lg:hidden bg-white border border-stone-200/80 px-3.5 py-2.5 rounded-2xl text-xs font-bold"
             >
-              ☰
+              ☰ Menu
             </button>
-            <input
-              type="text"
-              value={globalSearch}
-              onChange={(e) => {
-                setGlobalSearch(e.target.value);
-                if (e.target.value.trim() && activeNav === "dashboard") {
-                  setActiveNav("members");
-                }
-              }}
-              placeholder="Cari nama member atau email..."
-              className="w-full bg-white border border-stone-200/80 rounded-full px-4 py-2.5 text-xs font-medium text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
-            />
           </div>
 
-          <div className="flex items-center space-x-2.5">
+          <div className="flex items-center space-x-2.5 ml-auto">
             <div className="bg-white border border-stone-200/80 text-stone-700 px-4 py-2 rounded-full text-xs font-semibold">
               {new Date().toLocaleDateString("id-ID", {
                 weekday: "long",
@@ -1028,17 +2061,110 @@ export default function AdminDashboard({
                 year: "numeric",
               })}
             </div>
-            <button
-              type="button"
-              onClick={() => setActiveNav("payments")}
-              className="relative w-9 h-9 rounded-full bg-white border border-stone-200/80 flex items-center justify-center text-xs cursor-pointer"
-              title="Notifikasi verifikasi"
-            >
-              🔔
-              {pendingPayments.length > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-red-500" />
-              )}
-            </button>
+
+            {activeNav === "dashboard" && (
+              <div ref={bellDropdownRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsBellOpen((prev) => !prev)}
+                  className="relative w-10 h-10 rounded-full bg-white border border-stone-200/80 hover:bg-stone-50 flex items-center justify-center text-sm cursor-pointer transition-all hover:scale-105"
+                  title="Notifikasi transaksi VIP"
+                >
+                  🔔
+                  {totalBellNotifications > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-extrabold flex items-center justify-center shadow-xs animate-bounce">
+                      {totalBellNotifications}
+                    </span>
+                  )}
+                </button>
+
+                {isBellOpen && (
+                  <div className="animate-dropdownPop absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-stone-200/90 rounded-3xl shadow-2xl p-4 z-50 space-y-3">
+                    <div className="flex items-center justify-between border-b border-stone-100 pb-2.5">
+                      <div>
+                        <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                          NOTIFIKASI TRANSAKSI VIP
+                        </span>
+                        <h4 className="text-sm font-serif font-bold text-stone-900">
+                          {totalBellNotifications > 0
+                            ? `${totalBellNotifications} Pemberitahuan Baru`
+                            : "Belum Ada Notifikasi Baru"}
+                        </h4>
+                      </div>
+                      {unreadMidtransToday.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkMidtransSeen}
+                          className="text-[11px] font-bold text-[#0e4d35] hover:underline cursor-pointer"
+                        >
+                          Tandai dibaca
+                        </button>
+                      )}
+                    </div>
+
+                    {totalBellNotifications === 0 ? (
+                      <p className="text-xs text-stone-500 py-4 text-center">
+                        Semua transaksi pembayaran VIP sudah terpantau.
+                      </p>
+                    ) : (
+                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        {pendingPayments.map((pay) => (
+                          <div
+                            key={pay.id}
+                            className="p-3 rounded-2xl bg-amber-50/80 border border-amber-200/80 flex items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <span className="text-[9px] font-extrabold uppercase tracking-wider text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full">
+                                MENUNGGU KONFIRMASI CASH
+                              </span>
+                              <p className="text-xs font-bold text-stone-900 truncate mt-1">
+                                {pay.member_name || "Member"} · {pay.plan_name}
+                              </p>
+                              <p className="text-[11px] text-stone-600">
+                                {formatRupiahFull(pay.amount)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setActiveNav("payments")}
+                              className="bg-[#0e4d35] text-white text-[11px] font-bold px-3 py-1.5 rounded-xl shrink-0 cursor-pointer"
+                            >
+                              Periksa
+                            </button>
+                          </div>
+                        ))}
+
+                        {unreadMidtransToday.map((pay) => (
+                          <div
+                            key={pay.id}
+                            className="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <span className="text-[9px] font-extrabold uppercase tracking-wider text-[#0e4d35] bg-emerald-100 px-2 py-0.5 rounded-full">
+                                LUNAS OTOMATIS (MIDTRANS)
+                              </span>
+                              <p className="text-xs font-bold text-stone-900 truncate mt-1">
+                                {pay.member_name || "Member"} · {pay.plan_name}
+                              </p>
+                              <p className="text-[11px] text-stone-600">
+                                {formatRupiahFull(pay.amount)} · VIP Aktif
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setActiveNav("payments")}
+                              className="bg-white border border-stone-200 text-stone-800 text-[11px] font-bold px-3 py-1.5 rounded-xl shrink-0 cursor-pointer"
+                            >
+                              Detail
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1050,7 +2176,7 @@ export default function AdminDashboard({
 
         {/* ==================== HALAMAN 1: DASHBOARD UTAMA ==================== */}
         {activeNav === "dashboard" && (
-          <div className="space-y-6">
+          <div key="nav-dashboard" className="animate-fadeSlideIn space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div>
                 <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
@@ -1068,78 +2194,36 @@ export default function AdminDashboard({
                 <button
                   type="button"
                   onClick={() => setActiveNav("qr")}
-                  className="bg-white hover:bg-[#E3F1EA] border border-stone-200/90 text-[#0e4d35] font-bold text-xs px-4 py-2.5 rounded-full transition-all cursor-pointer"
+                  className="bg-white hover:bg-[#E3F1EA] border border-stone-200/90 text-[#0e4d35] font-bold text-xs px-4 py-2.5 rounded-full transition-all hover:-translate-y-0.5 cursor-pointer"
                 >
-                  ▣ QR &amp; Kode Harian ({activeDailyCode})
+                  QR &amp; Kode Harian ({activeDailyCode})
                 </button>
 
-                <div ref={exportDropdownRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setIsExportDropdownOpen((prev) => !prev)}
-                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-full shadow-2xs transition-all flex items-center space-x-1.5 cursor-pointer"
-                  >
-                    <span>Cetak laporan</span>
-                    <svg
-                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                        isExportDropdownOpen ? "rotate-180" : ""
-                      }`}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M19 9l-7 7-7-7"
-                      />
-                    </svg>
-                  </button>
-
-                  {isExportDropdownOpen && (
-                    <div className="absolute right-0 mt-2 w-56 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
-                      <button
-                        type="button"
-                        onClick={handleExportExcel}
-                        className="w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold text-stone-800 hover:bg-[#E3F1EA] hover:text-[#0e4d35] transition-colors cursor-pointer"
-                      >
-                        <span>📊 Cetak Excel (.xls)</span>
-                        <span className="text-[10px] font-extrabold text-[#0e4d35]">
-                          XLS
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handlePrintPdf}
-                        className="w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold text-stone-800 hover:bg-[#E3F1EA] hover:text-[#0e4d35] transition-colors cursor-pointer"
-                      >
-                        <span>📄 Cetak PDF / Print</span>
-                        <span className="text-[10px] font-extrabold text-[#0e4d35]">
-                          PDF
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveNav("reports")}
+                  className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-2.5 rounded-full shadow-2xs transition-all hover:-translate-y-0.5 cursor-pointer"
+                >
+                  Cetak laporan
+                </button>
               </div>
             </div>
 
             {/* 4 KARTU KPI */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5">
+              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
-                  MEMBER AKTIF
+                  TOTAL AKUN TERDAFTAR
                 </span>
                 <p className="text-3xl font-serif font-bold text-stone-900">
                   {isLoading ? "—" : members.length}
                 </p>
                 <p className="text-[11px] font-semibold text-[#0e4d35]">
-                  +{newMembersThisWeek} minggu ini
+                  +{newAccountsThisWeek} akun baru minggu ini
                 </p>
               </div>
 
-              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5">
+              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
                   CHECK-IN HARI INI
                 </span>
@@ -1151,7 +2235,7 @@ export default function AdminDashboard({
                 </p>
               </div>
 
-              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5">
+              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
                   PENDAPATAN BULAN INI
                 </span>
@@ -1163,7 +2247,7 @@ export default function AdminDashboard({
                 </p>
               </div>
 
-              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5">
+              <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-2xs space-y-1.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
                   MEMBER VIP AKTIF
                 </span>
@@ -1176,125 +2260,75 @@ export default function AdminDashboard({
               </div>
             </div>
 
-            {/* BARIS TENGAH: GRAFIK CHECK-IN & DI GYM SEKARANG */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              <div className="lg:col-span-8 bg-white p-6 rounded-3xl border border-stone-200/80 shadow-2xs space-y-5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                      KUNJUNGAN
-                    </span>
-                    <h3 className="text-xl font-serif font-bold text-stone-900">
-                      Check-in per hari
-                    </h3>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setChartRange("week")}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer ${
-                        chartRange === "week"
-                          ? "bg-[#0e4d35] text-white"
-                          : "bg-[#F4F2EC] text-stone-600"
-                      }`}
-                    >
-                      Minggu ini
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setChartRange("month")}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer ${
-                        chartRange === "month"
-                          ? "bg-[#0e4d35] text-white"
-                          : "bg-[#F4F2EC] text-stone-600"
-                      }`}
-                    >
-                      Bulan ini
-                    </button>
-                  </div>
+            {/* GRAFIK CHECK-IN */}
+            <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-2xs space-y-5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                    KUNJUNGAN
+                  </span>
+                  <h3 className="text-xl font-serif font-bold text-stone-900">
+                    Check-in per hari
+                  </h3>
                 </div>
-
-                <div className="grid grid-cols-7 gap-3 items-end h-44 pt-4">
-                  {dailyChartData.map((bar) => {
-                    const heightPct = Math.max(
-                      12,
-                      Math.round((bar.count / maxChartVal) * 100),
-                    );
-                    return (
-                      <div
-                        key={bar.label}
-                        className="flex flex-col items-center justify-end h-full space-y-2"
-                      >
-                        <span className="text-[11px] font-bold text-stone-600">
-                          {bar.count}
-                        </span>
-                        <div className="w-full max-w-[44px] flex-1 flex items-end">
-                          <div
-                            style={{ height: `${heightPct}%` }}
-                            className={`w-full rounded-2xl transition-all duration-500 ${
-                              bar.isToday ? "bg-[#0e4d35]" : "bg-[#B8D8C9]"
-                            }`}
-                          />
-                        </div>
-                        <span className="text-[11px] font-semibold text-stone-500">
-                          {bar.label}
-                        </span>
-                      </div>
-                    );
-                  })}
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setChartRange("week")}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer transition-colors ${
+                      chartRange === "week"
+                        ? "bg-[#0e4d35] text-white"
+                        : "bg-[#F4F2EC] text-stone-600 hover:bg-stone-200"
+                    }`}
+                  >
+                    Minggu ini
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartRange("month")}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer transition-colors ${
+                      chartRange === "month"
+                        ? "bg-[#0e4d35] text-white"
+                        : "bg-[#F4F2EC] text-stone-600 hover:bg-stone-200"
+                    }`}
+                  >
+                    Bulan ini
+                  </button>
                 </div>
               </div>
 
-              <div className="lg:col-span-4 bg-[#0e382b] text-white p-6 rounded-3xl border border-emerald-950 shadow-sm flex flex-col justify-between space-y-5">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold text-emerald-300/80 uppercase tracking-widest">
-                      DI GYM SEKARANG
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setActiveNav("settings")}
-                      className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-900/90 text-emerald-200 hover:bg-emerald-800 cursor-pointer"
-                    >
-                      {gymSettings.latitude !== "" &&
-                      gymSettings.longitude !== ""
-                        ? `GPS Radius ${gymSettings.radius_meters}m`
-                        : "GPS Belum Diset"}
-                    </button>
-                  </div>
-
-                  <div className="flex items-baseline space-x-2 pt-1">
-                    <span className="text-5xl font-serif font-bold text-white">
-                      {insideCount}
-                    </span>
-                    <span className="text-xs text-stone-300 font-medium">
-                      orang · kapasitas {maxCapacity}
-                    </span>
-                  </div>
-
-                  {gymSettings.gym_address && (
-                    <p className="text-[11px] text-emerald-200/80 font-medium pt-0.5">
-                      📍 {gymSettings.gym_address}
-                    </p>
-                  )}
-                </div>
-
-                <div className="space-y-3">
-                  <div className="w-full bg-emerald-950 h-2 rounded-full overflow-hidden">
+              <div className="grid grid-cols-7 gap-4 items-end h-48 pt-4">
+                {dailyChartData.map((bar) => {
+                  const heightPct = Math.max(
+                    12,
+                    Math.round((bar.count / maxChartVal) * 100),
+                  );
+                  return (
                     <div
-                      className="bg-[#D4AF37] h-full rounded-full transition-all duration-500"
-                      style={{ width: `${capacityPercent}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] text-stone-300 leading-relaxed">
-                    Berkurang otomatis saat member keluar koordinat gym atau
-                    melewati batas {gymSettings.auto_checkout_minutes} menit.
-                  </p>
-                </div>
+                      key={bar.label}
+                      className="flex flex-col items-center justify-end h-full space-y-2 group"
+                    >
+                      <span className="text-xs font-bold text-stone-600 group-hover:text-[#0e4d35] transition-colors">
+                        {bar.count}
+                      </span>
+                      <div className="w-full max-w-[64px] flex-1 flex items-end">
+                        <div
+                          style={{ height: `${heightPct}%` }}
+                          className={`w-full rounded-2xl transition-all duration-700 ease-out group-hover:opacity-90 ${
+                            bar.isToday ? "bg-[#0e4d35]" : "bg-[#B8D8C9]"
+                          }`}
+                        />
+                      </div>
+                      <span className="text-xs font-semibold text-stone-500">
+                        {bar.label}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
-            {/* BARIS BAWAH 2 KOLOM (PERLU TINDAKAN & CHECK-IN TERBARU) */}
+            {/* BARIS BAWAH 2 KOLOM */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-2xs space-y-4">
                 <div>
@@ -1307,7 +2341,7 @@ export default function AdminDashboard({
                 </div>
 
                 <div className="space-y-3">
-                  <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3">
+                  <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3 transition-colors hover:bg-[#ede9de]">
                     <div>
                       <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider block">
                         KEUANGAN &amp; VIP
@@ -1316,19 +2350,19 @@ export default function AdminDashboard({
                         {pendingPayments.length} pembayaran menunggu verifikasi
                       </p>
                       <p className="text-[11px] text-stone-500">
-                        Pembayaran member otomatis membuka akses VIP
+                        Konfirmasi pembayaran tunai membuka akses VIP member
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => setActiveNav("payments")}
-                      className="bg-[#0e4d35] hover:bg-[#093625] text-white text-[11px] font-bold px-4 py-2 rounded-xl cursor-pointer shrink-0"
+                      className="bg-[#0e4d35] hover:bg-[#093625] text-white text-[11px] font-bold px-4 py-2 rounded-xl cursor-pointer shrink-0 transition-transform active:scale-95"
                     >
                       Verifikasi
                     </button>
                   </div>
 
-                  <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3">
+                  <div className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3 transition-colors hover:bg-[#ede9de]">
                     <div>
                       <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block">
                         GEOFENCING ABSENSI
@@ -1347,7 +2381,7 @@ export default function AdminDashboard({
                     <button
                       type="button"
                       onClick={() => setActiveNav("settings")}
-                      className="bg-white border border-stone-200 hover:bg-stone-100 text-stone-800 text-[11px] font-bold px-4 py-2 rounded-xl cursor-pointer shrink-0"
+                      className="bg-white border border-stone-200 hover:bg-stone-100 text-stone-800 text-[11px] font-bold px-4 py-2 rounded-xl cursor-pointer shrink-0 transition-transform active:scale-95"
                     >
                       Atur GPS
                     </button>
@@ -1367,7 +2401,7 @@ export default function AdminDashboard({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveNav("qr")}
+                    onClick={() => setIsAllTodayCheckInModalOpen(true)}
                     className="text-[11px] font-bold text-[#0e4d35] hover:underline cursor-pointer"
                   >
                     Lihat semua →
@@ -1386,17 +2420,17 @@ export default function AdminDashboard({
                   </div>
                 ) : (
                   <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
-                    {todayLogs.slice(0, 8).map((log) => (
+                    {todayLogs.slice(0, 6).map((log) => (
                       <div
                         key={log.id}
-                        className="px-4 py-3 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-2"
+                        className="px-4 py-3 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-2 transition-colors hover:bg-[#ede9de]"
                       >
                         <div className="min-w-0">
                           <p className="text-xs font-bold text-stone-900 truncate">
                             {log.member_name}
                           </p>
                           <p className="text-[10px] text-stone-500">
-                            Masuk {log.check_in_time} ·{" "}
+                            Masuk {formatCheckInTimeOnly(log)} ·{" "}
                             {log.status === "checked_out"
                               ? "Sudah keluar"
                               : "Di dalam gym"}
@@ -1420,9 +2454,245 @@ export default function AdminDashboard({
           </div>
         )}
 
-        {/* ==================== HALAMAN 2: ABSENSI & QR ==================== */}
+        {/* ==================== HALAMAN 2: MANAJEMEN MEMBER ==================== */}
+        {activeNav === "members" && (
+          <div
+            key="nav-members"
+            className="animate-fadeSlideIn bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-5"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+              <div>
+                <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                  DATABASE ANGGOTA (KHUSUS MEMBER)
+                </span>
+                <h2 className="text-2xl font-serif font-bold text-stone-900">
+                  Kelola Data Member
+                </h2>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+                <div className="relative w-full sm:w-64">
+                  <input
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="Cari nama atau email member..."
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-2.5 pr-8 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                  {memberSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setMemberSearch("")}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                <AdminDropdown
+                  value={memberFilter}
+                  onChange={setMemberFilter}
+                  className="w-full sm:w-44"
+                  options={[
+                    { value: "all", label: "Semua Akun" },
+                    { value: "vip", label: "Member VIP" },
+                    { value: "regular", label: "Akun Gratis" },
+                    { value: "suspended", label: "Akun Dibekukan" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
+                    <th className="py-3 px-3">Nama / Email</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3">Masa Berlaku / Keterangan</th>
+                    <th className="py-3 px-3 text-right">Tindakan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100 text-xs">
+                  {filteredMembers.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan="4"
+                        className="py-8 text-center text-stone-500"
+                      >
+                        Tidak ada data member yang sesuai pencarian.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredMembers.map((m) => {
+                      const isSuspended = Boolean(m.is_suspended);
+                      const hasRemaining =
+                        m.vip_until &&
+                        new Date(m.vip_until).getTime() > Date.now();
+                      const everPurchased =
+                        Boolean(m.is_vip) ||
+                        Boolean(hasRemaining) ||
+                        paidUserIdsSet.has(m.id);
+                      const hasAnyActivity =
+                        everPurchased || userIdsWithActivitySet.has(m.id);
+                      const canDeleteEmpty = !isSuspended && !hasAnyActivity;
+
+                      return (
+                        <tr
+                          key={m.id}
+                          className={`transition-colors ${
+                            isSuspended
+                              ? "bg-red-50/40 hover:bg-red-50/70"
+                              : "hover:bg-[#F4F2EC]/60"
+                          }`}
+                        >
+                          <td className="py-3.5 px-3">
+                            <p className="font-bold text-stone-900">
+                              {m.full_name || "Member"}
+                            </p>
+                            <p className="text-[11px] text-stone-500">
+                              {m.email}
+                            </p>
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {isSuspended ? (
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-red-100 text-red-700 border border-red-200">
+                                Dibekukan
+                              </span>
+                            ) : (
+                              <span
+                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                                  m.is_vip
+                                    ? "bg-[#0e382b] text-[#D4AF37]"
+                                    : "bg-[#F4F2EC] text-stone-600"
+                                }`}
+                              >
+                                {m.is_vip ? "VIP" : "Gratis"}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3">
+                            {isSuspended ? (
+                              <div className="space-y-0.5">
+                                <span className="text-[11px] font-semibold text-red-700 block">
+                                  {m.suspended_reason ||
+                                    "Akses dibekukan oleh admin"}
+                                </span>
+                                {hasRemaining && (
+                                  <span className="text-[10px] text-stone-500 block">
+                                    Sisa VIP:{" "}
+                                    {formatVipUntilIndo(m.vip_until, false)}
+                                  </span>
+                                )}
+                              </div>
+                            ) : m.is_vip ? (
+                              <span className="text-stone-700 font-medium">
+                                {formatVipUntilIndo(m.vip_until, true)}
+                              </span>
+                            ) : hasRemaining ? (
+                              <span className="text-amber-700 font-semibold text-[11px] bg-amber-50 border border-amber-200/80 px-2.5 py-1 rounded-full">
+                                {formatVipUntilIndo(m.vip_until, false)}
+                              </span>
+                            ) : canDeleteEmpty ? (
+                              <span className="text-stone-400 text-[11px]">
+                                Belum ada aktivitas
+                              </span>
+                            ) : (
+                              <span className="text-stone-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-3.5 px-3 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {isSuspended ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSuspendConfirmModal({
+                                      member: m,
+                                      nextSuspended: false,
+                                    })
+                                  }
+                                  className="px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-[#0e4d35] hover:bg-[#093625] text-white cursor-pointer transition-colors"
+                                >
+                                  Pulihkan Akun
+                                </button>
+                              ) : canDeleteEmpty ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteMemberModal(m)}
+                                  className="px-3.5 py-1.5 rounded-xl text-[11px] font-bold bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 cursor-pointer transition-colors"
+                                >
+                                  Hapus Akun
+                                </button>
+                              ) : (
+                                <>
+                                  {m.is_vip ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setVipConfirmModal({
+                                          member: m,
+                                          nextVip: false,
+                                          hasRemaining: Boolean(hasRemaining),
+                                        })
+                                      }
+                                      className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer transition-colors"
+                                    >
+                                      Nonaktifkan VIP
+                                    </button>
+                                  ) : (
+                                    everPurchased &&
+                                    hasRemaining && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setVipConfirmModal({
+                                            member: m,
+                                            nextVip: true,
+                                            hasRemaining: true,
+                                          })
+                                        }
+                                        className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-[#0e4d35] hover:bg-[#093625] text-white cursor-pointer transition-colors"
+                                      >
+                                        Aktifkan Kembali VIP
+                                      </button>
+                                    )
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSuspendReasonInput("");
+                                      setSuspendConfirmModal({
+                                        member: m,
+                                        nextSuspended: true,
+                                      });
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-stone-100 hover:bg-red-50 text-stone-700 hover:text-red-700 border border-stone-200 hover:border-red-200 cursor-pointer transition-colors"
+                                  >
+                                    Bekukan Akun
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== HALAMAN 3: ABSENSI & QR ==================== */}
         {activeNav === "qr" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div
+            key="nav-qr"
+            className="animate-fadeSlideIn grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
+          >
             <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-5">
               <div>
                 <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
@@ -1440,7 +2710,7 @@ export default function AdminDashboard({
               </div>
 
               <div className="bg-[#F4F2EC] rounded-3xl p-5 text-center space-y-4 border border-emerald-200/70">
-                <div className="bg-white p-3 rounded-2xl inline-block shadow-xs">
+                <div className="bg-white p-3 rounded-2xl inline-block shadow-xs transition-transform hover:scale-[1.02]">
                   <img
                     src={permanentQrImageUrl}
                     alt="QR Permanen Gym"
@@ -1463,18 +2733,18 @@ export default function AdminDashboard({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => window.print()}
-                    className="bg-white border border-stone-200 hover:bg-stone-100 text-stone-800 font-bold text-xs py-2.5 rounded-xl cursor-pointer"
+                    onClick={handlePrintQrPoster}
+                    className="bg-white border border-stone-200 hover:bg-stone-100 text-stone-800 font-bold text-xs py-2.5 rounded-xl cursor-pointer transition-colors"
                   >
-                    🖨️ Cetak Poster QR
+                    Cetak Poster QR
                   </button>
                   <button
                     type="button"
                     disabled={isSyncingCode}
                     onClick={handleRegenerateDailyCode}
-                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-2.5 rounded-xl cursor-pointer"
+                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-2.5 rounded-xl cursor-pointer transition-colors"
                   >
-                    ↻ Acak Ulang Kode
+                    Acak Ulang Kode
                   </button>
                 </div>
               </div>
@@ -1482,54 +2752,150 @@ export default function AdminDashboard({
 
             <div className="lg:col-span-7 space-y-5">
               <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-4">
-                <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Check-In Manual (Bantuan Admin)
-                </h3>
+                <div>
+                  <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                    BANTUAN RESEPSIONIS
+                  </span>
+                  <h3 className="text-lg font-serif font-bold text-stone-900">
+                    Check-In Manual (Bantuan Admin)
+                  </h3>
+                </div>
+
                 <form
                   onSubmit={handleManualCheckIn}
                   className="flex flex-col sm:flex-row gap-2.5"
                 >
-                  <select
-                    value={manualMemberId}
-                    onChange={(e) => setManualMemberId(e.target.value)}
-                    className="flex-1 bg-[#F4F2EC] rounded-2xl px-4 py-3 text-xs font-bold text-stone-800"
-                  >
-                    <option value="">Pilih member...</option>
-                    {members.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.full_name || m.email} {m.is_vip ? "(VIP)" : ""}
-                      </option>
-                    ))}
-                  </select>
+                  <div ref={manualDropdownRef} className="relative flex-1">
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={manualMemberQuery}
+                        onFocus={() => setIsManualDropdownOpen(true)}
+                        onChange={(e) => {
+                          setManualMemberQuery(e.target.value);
+                          setManualMemberId("");
+                          setIsManualDropdownOpen(true);
+                        }}
+                        placeholder="Ketik nama atau email member..."
+                        className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 pr-9 text-xs font-bold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                      />
+                      {manualMemberQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualMemberQuery("");
+                            setManualMemberId("");
+                            setIsManualDropdownOpen(true);
+                          }}
+                          className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    {isManualDropdownOpen && (
+                      <div className="animate-dropdownPop absolute left-0 right-0 mt-1.5 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-40 max-h-60 overflow-y-auto">
+                        {manualFilteredMembers.length === 0 ? (
+                          <p className="text-xs text-stone-500 px-3.5 py-3 text-center">
+                            Member aktif tidak ditemukan.
+                          </p>
+                        ) : (
+                          manualFilteredMembers.map((m) => {
+                            const isSelected = manualMemberId === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => {
+                                  setManualMemberId(m.id);
+                                  setManualMemberQuery(
+                                    `${m.full_name || m.email}${m.is_vip ? " (VIP)" : ""}`,
+                                  );
+                                  setIsManualDropdownOpen(false);
+                                }}
+                                className={`w-full px-3.5 py-2.5 rounded-xl text-left text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? "bg-[#0e4d35] text-white"
+                                    : "text-stone-800 hover:bg-[#E3F1EA]"
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <p className="font-bold truncate">
+                                    {m.full_name || "Member"}
+                                  </p>
+                                  <p
+                                    className={`text-[10px] truncate ${
+                                      isSelected
+                                        ? "text-emerald-200"
+                                        : "text-stone-500"
+                                    }`}
+                                  >
+                                    {m.email}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                                    isSelected
+                                      ? "bg-white/20 text-white"
+                                      : m.is_vip
+                                        ? "bg-[#0e382b] text-[#D4AF37]"
+                                        : "bg-[#F4F2EC] text-stone-600"
+                                  }`}
+                                >
+                                  {m.is_vip ? "VIP" : "Gratis"}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <button
                     type="submit"
                     disabled={!manualMemberId}
-                    className="bg-[#0e4d35] text-white font-bold text-xs px-5 py-3 rounded-2xl cursor-pointer disabled:opacity-50"
+                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-3 rounded-2xl cursor-pointer disabled:opacity-45 shrink-0 transition-colors"
                   >
-                    ✓ Catat Masuk
+                    Catat Masuk
                   </button>
                 </form>
               </div>
 
               <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-4">
-                <h3 className="text-lg font-serif font-bold text-stone-900">
-                  Kehadiran Hari Ini ({insideCount} di dalam /{" "}
-                  {todayLogs.length} total)
-                </h3>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <h3 className="text-lg font-serif font-bold text-stone-900">
+                    Kehadiran Hari Ini ({insideCount} di dalam /{" "}
+                    {todayLogs.length} total)
+                  </h3>
 
-                {todayLogs.length === 0 ? (
+                  {todayLogs.length > 0 && (
+                    <input
+                      type="text"
+                      value={qrAttendanceSearch}
+                      onChange={(e) => setQrAttendanceSearch(e.target.value)}
+                      placeholder="Cari nama hadir..."
+                      className="w-full sm:w-48 bg-[#F4F2EC] border border-stone-200/80 rounded-xl px-3.5 py-2 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                    />
+                  )}
+                </div>
+
+                {filteredQrTodayLogs.length === 0 ? (
                   <p className="text-xs text-stone-500 bg-[#F4F2EC] p-5 rounded-2xl text-center">
-                    Belum ada kehadiran tercatat hari ini.
+                    {todayLogs.length === 0
+                      ? "Belum ada kehadiran tercatat hari ini."
+                      : "Nama member tidak ditemukan dalam daftar kehadiran."}
                   </p>
                 ) : (
                   <div className="space-y-2.5 max-h-96 overflow-y-auto">
-                    {todayLogs.map((log) => {
+                    {filteredQrTodayLogs.map((log) => {
                       const isInside =
                         log.status !== "checked_out" && !log.checked_out_at;
                       return (
                         <div
                           key={log.id}
-                          className="p-3.5 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3"
+                          className="p-3.5 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3 transition-colors hover:bg-[#ede9de]"
                         >
                           <div>
                             <div className="flex items-center gap-2">
@@ -1547,12 +2913,8 @@ export default function AdminDashboard({
                               </span>
                             </div>
                             <p className="text-[11px] text-stone-500 mt-0.5">
-                              Masuk {log.check_in_time} ·{" "}
-                              {log.method === "qr_scan"
-                                ? "Scan QR + GPS"
-                                : log.method === "daily_code"
-                                  ? "Kode Harian + GPS"
-                                  : "Manual Admin"}
+                              Masuk {formatCheckInTimeOnly(log)} ·{" "}
+                              {formatAttendanceMethodLabel(log.method)}
                             </p>
                           </div>
 
@@ -1575,125 +2937,231 @@ export default function AdminDashboard({
           </div>
         )}
 
-        {/* ==================== HALAMAN 3: MANAJEMEN MEMBER ==================== */}
-        {activeNav === "members" && (
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+        {/* ==================== HALAMAN 4: PENGUMUMAN ==================== */}
+        {activeNav === "announcements" && (
+          <div
+            key="nav-announcements"
+            className="animate-fadeSlideIn grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
+          >
+            <form
+              onSubmit={handleAddAnnouncement}
+              className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-4"
+            >
               <div>
-                <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                  DATABASE ANGGOTA (KHUSUS MEMBER)
+                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                  INFORMASI &amp; PROMO
                 </span>
-                <h2 className="text-2xl font-serif font-bold text-stone-900">
-                  Kelola Data Member
+                <h2 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
+                  Terbitkan Pengumuman Gym
                 </h2>
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { id: "all", label: "Semua" },
-                  { id: "vip", label: "VIP" },
-                  { id: "regular", label: "Gratis" },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setMemberFilter(tab.id)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-                      memberFilter === tab.id
-                        ? "bg-[#0e4d35] text-white"
-                        : "bg-[#F4F2EC] text-stone-600"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+              <div className="space-y-3">
+                <div>
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                    KATEGORI PENGUMUMAN
+                  </label>
+                  <AdminDropdown
+                    value={annTag}
+                    onChange={setAnnTag}
+                    options={[
+                      { value: "INFO GYM", label: "INFO GYM" },
+                      { value: "PROMO VIP", label: "PROMO VIP" },
+                      {
+                        value: "JADWAL OPERASIONAL",
+                        label: "JADWAL OPERASIONAL",
+                      },
+                    ]}
+                  />
+                </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
-                    <th className="py-3 px-3">Nama / Email</th>
-                    <th className="py-3 px-3">Paket</th>
-                    <th className="py-3 px-3">Masa Berlaku VIP</th>
-                    <th className="py-3 px-3 text-right">Tindakan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 text-xs">
-                  {filteredMembers.map((m) => {
-                    const hasRemaining =
-                      m.vip_until &&
-                      new Date(m.vip_until).getTime() > Date.now();
-                    return (
-                      <tr key={m.id} className="hover:bg-[#F4F2EC]/50">
-                        <td className="py-3.5 px-3">
-                          <p className="font-bold text-stone-900">
-                            {m.full_name || "Member"}
-                          </p>
-                          <p className="text-[11px] text-stone-500">
-                            {m.email}
-                          </p>
-                        </td>
-                        <td className="py-3.5 px-3">
-                          <span
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                              m.is_vip
-                                ? "bg-[#0e382b] text-[#D4AF37]"
-                                : "bg-[#F4F2EC] text-stone-600"
-                            }`}
-                          >
-                            {m.is_vip ? "VIP" : "Gratis"}
+                <div>
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                    LOKASI TAMPIL PENGUMUMAN
+                  </label>
+                  <AdminDropdown
+                    value={annTarget}
+                    onChange={setAnnTarget}
+                    options={[
+                      {
+                        value: "home",
+                        label: "Halaman Home Member (Setelah Login)",
+                      },
+                      {
+                        value: "landing",
+                        label: "Landing Page (Halaman Depan)",
+                      },
+                      {
+                        value: "both",
+                        label: "Keduanya (Landing Page & Home)",
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                    DURASI / BERLAKU HINGGA
+                  </label>
+                  <AnnouncementCalendarDropdown
+                    valueDateStr={annExpireDate}
+                    onChangeDateStr={setAnnExpireDate}
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                    JUDUL PENGUMUMAN
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Judul pengumuman..."
+                    value={annTitle}
+                    onChange={(e) => setAnnTitle(e.target.value)}
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                    ISI PESAN
+                  </label>
+                  <textarea
+                    rows="4"
+                    required
+                    placeholder="Isi informasi untuk member..."
+                    value={annContent}
+                    onChange={(e) => setAnnContent(e.target.value)}
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl p-3.5 text-xs text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSavingAnn}
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-2xl cursor-pointer transition-colors"
+              >
+                {isSavingAnn ? "Menerbitkan..." : "Terbitkan Pengumuman"}
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xl font-serif font-bold text-stone-900">
+                  Daftar Pengumuman ({announcements.length})
+                </h2>
+              </div>
+
+              {announcements.length === 0 ? (
+                <p className="text-xs text-stone-500 bg-[#F4F2EC] p-6 rounded-2xl text-center">
+                  Belum ada pengumuman yang diterbitkan.
+                </p>
+              ) : (
+                announcements.map((ann) => {
+                  const expireDateOnly = ann.expires_at
+                    ? String(ann.expires_at).slice(0, 10)
+                    : "";
+                  return (
+                    <div
+                      key={ann.id}
+                      className="p-4 bg-[#F4F2EC] rounded-2xl flex items-start justify-between gap-3 transition-colors hover:bg-[#ede9de]"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-bold text-[#0e4d35] bg-white px-2.5 py-0.5 rounded-full">
+                            {ann.tag}
                           </span>
-                        </td>
-                        <td className="py-3.5 px-3 text-stone-600">
-                          {formatVipUntilIndo(m.vip_until)}
-                        </td>
-                        <td className="py-3.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleVip(m)}
-                            className={`px-3.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer ${
-                              m.is_vip
-                                ? "bg-amber-50 text-amber-800 border border-amber-200"
-                                : "bg-[#0e4d35] text-white"
-                            }`}
-                          >
-                            {m.is_vip
-                              ? "Nonaktifkan VIP"
-                              : hasRemaining
-                                ? "Aktifkan Kembali VIP"
-                                : "Aktifkan VIP 30h"}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                          <span className="text-[10px] font-bold text-stone-600 bg-stone-200/70 px-2.5 py-0.5 rounded-full">
+                            Tampil di: {getTargetPageLabel(ann.target_page)}
+                          </span>
+                          <span className="text-[10px] font-semibold text-stone-500 bg-white/80 px-2.5 py-0.5 rounded-full">
+                            {expireDateOnly
+                              ? `s/d ${formatDateOnlyIndo(expireDateOnly)}`
+                              : "Tanpa batas waktu"}
+                          </span>
+                        </div>
+                        <h4 className="text-sm font-bold text-stone-900">
+                          {ann.title}
+                        </h4>
+                        <p className="text-xs text-stone-600 leading-relaxed">
+                          {ann.content}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteAnnouncement(ann.id)}
+                        className="text-stone-400 hover:text-red-600 text-xs font-bold cursor-pointer p-1"
+                        title="Hapus pengumuman"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         )}
 
-        {/* ==================== HALAMAN 4: MEMBERSHIP & PEMBAYARAN ==================== */}
+        {/* ==================== HALAMAN 5: MEMBERSHIP & PEMBAYARAN ==================== */}
         {activeNav === "payments" && (
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-4">
-            <div>
-              <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-                TRANSAKSI VIP OTOMATIS &amp; MANUAL
-              </span>
-              <h2 className="text-2xl font-serif font-bold text-stone-900">
-                Riwayat &amp; Verifikasi Pembayaran VIP
-              </h2>
+          <div
+            key="nav-payments"
+            className="animate-fadeSlideIn bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-5"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+              <div>
+                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                  TRANSAKSI VIP OTOMATIS &amp; MANUAL
+                </span>
+                <h2 className="text-2xl font-serif font-bold text-stone-900">
+                  Riwayat &amp; Verifikasi Pembayaran VIP
+                </h2>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full lg:w-auto">
+                <div className="relative w-full sm:w-64">
+                  <input
+                    type="text"
+                    value={paymentSearch}
+                    onChange={(e) => setPaymentSearch(e.target.value)}
+                    placeholder="Cari nama, paket, atau invoice..."
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-2.5 pr-8 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                  {paymentSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPaymentSearch("")}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                <AdminDropdown
+                  value={paymentStatusFilter}
+                  onChange={setPaymentStatusFilter}
+                  className="w-full sm:w-48"
+                  options={[
+                    { value: "all", label: "Semua Transaksi" },
+                    { value: "pending", label: "Menunggu Kasir" },
+                    { value: "paid", label: "Lunas" },
+                    { value: "rejected", label: "Dibatalkan" },
+                  ]}
+                />
+              </div>
             </div>
 
-            {payments.length === 0 ? (
+            {filteredPayments.length === 0 ? (
               <p className="text-xs text-stone-500 bg-[#F4F2EC] p-6 rounded-2xl text-center">
-                Belum ada transaksi pembayaran VIP yang masuk.
+                Tidak ada transaksi pembayaran VIP yang sesuai filter.
               </p>
             ) : (
               <div className="space-y-2.5">
-                {payments.map((pay) => {
+                {filteredPayments.map((pay) => {
                   const matchedMember = members.find(
                     (m) => m.id === pay.user_id,
                   );
@@ -1701,44 +3169,102 @@ export default function AdminDashboard({
                     pay.member_name ||
                     matchedMember?.full_name ||
                     matchedMember?.email ||
-                    pay.order_id ||
                     "Member";
                   const displayDuration =
                     pay.duration_days ||
                     ((pay.plan_name || "").toLowerCase().includes("harian")
                       ? 1
                       : 30);
-                  const displayMethod =
-                    pay.payment_method || pay.payment_type || "Midtrans";
+                  const statusLower = String(pay.status || "").toLowerCase();
+                  const isPending = statusLower === "pending";
+                  const isPaid = PAID_STATUSES.includes(statusLower);
+                  const isCash =
+                    String(pay.payment_type || "").toLowerCase() === "cash" ||
+                    String(pay.payment_method || "")
+                      .toLowerCase()
+                      .includes("cash");
 
                   return (
                     <div
                       key={pay.id}
-                      className="p-4 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3"
+                      className="p-4 bg-[#F4F2EC] rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors hover:bg-[#ede9de]"
                     >
-                      <div>
-                        <p className="text-xs font-bold text-stone-900">
-                          {displayName} — {pay.plan_name} ({displayDuration}{" "}
-                          hari)
-                        </p>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-xs font-bold text-stone-900">
+                            {displayName} — {pay.plan_name} ({displayDuration}{" "}
+                            hari)
+                          </p>
+                          {pay.order_id && (
+                            <span className="text-[10px] font-mono bg-white text-stone-600 px-2 py-0.5 rounded-md border border-stone-200/70">
+                              {pay.order_id}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-stone-500">
-                          Rp {Number(pay.amount).toLocaleString("id-ID")} ·{" "}
-                          {displayMethod}
+                          {formatRupiahFull(pay.amount)} ·{" "}
+                          {formatPaymentMethodLabel(pay)} ·{" "}
+                          {formatDateTimeIndo(pay.created_at)}
                         </p>
                       </div>
-                      {(pay.status || "").toLowerCase() === "pending" ? (
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleVerifyPayment(pay)}
-                          className="bg-[#0e4d35] text-white text-xs font-bold px-4 py-2 rounded-xl cursor-pointer"
+                          onClick={() =>
+                            setReceiptPreview({
+                              ...pay,
+                              resolvedMemberName: displayName,
+                            })
+                          }
+                          className="bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-[11px] font-bold px-3 py-1.5 rounded-xl cursor-pointer"
                         >
-                          Verifikasi &amp; Aktifkan VIP
+                          Struk
                         </button>
-                      ) : (
-                        <span className="bg-[#E3F1EA] text-[#0e4d35] text-[10px] font-bold px-3 py-1 rounded-full uppercase">
-                          {pay.status}
-                        </span>
-                      )}
+
+                        {isPending ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPaymentConfirmModal({
+                                  payment: {
+                                    ...pay,
+                                    resolvedMemberName: displayName,
+                                  },
+                                  action: "reject",
+                                })
+                              }
+                              className="bg-white hover:bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                            >
+                              Tolak
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPaymentConfirmModal({
+                                  payment: {
+                                    ...pay,
+                                    resolvedMemberName: displayName,
+                                  },
+                                  action: "verify",
+                                })
+                              }
+                              className="bg-[#0e4d35] hover:bg-[#093625] text-white text-[11px] font-bold px-4 py-1.5 rounded-xl cursor-pointer"
+                            >
+                              Verifikasi &amp; Aktifkan VIP
+                            </button>
+                          </>
+                        ) : isPaid ? (
+                          <span className="bg-[#E3F1EA] text-[#0e4d35] text-[10px] font-bold px-3 py-1.5 rounded-full uppercase">
+                            {isCash ? "LUNAS (CASH)" : "LUNAS (MIDTRANS)"}
+                          </span>
+                        ) : (
+                          <span className="bg-red-100 text-red-700 text-[10px] font-bold px-3 py-1.5 rounded-full uppercase">
+                            DIBATALKAN
+                          </span>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1747,187 +3273,394 @@ export default function AdminDashboard({
           </div>
         )}
 
-        {/* ==================== HALAMAN 5: PENGUMUMAN ==================== */}
-        {activeNav === "announcements" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleAddAnnouncement}
-              className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200/80 space-y-4"
-            >
-              <h2 className="text-xl font-serif font-bold text-stone-900">
-                Terbitkan Pengumuman Gym
-              </h2>
-              <select
-                value={annTag}
-                onChange={(e) => setAnnTag(e.target.value)}
-                className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
-              >
-                <option value="INFO GYM">INFO GYM</option>
-                <option value="PROMO VIP">PROMO VIP</option>
-                <option value="JADWAL OPERASIONAL">JADWAL OPERASIONAL</option>
-              </select>
-              <input
-                type="text"
-                required
-                placeholder="Judul pengumuman..."
-                value={annTitle}
-                onChange={(e) => setAnnTitle(e.target.value)}
-                className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
-              />
-              <textarea
-                rows="4"
-                required
-                placeholder="Isi informasi untuk member..."
-                value={annContent}
-                onChange={(e) => setAnnContent(e.target.value)}
-                className="w-full bg-[#F4F2EC] rounded-2xl p-3.5 text-xs"
-              />
-              <button
-                type="submit"
-                disabled={isSavingAnn}
-                className="w-full bg-[#0e4d35] text-white font-bold text-xs py-3 rounded-2xl cursor-pointer"
-              >
-                Terbitkan
-              </button>
-            </form>
-
-            <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-stone-200/80 space-y-3">
-              <h2 className="text-xl font-serif font-bold text-stone-900">
-                Daftar Pengumuman ({announcements.length})
-              </h2>
-              {announcements.map((ann) => (
-                <div
-                  key={ann.id}
-                  className="p-4 bg-[#F4F2EC] rounded-2xl flex items-start justify-between gap-3"
-                >
-                  <div>
-                    <span className="text-[10px] font-bold text-[#0e4d35] bg-white px-2.5 py-0.5 rounded-full">
-                      {ann.tag}
-                    </span>
-                    <h4 className="text-sm font-bold text-stone-900 mt-1.5">
-                      {ann.title}
-                    </h4>
-                    <p className="text-xs text-stone-600 mt-1">{ann.content}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteAnnouncement(ann.id)}
-                    className="text-stone-400 hover:text-red-600 text-xs font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
         {/* ==================== HALAMAN 6: LAPORAN LENGKAP ==================== */}
         {activeNav === "reports" && (
-          <div className="bg-white rounded-3xl p-6 border border-stone-200/80 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-                  REKAP &amp; EKSPOR DATA
-                </span>
-                <h2 className="text-2xl font-serif font-bold text-stone-900">
-                  Laporan Operasional Gym
-                </h2>
+          <div
+            key="nav-reports"
+            id="printable-report-area"
+            className="animate-fadeSlideIn space-y-6 pb-8"
+          >
+            <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-2xs space-y-6">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                <div>
+                  <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                    REKAPITULASI KEUANGAN &amp; KEHADIRAN
+                  </span>
+                  <h2 className="text-2xl sm:text-3xl font-serif font-bold text-stone-900 mt-0.5">
+                    Laporan Operasional Gym
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-1">
+                    Periode aktif: <strong>{reportPeriodLabel}</strong>
+                  </p>
+                </div>
+
+                <div className="no-print flex flex-wrap items-center gap-2.5">
+                  <AdminDropdown
+                    value={reportPeriod}
+                    onChange={setReportPeriod}
+                    className="w-44"
+                    options={[
+                      { value: "today", label: "Hari Ini" },
+                      { value: "month", label: "Bulan Ini" },
+                      { value: "all", label: "Semua Waktu" },
+                    ]}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleExportExcel}
+                    className="bg-[#E3F1EA] hover:bg-[#d2e8dd] text-[#0e4d35] text-xs font-bold px-4 py-2.5 rounded-2xl cursor-pointer transition-colors"
+                  >
+                    Export Excel (.xls)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePrintReportPdf}
+                    className="bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold px-4 py-2.5 rounded-2xl cursor-pointer transition-colors"
+                  >
+                    Cetak PDF / Print
+                  </button>
+                </div>
               </div>
 
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportExcel}
-                  className="bg-[#E3F1EA] hover:bg-[#d2e8dd] text-[#0e4d35] text-xs font-bold px-4 py-2.5 rounded-full cursor-pointer"
-                >
-                  📊 Export Excel (.xls)
-                </button>
-                <button
-                  type="button"
-                  onClick={handlePrintPdf}
-                  className="bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold px-4 py-2.5 rounded-full cursor-pointer"
-                >
-                  📄 Cetak PDF / Print
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-5 bg-[#0e382b] text-white rounded-3xl space-y-1 transition-transform hover:-translate-y-0.5">
+                  <span className="text-[10px] font-bold text-emerald-300/80 uppercase tracking-wider block">
+                    TOTAL PENDAPATAN
+                  </span>
+                  <p className="text-2xl sm:text-3xl font-serif font-bold text-[#D4AF37]">
+                    {formatRupiahFull(reportRevenueTotal)}
+                  </p>
+                  <p className="text-[11px] text-emerald-100/75">
+                    {reportPeriodLabel}
+                  </p>
+                </div>
+
+                <div className="p-5 bg-[#F4F2EC] rounded-3xl space-y-1 transition-transform hover:-translate-y-0.5">
+                  <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block">
+                    TRANSAKSI LUNAS
+                  </span>
+                  <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+                    {reportPayments.length} transaksi
+                  </p>
+                  <p className="text-[11px] text-[#0e4d35] font-semibold">
+                    Terverifikasi sistem &amp; kasir
+                  </p>
+                </div>
+
+                <div className="p-5 bg-[#F4F2EC] rounded-3xl space-y-1 transition-transform hover:-translate-y-0.5">
+                  <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block">
+                    TOTAL KUNJUNGAN BULAN INI
+                  </span>
+                  <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+                    {monthlyLogsCount} kunjungan
+                  </p>
+                  <p className="text-[11px] text-stone-500">
+                    Bulan Ini ({currentMonthPrefix}) · QR &amp; manual
+                  </p>
+                </div>
+
+                <div className="p-5 bg-[#F4F2EC] rounded-3xl space-y-1 transition-transform hover:-translate-y-0.5">
+                  <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block">
+                    MEMBER VIP AKTIF
+                  </span>
+                  <p className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
+                    {vipMembersCount} akun
+                  </p>
+                  <p className="text-[11px] text-[#0e4d35] font-semibold">
+                    {members.length > 0
+                      ? `${Math.round((vipMembersCount / members.length) * 100)}% dari ${members.length} akun`
+                      : "0 akun terdaftar"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-3 pt-1">
+                <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                  RINCIAN PEMASUKAN PER PAKET MEMBERSHIP
+                </span>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {packageBreakdown.map((pkg) => (
+                    <div
+                      key={pkg.id}
+                      className="p-4 rounded-2xl border border-stone-200/80 bg-stone-50/70 flex items-center justify-between gap-3"
+                    >
+                      <div>
+                        <p className="text-xs font-bold text-stone-900">
+                          {pkg.label}
+                        </p>
+                        <p className="text-[11px] text-stone-500">{pkg.desc}</p>
+                        <span className="inline-block mt-1.5 text-[10px] font-bold text-[#0e4d35] bg-[#E3F1EA] px-2.5 py-0.5 rounded-full">
+                          {pkg.count} transaksi
+                        </span>
+                      </div>
+                      <p className="text-base font-serif font-bold text-stone-900 shrink-0">
+                        {formatRupiahFull(pkg.total)}
+                      </p>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="p-4 bg-[#F4F2EC] rounded-2xl">
-                <span className="text-[10px] font-bold text-stone-500 uppercase">
-                  TOTAL MEMBER
-                </span>
-                <p className="text-2xl font-serif font-bold text-stone-900 mt-1">
-                  {members.length} akun
-                </p>
+            <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-2xs space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 pb-4">
+                <div>
+                  <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                    PRATINJAU DATA EKSPOR
+                  </span>
+                  <h3 className="text-lg font-serif font-bold text-stone-900">
+                    {reportTab === "finance"
+                      ? `Rincian Transaksi Lunas (${reportPayments.length})`
+                      : `Riwayat Kehadiran Member (${reportLogs.length})`}
+                  </h3>
+                </div>
+
+                <div className="no-print flex gap-1.5 bg-[#F4F2EC] p-1 rounded-2xl">
+                  <button
+                    type="button"
+                    onClick={() => setReportTab("finance")}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                      reportTab === "finance"
+                        ? "bg-[#0e4d35] text-white"
+                        : "text-stone-600 hover:text-stone-900"
+                    }`}
+                  >
+                    Transaksi Keuangan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportTab("attendance")}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                      reportTab === "attendance"
+                        ? "bg-[#0e4d35] text-white"
+                        : "text-stone-600 hover:text-stone-900"
+                    }`}
+                  >
+                    Log Kehadiran
+                  </button>
+                </div>
               </div>
-              <div className="p-4 bg-[#F4F2EC] rounded-2xl">
-                <span className="text-[10px] font-bold text-stone-500 uppercase">
-                  MEMBER VIP AKTIF
-                </span>
-                <p className="text-2xl font-serif font-bold text-stone-900 mt-1">
-                  {vipMembersCount} akun
-                </p>
-              </div>
-              <div className="p-4 bg-[#F4F2EC] rounded-2xl">
-                <span className="text-[10px] font-bold text-stone-500 uppercase">
-                  CHECK-IN HARI INI
-                </span>
-                <p className="text-2xl font-serif font-bold text-stone-900 mt-1">
-                  {todayLogs.length} kunjungan
-                </p>
-              </div>
-              <div className="p-4 bg-[#F4F2EC] rounded-2xl">
-                <span className="text-[10px] font-bold text-stone-500 uppercase">
-                  PENDAPATAN BULAN INI
-                </span>
-                <p className="text-2xl font-serif font-bold text-stone-900 mt-1">
-                  {formatRupiahShort(monthlyRevenue)}
-                </p>
-              </div>
+
+              {reportTab === "finance" ? (
+                <div className="overflow-x-auto pb-1">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
+                        <th className="py-3.5 px-3">No. Invoice</th>
+                        <th className="py-3.5 px-3">Waktu</th>
+                        <th className="py-3.5 px-3">Nama Member</th>
+                        <th className="py-3.5 px-3">Paket</th>
+                        <th className="py-3.5 px-3">Metode</th>
+                        <th className="py-3.5 px-3 text-right">Nominal</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {displayedReportPayments.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan="6"
+                            className="py-8 text-center text-stone-500"
+                          >
+                            Belum ada transaksi lunas pada periode ini.
+                          </td>
+                        </tr>
+                      ) : (
+                        displayedReportPayments.map((p) => (
+                          <tr key={p.id} className="hover:bg-[#F4F2EC]/50">
+                            <td className="py-3.5 px-3 font-mono text-[11px] text-stone-700">
+                              {p.order_id || "-"}
+                            </td>
+                            <td className="py-3.5 px-3 text-stone-600">
+                              {formatDateTimeIndo(p.created_at)}
+                            </td>
+                            <td className="py-3.5 px-3 font-bold text-stone-900">
+                              {p.member_name || "Member"}
+                            </td>
+                            <td className="py-3.5 px-3 text-stone-700">
+                              {p.plan_name}
+                            </td>
+                            <td className="py-3.5 px-3 text-stone-600">
+                              {formatPaymentMethodLabel(p)}
+                            </td>
+                            <td className="py-3.5 px-3 text-right font-bold text-[#0e4d35]">
+                              {formatRupiahFull(p.amount)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="overflow-x-auto pb-1">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
+                        <th className="py-3.5 px-3">Tanggal</th>
+                        <th className="py-3.5 px-3">Jam Masuk</th>
+                        <th className="py-3.5 px-3">Nama Member</th>
+                        <th className="py-3.5 px-3">Status</th>
+                        <th className="py-3.5 px-3">Metode Absensi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {displayedReportLogs.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan="5"
+                            className="py-8 text-center text-stone-500"
+                          >
+                            Belum ada catatan kehadiran pada periode ini.
+                          </td>
+                        </tr>
+                      ) : (
+                        displayedReportLogs.map((l) => (
+                          <tr key={l.id} className="hover:bg-[#F4F2EC]/50">
+                            <td className="py-3.5 px-3 font-medium text-stone-700 capitalize">
+                              {formatHariTanggalBulan(l.check_in_date)}
+                            </td>
+                            <td className="py-3.5 px-3 font-bold text-stone-900">
+                              {formatCheckInTimeOnly(l)}
+                            </td>
+                            <td className="py-3.5 px-3 font-bold text-stone-900">
+                              {l.member_name}
+                            </td>
+                            <td className="py-3.5 px-3">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                  l.is_vip
+                                    ? "bg-[#0e382b] text-[#D4AF37]"
+                                    : "bg-[#F4F2EC] text-stone-600"
+                                }`}
+                              >
+                                {l.is_vip ? "VIP" : "Gratis"}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-3 text-stone-600">
+                              {formatAttendanceMethodLabel(l.method)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {activeReportListCount > 5 && (
+                <div className="no-print pt-3 pb-1 border-t border-stone-100 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setIsReportTableExpanded((prev) => !prev)}
+                    className="inline-flex items-center gap-2 bg-[#F4F2EC] hover:bg-[#E3F1EA] text-[#0e4d35] font-bold text-xs px-5 py-2.5 rounded-full transition-colors cursor-pointer"
+                  >
+                    <span>
+                      {isReportTableExpanded
+                        ? "Tampilkan lebih sedikit (5 data)"
+                        : `Lihat semua (${activeReportListCount} data)`}
+                    </span>
+                    <svg
+                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                        isReportTableExpanded ? "rotate-180" : ""
+                      }`}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M19 9l-7 7-7-7"
+                      />
+                    </svg>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
 
-        {/* ==================== HALAMAN 7: PENGATURAN KOORDINAT & ALAMAT GYM ==================== */}
+        {/* ==================== HALAMAN 7: PENGATURAN KOORDINAT & OPERASIONAL GYM ==================== */}
         {activeNav === "settings" && (
-          <div className="max-w-2xl bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-2xs space-y-5">
+          <div
+            key="nav-settings"
+            className="animate-fadeSlideIn w-full bg-white rounded-3xl p-6 sm:p-8 border border-stone-200/80 shadow-2xs space-y-6"
+          >
             <div>
               <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-                GEOFENCING &amp; LOKASI GYM
+                GEOFENCING, LOKASI &amp; OPERASIONAL GYM
               </span>
-              <h2 className="text-2xl font-serif font-bold text-stone-900 mt-0.5">
-                Alamat, Koordinat &amp; Auto Check-Out
+              <h2 className="text-2xl sm:text-3xl font-serif font-bold text-stone-900 mt-0.5">
+                Alamat, Koordinat &amp; Pengaturan Sistem
               </h2>
-              <p className="text-xs text-stone-500 mt-1">
-                Isi alamat dan kunci titik GPS gedung gym. Member hanya bisa
-                absen di dalam radius ini, dan jumlah &ldquo;Di Gym
-                Sekarang&rdquo; otomatis berkurang saat mereka keluar area.
+              <p className="text-xs text-stone-500 mt-1 leading-relaxed max-w-3xl">
+                Atur alamat resmi gym (akan ditampilkan pada halaman Info &amp;
+                Landing Page), kunci titik koordinat GPS untuk validasi absensi
+                member, serta tentukan durasi auto check-out.
               </p>
             </div>
 
-            <form onSubmit={handleSaveSettings} className="space-y-4">
-              <div>
-                <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                  ALAMAT LENGKAP GYM
-                </label>
-                <input
-                  type="text"
-                  placeholder="Contoh: Jl. Jenderal Sudirman No. 45, Kota Jambi"
-                  value={gymSettings.gym_address}
-                  onChange={(e) =>
-                    setGymSettings((p) => ({
-                      ...p,
-                      gym_address: e.target.value,
-                    }))
-                  }
-                  className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800"
-                />
+            <form onSubmit={handleSaveSettings} className="space-y-5">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-6">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+                    ALAMAT LENGKAP GYM
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: Jl. Jenderal Sudirman No. 45, Kota Jambi"
+                    value={gymSettings.gym_address}
+                    onChange={(e) =>
+                      setGymSettings((p) => ({
+                        ...p,
+                        gym_address: e.target.value,
+                      }))
+                    }
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
+
+                <div className="lg:col-span-3">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+                    WHATSAPP ADMIN / KASIR
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: 081234567890"
+                    value={gymSettings.whatsapp_number}
+                    onChange={(e) =>
+                      setGymSettings((p) => ({
+                        ...p,
+                        whatsapp_number: e.target.value,
+                      }))
+                    }
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
+
+                <div className="lg:col-span-3">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+                    JAM OPERASIONAL GYM
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Senin–Sabtu, 08.00 – 23.00 WIB"
+                    value={gymSettings.operational_hours}
+                    onChange={(e) =>
+                      setGymSettings((p) => ({
+                        ...p,
+                        operational_hours: e.target.value,
+                      }))
+                    }
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
               </div>
 
-              <div className="bg-[#E3F1EA] p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
+              <div className="bg-[#E3F1EA] p-4 sm:p-5 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-0.5">
                   <p className="text-xs font-bold text-[#0e4d35]">
                     Ambil Titik Koordinat Gedung Gym
                   </p>
@@ -1936,19 +3669,34 @@ export default function AdminDashboard({
                     dari Google Maps.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={isGettingGps}
-                  onClick={handleCaptureCurrentLocation}
-                  className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-xl cursor-pointer shrink-0"
-                >
-                  {isGettingGps ? "Mendeteksi GPS..." : "📍 Ambil Koordinat"}
-                </button>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {gymSettings.latitude !== "" &&
+                    gymSettings.longitude !== "" && (
+                      <a
+                        href={`https://www.google.com/maps?q=${gymSettings.latitude},${gymSettings.longitude}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="bg-white hover:bg-stone-50 border border-emerald-200 text-[#0e4d35] font-bold text-xs px-4 py-2.5 rounded-xl transition-colors"
+                      >
+                        Lihat di Google Maps ↗
+                      </a>
+                    )}
+
+                  <button
+                    type="button"
+                    disabled={isGettingGps}
+                    onClick={handleCaptureCurrentLocation}
+                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-xl cursor-pointer transition-colors"
+                  >
+                    {isGettingGps ? "Mendeteksi GPS..." : "Ambil Koordinat"}
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
-                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     LATITUDE GYM
                   </label>
                   <input
@@ -1962,11 +3710,12 @@ export default function AdminDashboard({
                         latitude: e.target.value,
                       }))
                     }
-                    className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
                   />
                 </div>
+
                 <div>
-                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     LONGITUDE GYM
                   </label>
                   <input
@@ -1980,14 +3729,12 @@ export default function AdminDashboard({
                         longitude: e.target.value,
                       }))
                     }
-                    className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
                   />
                 </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     RADIUS AREA (METER)
                   </label>
                   <input
@@ -2001,28 +3748,12 @@ export default function AdminDashboard({
                         radius_meters: e.target.value,
                       }))
                     }
-                    className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
                   />
                 </div>
+
                 <div>
-                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                    KAPASITAS MAKSIMAL
-                  </label>
-                  <input
-                    type="number"
-                    min="5"
-                    value={gymSettings.max_capacity}
-                    onChange={(e) =>
-                      setGymSettings((p) => ({
-                        ...p,
-                        max_capacity: e.target.value,
-                      }))
-                    }
-                    className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     AUTO CHECK-OUT (MENIT)
                   </label>
                   <input
@@ -2035,24 +3766,526 @@ export default function AdminDashboard({
                         auto_checkout_minutes: e.target.value,
                       }))
                     }
-                    className="w-full bg-[#F4F2EC] rounded-2xl px-4 py-2.5 text-xs font-bold"
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
                   />
                 </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-[#F4F2EC] border border-stone-200/80 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-xs font-bold text-stone-900">
+                    Wajibkan Validasi Radius GPS Saat Member Absen
+                  </p>
+                  <p className="text-[11px] text-stone-500 mt-0.5">
+                    Nonaktifkan sementara jika sinyal GPS di dalam ruangan
+                    sedang kurang akurat agar member tetap bisa check-in.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGymSettings((p) => ({
+                      ...p,
+                      gps_validation_enabled: !p.gps_validation_enabled,
+                    }))
+                  }
+                  className={`w-12 h-7 rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
+                    gymSettings.gps_validation_enabled
+                      ? "bg-[#0e4d35]"
+                      : "bg-stone-300"
+                  }`}
+                >
+                  <div
+                    className={`w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                      gymSettings.gps_validation_enabled
+                        ? "translate-x-5"
+                        : "translate-x-0"
+                    }`}
+                  />
+                </button>
               </div>
 
               <button
                 type="submit"
                 disabled={isSavingSettings}
-                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl cursor-pointer"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl cursor-pointer transition-colors"
               >
                 {isSavingSettings
-                  ? "Menyimpan..."
-                  : "Simpan Alamat & Koordinat"}
+                  ? "Menyimpan Pengaturan..."
+                  : "Simpan Alamat & Pengaturan"}
               </button>
             </form>
           </div>
         )}
       </main>
+
+      {/* ==================== MODAL: SEMUA CHECK-IN HARI INI ==================== */}
+      {isAllTodayCheckInModalOpen && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-2xl w-full p-6 sm:p-7 space-y-5 shadow-2xl border border-stone-100 max-h-[85vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-4 shrink-0">
+              <div>
+                <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                  CHECK-IN TERBARU · {todayStr}
+                </span>
+                <h3 className="text-2xl font-serif font-bold text-stone-900 mt-0.5">
+                  Semua Member Masuk Hari Ini ({todayLogs.length})
+                </h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {insideCount} member masih berada di dalam area gym saat ini.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAllTodayCheckInModalOpen(false);
+                  setDashboardCheckInSearch("");
+                }}
+                className="w-9 h-9 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 flex items-center justify-center text-xs font-bold cursor-pointer shrink-0"
+              >
+                ✕
+              </button>
+            </div>
+
+            {todayLogs.length > 0 && (
+              <div className="shrink-0">
+                <input
+                  type="text"
+                  value={dashboardCheckInSearch}
+                  onChange={(e) => setDashboardCheckInSearch(e.target.value)}
+                  placeholder="Cari nama member yang check-in hari ini..."
+                  className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-2.5 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                />
+              </div>
+            )}
+
+            <div className="overflow-y-auto flex-1 space-y-2.5 pr-1">
+              {filteredDashboardModalLogs.length === 0 ? (
+                <div className="p-10 text-center bg-[#F4F2EC] rounded-2xl space-y-1.5">
+                  <p className="text-sm font-bold text-stone-700">
+                    {todayLogs.length === 0
+                      ? "Belum ada check-in member hari ini."
+                      : "Nama member tidak ditemukan."}
+                  </p>
+                  <p className="text-xs text-stone-500">
+                    Nama member akan muncul otomatis saat mereka scan QR atau
+                    memasukkan kode {activeDailyCode}.
+                  </p>
+                </div>
+              ) : (
+                filteredDashboardModalLogs.map((log) => {
+                  const isInside =
+                    log.status !== "checked_out" && !log.checked_out_at;
+                  return (
+                    <div
+                      key={log.id}
+                      className="p-4 bg-[#F4F2EC] rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-stone-900">
+                            {log.member_name}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                              log.is_vip
+                                ? "bg-[#0e382b] text-[#D4AF37]"
+                                : "bg-white text-stone-600"
+                            }`}
+                          >
+                            {log.is_vip ? "VIP" : "Gratis"}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                              isInside
+                                ? "bg-[#E3F1EA] text-[#0e4d35]"
+                                : "bg-stone-200 text-stone-600"
+                            }`}
+                          >
+                            {isInside ? "Di Dalam Gym" : "Sudah Keluar"}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-500 mt-1">
+                          Masuk pukul{" "}
+                          <strong>{formatCheckInTimeOnly(log)}</strong> ·{" "}
+                          {formatAttendanceMethodLabel(log.method)}
+                        </p>
+                      </div>
+
+                      {isInside && (
+                        <button
+                          type="button"
+                          onClick={() => handleForceCheckOut(log.id)}
+                          className="bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 text-[11px] font-bold px-3.5 py-1.5 rounded-xl cursor-pointer shrink-0"
+                        >
+                          Tandai Keluar
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="pt-2 border-t border-stone-100 flex justify-end shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAllTodayCheckInModalOpen(false);
+                  setDashboardCheckInSearch("");
+                }}
+                className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-2.5 rounded-xl cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI TOGGLE VIP MEMBER ==================== */}
+      {vipConfirmModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-100">
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                KONFIRMASI PERUBAHAN STATUS
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                {vipConfirmModal.nextVip
+                  ? "Aktifkan Kembali Akses VIP?"
+                  : "Jeda / Nonaktifkan Akses VIP?"}
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                {vipConfirmModal.nextVip ? (
+                  <>
+                    Kamu yakin ingin mengaktifkan kembali status VIP milik{" "}
+                    <strong>
+                      {vipConfirmModal.member.full_name ||
+                        vipConfirmModal.member.email}
+                    </strong>{" "}
+                    sesuai sisa masa aktif yang masih tersimpan?
+                  </>
+                ) : (
+                  <>
+                    Kamu yakin ingin menonaktifkan sementara status VIP milik{" "}
+                    <strong>
+                      {vipConfirmModal.member.full_name ||
+                        vipConfirmModal.member.email}
+                    </strong>
+                    ? Sisa hari berlangganan akan dijeda dan tetap tersimpan.
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isUpdatingVip}
+                onClick={() => setVipConfirmModal(null)}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingVip}
+                onClick={handleConfirmToggleVip}
+                className={`flex-1 font-bold text-xs py-3 rounded-xl cursor-pointer text-white ${
+                  vipConfirmModal.nextVip
+                    ? "bg-[#0e4d35] hover:bg-[#093625]"
+                    : "bg-amber-600 hover:bg-amber-700"
+                }`}
+              >
+                {isUpdatingVip ? "Memproses..." : "Ya, Lanjutkan"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI BEKUKAN / PULIHKAN AKUN ==================== */}
+      {suspendConfirmModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-100">
+            <div className="space-y-1.5">
+              <span
+                className={`text-[10px] font-bold uppercase tracking-widest block ${
+                  suspendConfirmModal.nextSuspended
+                    ? "text-red-600"
+                    : "text-[#0e4d35]"
+                }`}
+              >
+                KEAMANAN &amp; TATA TERTIB GYM
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                {suspendConfirmModal.nextSuspended
+                  ? "Bekukan Akun Member?"
+                  : "Pulihkan Akun Member?"}
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                {suspendConfirmModal.nextSuspended ? (
+                  <>
+                    Akun{" "}
+                    <strong>
+                      {suspendConfirmModal.member.full_name ||
+                        suspendConfirmModal.member.email}
+                    </strong>{" "}
+                    akan dikunci sepenuhnya sehingga tidak dapat membuka portal
+                    member, melakukan absensi QR/kode, maupun membeli paket VIP.
+                    Seluruh riwayat keuangannya tetap aman di laporan.
+                  </>
+                ) : (
+                  <>
+                    Akses akun{" "}
+                    <strong>
+                      {suspendConfirmModal.member.full_name ||
+                        suspendConfirmModal.member.email}
+                    </strong>{" "}
+                    akan dibuka kembali seperti semula.
+                  </>
+                )}
+              </p>
+            </div>
+
+            {suspendConfirmModal.nextSuspended && (
+              <div>
+                <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  ALASAN PEMBEKUAN (DITAMPILKAN KE MEMBER)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Contoh: Pelanggaran tata tertib gym"
+                  value={suspendReasonInput}
+                  onChange={(e) => setSuspendReasonInput(e.target.value)}
+                  className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-red-500"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isUpdatingSuspend}
+                onClick={() => {
+                  setSuspendConfirmModal(null);
+                  setSuspendReasonInput("");
+                }}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingSuspend}
+                onClick={handleConfirmSuspendMember}
+                className={`flex-1 font-bold text-xs py-3 rounded-xl cursor-pointer text-white ${
+                  suspendConfirmModal.nextSuspended
+                    ? "bg-red-600 hover:bg-red-700"
+                    : "bg-[#0e4d35] hover:bg-[#093625]"
+                }`}
+              >
+                {isUpdatingSuspend
+                  ? "Memproses..."
+                  : suspendConfirmModal.nextSuspended
+                    ? "Ya, Bekukan Akun"
+                    : "Ya, Pulihkan Akun"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI HAPUS AKUN KOSONG ==================== */}
+      {deleteMemberModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-100">
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-bold text-red-600 uppercase tracking-widest block">
+                HAPUS AKUN TANPA AKTIVITAS
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                Hapus Permanen Akun Ini?
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Akun{" "}
+                <strong>
+                  {deleteMemberModal.full_name || deleteMemberModal.email}
+                </strong>{" "}
+                tercatat belum memiliki riwayat transaksi maupun absensi. Akun
+                akan dihapus bersih dari database dan sistem login Supabase.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingMember}
+                onClick={() => setDeleteMemberModal(null)}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingMember}
+                onClick={handleConfirmDeleteEmptyMember}
+                className="flex-1 bg-red-600 hover:bg-red-700 font-bold text-xs py-3 rounded-xl cursor-pointer text-white"
+              >
+                {isDeletingMember ? "Menghapus..." : "Ya, Hapus Permanen"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI VERIFIKASI / TOLAK PEMBAYARAN CASH ==================== */}
+      {paymentConfirmModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-100">
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                KONFIRMASI KASIR
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                {paymentConfirmModal.action === "verify"
+                  ? "Konfirmasi Terima Tunai?"
+                  : "Batalkan Pesanan Tunai?"}
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                {paymentConfirmModal.action === "verify" ? (
+                  <>
+                    Pastikan kamu sudah menerima uang tunai sebesar{" "}
+                    <strong className="text-[#0e4d35]">
+                      {formatRupiahFull(paymentConfirmModal.payment.amount)}
+                    </strong>{" "}
+                    dari{" "}
+                    <strong>
+                      {paymentConfirmModal.payment.resolvedMemberName}
+                    </strong>{" "}
+                    ({paymentConfirmModal.payment.plan_name}) sebelum
+                    mengaktifkan VIP.
+                  </>
+                ) : (
+                  <>
+                    Pesanan tunai milik{" "}
+                    <strong>
+                      {paymentConfirmModal.payment.resolvedMemberName}
+                    </strong>{" "}
+                    sebesar{" "}
+                    <strong>
+                      {formatRupiahFull(paymentConfirmModal.payment.amount)}
+                    </strong>{" "}
+                    akan ditandai dibatalkan.
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isProcessingPaymentAction}
+                onClick={() => setPaymentConfirmModal(null)}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isProcessingPaymentAction}
+                onClick={handleConfirmPaymentAction}
+                className={`flex-1 font-bold text-xs py-3 rounded-xl cursor-pointer text-white ${
+                  paymentConfirmModal.action === "verify"
+                    ? "bg-[#0e4d35] hover:bg-[#093625]"
+                    : "bg-red-600 hover:bg-red-700"
+                }`}
+              >
+                {isProcessingPaymentAction
+                  ? "Memproses..."
+                  : paymentConfirmModal.action === "verify"
+                    ? "Ya, Aktifkan VIP"
+                    : "Ya, Batalkan"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL PRATINJAU STRUK DI ADMIN ==================== */}
+      {receiptPreview && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-200">
+            <div className="flex items-center justify-between border-b border-dashed border-stone-300 pb-3">
+              <div>
+                <h3 className="text-base font-black text-stone-900">
+                  GYM<span className="text-emerald-600">.</span>
+                </h3>
+                <p className="text-[10px] font-bold text-stone-500 uppercase tracking-wider">
+                  DETAIL STRUK TRANSAKSI
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceiptPreview(null)}
+                className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-600 flex items-center justify-center text-xs font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs border-b border-dashed border-stone-300 pb-3.5">
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">No. Invoice</span>
+                <span className="font-mono font-bold text-stone-900">
+                  {receiptPreview.order_id || "-"}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Nama Member</span>
+                <span className="font-bold text-stone-900">
+                  {receiptPreview.resolvedMemberName}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Paket</span>
+                <span className="font-bold text-stone-900">
+                  {receiptPreview.plan_name}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Metode</span>
+                <span className="font-bold text-stone-800">
+                  {formatPaymentMethodLabel(receiptPreview)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Waktu</span>
+                <span className="font-semibold text-stone-800">
+                  {formatDateTimeIndo(receiptPreview.created_at)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-stone-600">NOMINAL</span>
+              <span className="text-xl font-serif font-bold text-[#0e4d35]">
+                {formatRupiahFull(receiptPreview.amount)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setReceiptPreview(null)}
+              className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

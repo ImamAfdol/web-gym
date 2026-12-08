@@ -4,9 +4,9 @@ import React, { useState } from "react";
 const FIRST_DAY_STEPS = [
   {
     step: 1,
-    title: "Absen dengan QR di pintu masuk.",
+    title: "Aktivasi paket & absen QR di pintu masuk.",
     detail:
-      "Buka menu Absensi & QR Gym saat tiba di lokasi untuk mencatat kehadiran dan memantau kepadatan.",
+      "Pastikan paket aktif (tunjukkan Struk Digital ke kasir jika bayar tunai), lalu pindai QR di menu Absensi & QR Gym saat tiba.",
   },
   {
     step: 2,
@@ -94,10 +94,11 @@ const EXTENDED_POLICY_GROUPS = [
   {
     heading: "Keanggotaan, Kesehatan & Sanksi",
     items: [
-      "Akun keanggotaan dan kode QR bersifat pribadi serta tidak dapat dipinjamkan kepada orang lain.",
+      "Akun keanggotaan, struk digital, dan kode QR bersifat pribadi serta tidak dapat dipinjamkan kepada orang lain.",
+      "Pembayaran tunai (Cash) wajib menunjukkan Kode Invoice / Struk Digital kepada kasir sebelum aktivasi VIP.",
+      "Perpanjangan tarif Member Lama berlaku maksimal 30 hari setelah masa aktif berakhir (lewat masa tenggang kembali ke tarif Member Baru).",
       "Informasikan riwayat cedera atau kondisi medis khusus kepada pelatih sebelum memulai program beban.",
-      "Pelanggaran ringan (lupa handuk, tidak re-rack beban) dikenai teguran lisan persuasif di lokasi.",
-      "Perusakan alat secara sengaja atau pelanggaran berat berulang dapat berakibat pencabutan akses membership.",
+      "Pelanggaran ringan (lupa handuk, tidak re-rack beban) dikenai teguran lisan persuasif, sedangkan perusakan alat disengaja berakibat pencabutan membership.",
     ],
   },
 ];
@@ -127,88 +128,56 @@ export default function Rules({ setActiveMenu }) {
       {/* ==================== 2. DUA KOLOM UTAMA (PANDUAN MEMULAI & ENAM ATURAN UTAMA) ==================== */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* KOLOM KIRI: PANDUAN MEMULAI (5 KOLOM DESKTOP) */}
-        <section className="lg:col-span-5 bg-[#FCFBF9] rounded-3xl p-6 sm:p-8 border border-stone-200/75 shadow-2xs flex flex-col justify-between space-y-7">
-          <div className="space-y-6">
-            <div className="space-y-1.5">
-              <span className="text-[10px] font-bold text-stone-400 uppercase tracking-[0.16em] block">
-                PANDUAN MEMULAI
-              </span>
-              <h2 className="text-2xl font-serif font-bold text-stone-900 tracking-tight">
-                Hari pertama di gym
-              </h2>
-            </div>
-
-            {/* DAFTAR 4 LANGKAH DENGAN GARIS ALUR VERTIKAL */}
-            <ol className="relative space-y-5">
-              {FIRST_DAY_STEPS.map((item, idx) => {
-                const isLast = idx === FIRST_DAY_STEPS.length - 1;
-                return (
-                  <li
-                    key={item.step}
-                    className="relative flex items-start gap-4"
-                  >
-                    {!isLast && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute left-3.5 top-8 bottom-[-18px] w-px bg-emerald-900/15"
-                      />
-                    )}
-
-                    <span className="relative z-10 w-7 h-7 rounded-full bg-[#0e4d35] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
-                      {item.step}
-                    </span>
-
-                    <div className="space-y-1">
-                      <p className="text-xs sm:text-sm font-bold text-stone-800 leading-snug">
-                        {item.title}
-                      </p>
-                      <p className="text-xs text-stone-500 leading-relaxed">
-                        {item.detail}
-                      </p>
-                    </div>
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-
-          {/* CATATAN JADWAL SESI LATIHAN */}
-          <div className="pt-5 border-t border-stone-200/70 space-y-1">
-            <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider block">
-              JADWAL SESI LATIHAN
+        <section className="lg:col-span-5 bg-[#FCFBF9] rounded-3xl p-6 sm:p-8 border border-stone-200/75 shadow-2xs space-y-6">
+          <div className="space-y-1.5">
+            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-[0.16em] block">
+              PANDUAN MEMULAI
             </span>
-            <p className="text-xs text-stone-600 leading-relaxed">
-              Sen–Kam{" "}
-              <span className="font-semibold text-stone-800">
-                08.00–12.00 &amp; 16.00–22.00
-              </span>{" "}
-              · Jumat{" "}
-              <span className="font-semibold text-stone-800">
-                08.00–11.00 &amp; 16.00–22.00
-              </span>{" "}
-              · Sabtu{" "}
-              <span className="font-semibold text-stone-800">
-                08.00–12.00 &amp; 16.00–18.00
-              </span>{" "}
-              · Minggu Tutup.
-            </p>
+            <h2 className="text-2xl font-serif font-bold text-stone-900 tracking-tight">
+              Hari pertama di gym
+            </h2>
           </div>
+
+          {/* DAFTAR 4 LANGKAH DENGAN GARIS ALUR VERTIKAL */}
+          <ol className="relative space-y-5">
+            {FIRST_DAY_STEPS.map((item, idx) => {
+              const isLast = idx === FIRST_DAY_STEPS.length - 1;
+              return (
+                <li key={item.step} className="relative flex items-start gap-4">
+                  {!isLast && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-3.5 top-8 bottom-[-18px] w-px bg-emerald-900/15"
+                    />
+                  )}
+
+                  <span className="relative z-10 w-7 h-7 rounded-full bg-[#0e4d35] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
+                    {item.step}
+                  </span>
+
+                  <div className="space-y-1">
+                    <p className="text-xs sm:text-sm font-bold text-stone-800 leading-snug">
+                      {item.title}
+                    </p>
+                    <p className="text-xs text-stone-500 leading-relaxed">
+                      {item.detail}
+                    </p>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
         </section>
 
         {/* KOLOM KANAN: TATA TERTIB — ENAM ATURAN UTAMA (7 KOLOM DESKTOP) */}
         <section className="lg:col-span-7 bg-[#FCFBF9] rounded-3xl p-6 sm:p-8 border border-stone-200/75 shadow-2xs space-y-6">
-          <div className="flex items-end justify-between gap-3">
-            <div className="space-y-1.5">
-              <span className="text-[10px] font-bold text-stone-400 uppercase tracking-[0.16em] block">
-                TATA TERTIB
-              </span>
-              <h2 className="text-2xl font-serif font-bold text-stone-900 tracking-tight">
-                Enam aturan utama
-              </h2>
-            </div>
-            <span className="text-[11px] text-stone-400 font-medium hidden sm:inline">
-              Klik aturan untuk detail singkat
+          <div className="space-y-1.5">
+            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-[0.16em] block">
+              TATA TERTIB
             </span>
+            <h2 className="text-2xl font-serif font-bold text-stone-900 tracking-tight">
+              Enam aturan utama
+            </h2>
           </div>
 
           <ol className="divide-y divide-stone-200/65">
@@ -262,7 +231,7 @@ export default function Rules({ setActiveMenu }) {
           {/* TOMBOL LIHAT KETENTUAN LENGKAP LAINNYA */}
           <div className="pt-2 border-t border-stone-200/70 flex items-center justify-between gap-3">
             <span className="text-xs text-stone-500">
-              Butuh rincian aturan loker, keselamatan alat, dan sanksi?
+              Butuh rincian aturan loker, keanggotaan, dan sanksi?
             </span>
             <button
               type="button"
@@ -285,7 +254,7 @@ export default function Rules({ setActiveMenu }) {
               KETENTUAN TAMBAHAN &amp; PENEGAKAN DISIPLIN
             </span>
             <h3 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
-              Rincian Keselamatan, Loker &amp; Sanksi Pelanggaran
+              Rincian Keselamatan, Loker &amp; Keanggotaan
             </h3>
           </div>
 

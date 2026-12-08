@@ -11,6 +11,7 @@ import AICoach from "./pages/AICoach";
 import Contact from "./pages/Contact";
 import UpgradeModal from "./components/UpgradeModal";
 import SettingsModal from "./components/SettingsModal";
+import SuspendedAccountScreen from "./components/SuspendedAccountScreen";
 import Progress from "./pages/Progress";
 import Membership from "./pages/Membership";
 import Facilities from "./pages/Facilities";
@@ -282,6 +283,9 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [isVip, setIsVip] = useState(false);
   const [vipUntil, setVipUntil] = useState(null);
+  const [isSuspended, setIsSuspended] = useState(false);
+  const [suspendedReason, setSuspendedReason] = useState("");
+  const [suspendedAt, setSuspendedAt] = useState(null);
   const [showModal, setShowModal] = useState(false);
   const [membershipLockBanner, setMembershipLockBanner] = useState("");
 
@@ -334,10 +338,13 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // ==================== VERIFIKASI ROLE ADMIN / MEMBER ====================
+  // ==================== VERIFIKASI ROLE ADMIN / MEMBER & STATUS PEMBEKUAN ====================
   useEffect(() => {
     if (!user.id) {
       setIsAdmin(false);
+      setIsSuspended(false);
+      setSuspendedReason("");
+      setSuspendedAt(null);
       setIsCheckingRole(false);
       return;
     }
@@ -348,6 +355,7 @@ export default function App() {
     if (cachedRole === "admin") {
       setIsAdmin(true);
       setIsVip(true);
+      setIsSuspended(false);
       setIsCheckingRole(false);
     } else {
       setIsCheckingRole(true);
@@ -357,7 +365,9 @@ export default function App() {
       try {
         const { data: profileData, error } = await supabase
           .from("profiles")
-          .select("role, is_vip, full_name")
+          .select(
+            "role, is_vip, full_name, is_suspended, suspended_reason, suspended_at",
+          )
           .eq("id", user.id)
           .maybeSingle();
 
@@ -372,6 +382,9 @@ export default function App() {
           sessionStorage.setItem(`gym_role_${user.id}`, "admin");
           setIsAdmin(true);
           setIsVip(true);
+          setIsSuspended(false);
+          setSuspendedReason("");
+          setSuspendedAt(null);
           setUser((prev) => ({
             ...prev,
             fullName: profileData.full_name || "Owner GYM.",
@@ -379,6 +392,18 @@ export default function App() {
         } else {
           sessionStorage.removeItem(`gym_role_${user.id}`);
           setIsAdmin(false);
+
+          if (profileData?.is_suspended) {
+            setIsSuspended(true);
+            setSuspendedReason(profileData.suspended_reason || "");
+            setSuspendedAt(profileData.suspended_at || null);
+            setIsChatOpen(false);
+          } else {
+            setIsSuspended(false);
+            setSuspendedReason("");
+            setSuspendedAt(null);
+          }
+
           if (profileData?.full_name) {
             setUser((prev) => ({
               ...prev,
@@ -401,6 +426,57 @@ export default function App() {
       isMounted = false;
     };
   }, [user.id]);
+
+  // ==================== LISTENER REAL-TIME PEMBEKUAN AKUN ====================
+  useEffect(() => {
+    const handleSuspendedEvent = (event) => {
+      if (isAdmin) return;
+      const detail = event?.detail || {};
+      setIsSuspended(true);
+      setSuspendedReason(detail.reason || "");
+      setSuspendedAt(detail.suspendedAt || new Date().toISOString());
+      setIsChatOpen(false);
+    };
+
+    window.addEventListener("gym_account_suspended", handleSuspendedEvent);
+
+    let channel = null;
+    if (user.id && !isAdmin) {
+      channel = supabase
+        .channel(`profile-suspension-${user.id}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "UPDATE",
+            schema: "public",
+            table: "profiles",
+            filter: `id=eq.${user.id}`,
+          },
+          (payload) => {
+            const updated = payload?.new;
+            if (!updated) return;
+            if (updated.is_suspended) {
+              setIsSuspended(true);
+              setSuspendedReason(updated.suspended_reason || "");
+              setSuspendedAt(updated.suspended_at || null);
+              setIsChatOpen(false);
+            } else {
+              setIsSuspended(false);
+              setSuspendedReason("");
+              setSuspendedAt(null);
+            }
+          },
+        )
+        .subscribe();
+    }
+
+    return () => {
+      window.removeEventListener("gym_account_suspended", handleSuspendedEvent);
+      if (channel) {
+        supabase.removeChannel(channel);
+      }
+    };
+  }, [user.id, isAdmin]);
 
   // ==================== PANTAU OTOMATIS KEDALUWARSA VIP PUKUL 00:00 WIB ====================
   useEffect(() => {
@@ -452,6 +528,10 @@ export default function App() {
 
   const handleSendGlobalChatMessage = async (e) => {
     e.preventDefault();
+    if (isSuspended) {
+      setIsChatOpen(false);
+      return;
+    }
     if (!isVip && !isAdmin) {
       setIsChatOpen(false);
       setShowModal(true);
@@ -599,7 +679,9 @@ export default function App() {
       const [adminProfileRes, latestPayRes, homeRes] = await Promise.all([
         supabase
           .from("profiles")
-          .select("is_vip, vip_until")
+          .select(
+            "is_vip, vip_until, is_suspended, suspended_reason, suspended_at",
+          )
           .eq("id", user.id)
           .maybeSingle(),
         supabase
@@ -614,6 +696,18 @@ export default function App() {
           .eq("user_id", user.id)
           .maybeSingle(),
       ]);
+
+      if (adminProfileRes?.data?.is_suspended) {
+        setIsSuspended(true);
+        setSuspendedReason(adminProfileRes.data.suspended_reason || "");
+        setSuspendedAt(adminProfileRes.data.suspended_at || null);
+        setIsChatOpen(false);
+        return;
+      } else if (adminProfileRes?.data) {
+        setIsSuspended(false);
+        setSuspendedReason("");
+        setSuspendedAt(null);
+      }
 
       const validStatuses = [
         "verified",
@@ -731,7 +825,9 @@ export default function App() {
                 .maybeSingle(),
               supabase
                 .from("profiles")
-                .select("is_vip, vip_until")
+                .select(
+                  "is_vip, vip_until, is_suspended, suspended_reason, suspended_at",
+                )
                 .eq("id", user.id)
                 .maybeSingle(),
               supabase
@@ -745,6 +841,17 @@ export default function App() {
             ]);
 
           if (!isMounted) return;
+
+          if (adminProfileRes?.data?.is_suspended) {
+            setIsSuspended(true);
+            setSuspendedReason(adminProfileRes.data.suspended_reason || "");
+            setSuspendedAt(adminProfileRes.data.suspended_at || null);
+            setIsChatOpen(false);
+          } else if (adminProfileRes?.data) {
+            setIsSuspended(false);
+            setSuspendedReason("");
+            setSuspendedAt(null);
+          }
 
           if (!profileRes.error || !logsRes.error) {
             const profileRow = !profileRes.error ? profileRes.data : null;
@@ -1069,6 +1176,9 @@ export default function App() {
         setIsAdmin(false);
         setIsVip(false);
         setVipUntil(null);
+        setIsSuspended(false);
+        setSuspendedReason("");
+        setSuspendedAt(null);
         setIsCheckingRole(false);
         setNutritionData(EMPTY_NUTRITION_DATA);
         setLoadedAccountKey("");
@@ -1105,6 +1215,9 @@ export default function App() {
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
     setIsAdmin(false);
+    setIsSuspended(false);
+    setSuspendedReason("");
+    setSuspendedAt(null);
     setActiveMenu("Home");
     setCurrentView("landing");
   };
@@ -1158,6 +1271,20 @@ export default function App() {
     );
   }
 
+  // ==================== KHUSUS AKUN YANG DIBEKUKAN ADMIN ====================
+  if (currentView === "app" && !isAdmin && isSuspended) {
+    return (
+      <SuspendedAccountScreen
+        userName={user.fullName}
+        userEmail={user.email}
+        reason={suspendedReason}
+        suspendedReason={suspendedReason}
+        suspendedAt={suspendedAt}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
   const isFreeUser = !isAdmin && !isVip;
   const isCurrentMenuLocked = isFreeUser && VIP_ONLY_MENUS.includes(activeMenu);
   const effectiveActiveMenu = isCurrentMenuLocked ? "Membership" : activeMenu;
@@ -1194,6 +1321,7 @@ export default function App() {
         <Membership
           userId={user.id}
           isVip={isVip}
+          isSuspended={isSuspended}
           setIsVip={setIsVip}
           accountKey={accountKey}
           onActivated={() => {
@@ -1248,6 +1376,7 @@ export default function App() {
         return (
           <Attendance
             isVip={isVip}
+            isSuspended={isSuspended}
             userId={user.id}
             userName={user.fullName}
             userEmail={user.email}
@@ -1290,6 +1419,7 @@ export default function App() {
           <Membership
             userId={user.id}
             isVip={isVip}
+            isSuspended={isSuspended}
             setIsVip={setIsVip}
             accountKey={accountKey}
             onActivated={() => {

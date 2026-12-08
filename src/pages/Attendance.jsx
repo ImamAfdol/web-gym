@@ -24,8 +24,22 @@ const normalizeDateKey = (rawVal) => {
   return str;
 };
 
+const formatCleanTime = (dateObj = new Date()) => {
+  const hours = String(dateObj.getHours()).padStart(2, "0");
+  const mins = String(dateObj.getMinutes()).padStart(2, "0");
+  return `${hours}.${mins}`;
+};
+
 const formatTimeWIB = (isoOrDate) => {
   if (!isoOrDate) return "--.-- WIB";
+  if (typeof isoOrDate === "string") {
+    const simpleMatch = isoOrDate
+      .trim()
+      .match(/^(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?$/);
+    if (simpleMatch) {
+      return `${simpleMatch[1].padStart(2, "0")}.${simpleMatch[2]} WIB`;
+    }
+  }
   const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(d.getTime())) return "--.-- WIB";
   const hours = String(d.getHours()).padStart(2, "0");
@@ -40,6 +54,22 @@ const formatLongDateID = (dateObj = new Date()) => {
     month: "long",
     year: "numeric",
   });
+};
+
+const formatMethodDisplayLabel = (rawMethod) => {
+  const m = String(rawMethod || "")
+    .toLowerCase()
+    .trim();
+  if (m === "qr_scan" || m === "qr" || m.includes("kamera qr")) {
+    return "Scan QR + GPS";
+  }
+  if (m === "daily_code" || m === "code" || m.includes("kode harian")) {
+    return "Kode Harian + GPS";
+  }
+  if (m === "manual_admin") {
+    return "Manual Admin";
+  }
+  return rawMethod || "QR / Kode";
 };
 
 const safeParseJson = (raw, fallback) => {
@@ -121,6 +151,7 @@ const fetchCurrentPositionWithFallback = () => {
 
 export default function Attendance({
   isVip = false,
+  isSuspended = false,
   userId = "",
   accountKey = "guest",
   userName = "",
@@ -162,12 +193,12 @@ export default function Attendance({
 
   // Identitas akun aktif
   const resolvedUid = authUser?.id || userId || null;
+  const resolvedEmail = authUser?.email || userEmail || "";
   const resolvedDisplayName =
     userName ||
     authUser?.user_metadata?.username ||
     authUser?.user_metadata?.full_name ||
-    (authUser?.email ? authUser.email.split("@")[0] : "") ||
-    (userEmail ? userEmail.split("@")[0] : "") ||
+    (resolvedEmail ? resolvedEmail.split("@")[0] : "") ||
     (accountKey && accountKey !== "guest" ? accountKey : "Member");
 
   const storageKey = (
@@ -281,12 +312,54 @@ export default function Attendance({
     };
   }, [stopQrCamera]);
 
-  // Matikan kamera jika status VIP berubah menjadi non-VIP
+  // Matikan kamera jika status VIP berubah menjadi non-VIP atau akun dibekukan
   useEffect(() => {
-    if (!isVip && isCameraActive) {
+    if ((!isVip || isSuspended) && isCameraActive) {
       stopQrCamera();
     }
-  }, [isVip, isCameraActive, stopQrCamera]);
+  }, [isVip, isSuspended, isCameraActive, stopQrCamera]);
+
+  // Cek real-time apakah akun member dibekukan oleh admin di Supabase
+  const verifyAccountNotSuspended = useCallback(
+    async (uidToCheck) => {
+      if (isSuspended) {
+        return {
+          suspended: true,
+          reason:
+            "Akun Anda sedang dibekukan oleh admin gym. Silakan hubungi admin.",
+        };
+      }
+      const targetUid = uidToCheck || resolvedUid;
+      if (!targetUid) return { suspended: false, reason: "" };
+
+      try {
+        const { data: prof } = await supabase
+          .from("profiles")
+          .select("is_suspended, suspended_reason, suspended_at")
+          .eq("id", targetUid)
+          .maybeSingle();
+
+        if (prof?.is_suspended) {
+          const msg =
+            prof.suspended_reason ||
+            "Akun Anda telah dibekukan oleh admin. Akses absensi dinonaktifkan.";
+          window.dispatchEvent(
+            new CustomEvent("gym_account_suspended", {
+              detail: {
+                reason: msg,
+                suspendedAt: prof.suspended_at || new Date().toISOString(),
+              },
+            }),
+          );
+          return { suspended: true, reason: msg };
+        }
+      } catch {
+        // Abaikan jika gagal mengecek jaringan, lanjutkan validasi standar
+      }
+      return { suspended: false, reason: "" };
+    },
+    [isSuspended, resolvedUid],
+  );
 
   // Hanya reset state ketika benar-benar berganti akun / logout
   useEffect(() => {
@@ -351,6 +424,17 @@ export default function Attendance({
       }
 
       const activeUid = user?.id || userId || null;
+
+      if (activeUid) {
+        const suspendStatus = await verifyAccountNotSuspended(activeUid);
+        if (suspendStatus.suspended) {
+          stopQrCamera();
+          setFeedbackError(suspendStatus.reason);
+          setIsLoadingLogs(false);
+          return;
+        }
+      }
+
       const todayStr = getLocalDateKey();
 
       // Muat cache lokal terlebih dahulu agar tampilan instan
@@ -384,11 +468,11 @@ export default function Attendance({
             id: row.id,
             date: normalizeDateKey(row.check_in_date),
             checkedInAt:
-              row.check_in_time || row.checked_in_at || row.created_at,
-            checkedOutAt: row.check_out_time || row.checked_out_at || null,
+              row.checked_in_at || row.check_in_time || row.created_at,
+            checkedOutAt: row.checked_out_at || row.check_out_time || null,
             status: row.status || "inside",
             exitReason: row.exit_reason || null,
-            method: row.method || "QR / Kode",
+            method: formatMethodDisplayLabel(row.method),
           }));
 
           // Cek auto check-out jika diam selama 2 jam tanpa aktivitas
@@ -441,7 +525,14 @@ export default function Attendance({
     } finally {
       setIsLoadingLogs(false);
     }
-  }, [userId, getKeyVariants, writeLocalAttendance, updateCheckoutInSupabase]);
+  }, [
+    userId,
+    getKeyVariants,
+    writeLocalAttendance,
+    updateCheckoutInSupabase,
+    verifyAccountNotSuspended,
+    stopQrCamera,
+  ]);
 
   useEffect(() => {
     loadAttendanceData();
@@ -602,13 +693,19 @@ export default function Attendance({
           .limit(1)
           .maybeSingle();
 
+        if (settingsRow?.gps_validation_enabled === false) {
+          return { ok: true };
+        }
+
         const rawLat = settingsRow?.latitude ?? settingsRow?.gym_lat;
         const rawLng = settingsRow?.longitude ?? settingsRow?.gym_lng;
 
         if (rawLat && rawLng) {
           gymLat = Number(rawLat);
           gymLng = Number(rawLng);
-          if (settingsRow.max_radius_meters) {
+          if (settingsRow.radius_meters) {
+            maxRadiusMeters = Number(settingsRow.radius_meters);
+          } else if (settingsRow.max_radius_meters) {
             maxRadiusMeters = Number(settingsRow.max_radius_meters);
           }
         }
@@ -730,6 +827,26 @@ export default function Attendance({
     }
 
     try {
+      const { data: qrSession } = await supabase
+        .from("gym_qr_sessions")
+        .select("qr_token")
+        .eq("valid_date", todayStr)
+        .eq("is_active", true)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (qrSession?.qr_token) {
+        const expectedSession = String(qrSession.qr_token).trim().toUpperCase();
+        if (normalizedInput !== expectedSession) {
+          return {
+            ok: false,
+            message: `Kode ${normalizedInput} tidak cocok dengan kode aktif hari ini.`,
+          };
+        }
+        return { ok: true };
+      }
+
       const { data: settingRow, error: settingErr } = await supabase
         .from("gym_settings")
         .select("*")
@@ -773,8 +890,9 @@ export default function Attendance({
   };
 
   // Proses utama Check-In (1x per hari per akun VIP)
+  // methodCode standar untuk database: "qr_scan" atau "daily_code"
   const processCheckIn = async (
-    methodLabel,
+    methodCode,
     options = { qrValue: "", dailyCode: "" },
   ) => {
     if (!isVip) {
@@ -788,6 +906,14 @@ export default function Attendance({
     setIsSubmitting(true);
 
     try {
+      // Validasi real-time pembekuan akun sebelum proses check-in
+      const suspendCheck = await verifyAccountNotSuspended(resolvedUid);
+      if (suspendCheck.suspended) {
+        stopQrCamera();
+        setFeedbackError(suspendCheck.reason);
+        return;
+      }
+
       const geoCheck = await validateGymLocation();
       if (!geoCheck.ok) {
         setFeedbackError(geoCheck.message);
@@ -810,9 +936,13 @@ export default function Attendance({
         }
       }
 
-      const nowIso = new Date().toISOString();
+      const nowObj = new Date();
+      const nowIso = nowObj.toISOString();
+      const cleanTimeStr = formatCleanTime(nowObj);
       const safeMemberName =
         String(resolvedDisplayName || "Member").trim() || "Member";
+      const tokenUsed =
+        options.dailyCode || options.qrValue || "GYM-OFFICIAL-CHECKIN-QR";
 
       const newEntry = {
         id: Date.now(),
@@ -821,7 +951,7 @@ export default function Attendance({
         checkedOutAt: null,
         status: "inside",
         exitReason: null,
-        method: methodLabel,
+        method: formatMethodDisplayLabel(methodCode),
       };
 
       if (resolvedUid) {
@@ -844,11 +974,14 @@ export default function Attendance({
           .insert({
             user_id: resolvedUid,
             member_name: safeMemberName,
+            member_email: resolvedEmail,
+            is_vip: Boolean(isVip),
             check_in_date: todayStr,
-            check_in_time: nowIso,
+            check_in_time: cleanTimeStr,
             checked_in_at: nowIso,
             status: "inside",
-            method: methodLabel,
+            method: methodCode,
+            qr_token_used: tokenUsed,
           })
           .select()
           .maybeSingle();
@@ -908,7 +1041,7 @@ export default function Attendance({
       handleGoToMembership();
       return;
     }
-    if (hasCheckedInToday || isSubmitting) return;
+    if (isSuspended || hasCheckedInToday || isSubmitting) return;
 
     const cleanDigits = codeDigits.replace(/\D/g, "");
     if (!cleanDigits) {
@@ -917,7 +1050,7 @@ export default function Attendance({
     }
 
     const fullCode = `GYM-${cleanDigits}`;
-    await processCheckIn(`Kode Harian (${fullCode})`, { dailyCode: fullCode });
+    await processCheckIn("daily_code", { dailyCode: fullCode });
   };
 
   // Mulai Kamera Pemindai QR Otomatis (BarcodeDetector + fallback jsQR)
@@ -930,6 +1063,12 @@ export default function Attendance({
     setCameraError("");
     setFeedbackError("");
     isProcessingScanRef.current = false;
+
+    const suspendCheck = await verifyAccountNotSuspended(resolvedUid);
+    if (suspendCheck.suspended) {
+      setFeedbackError(suspendCheck.reason);
+      return;
+    }
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -1001,7 +1140,7 @@ export default function Attendance({
           if (rawValue) {
             isProcessingScanRef.current = true;
             stopQrCamera();
-            await processCheckIn("Kamera QR", { qrValue: rawValue });
+            await processCheckIn("qr_scan", { qrValue: rawValue });
           }
         } catch {
           // Lanjutkan pemindaian frame berikutnya
@@ -1069,12 +1208,20 @@ export default function Attendance({
     }
   };
 
-  const isScannerLocked = !isVip || hasCheckedInToday;
+  const isScannerLocked = !isVip || isSuspended || hasCheckedInToday;
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
+      {/* PEMBERITAHUAN AKUN DIBEKUKAN */}
+      {isSuspended && (
+        <div className="bg-red-50 border border-red-300 text-red-900 rounded-2xl px-4 py-3.5 text-xs font-bold shadow-2xs">
+          Akun Anda sedang dibekukan oleh admin gym. Pemindai QR dan kode harian
+          dinonaktifkan sementara.
+        </div>
+      )}
+
       {/* PEMBERITAHUAN WAJIB CHECK-IN DARI MENU TRAINING */}
-      {redirectNotice && !hasCheckedInToday && (
+      {redirectNotice && !hasCheckedInToday && !isSuspended && (
         <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-2xs">
           <span>{redirectNotice}</span>
           <button
@@ -1127,11 +1274,13 @@ export default function Attendance({
             {/* TOMBOL TAB KAMERA QR & KODE HARIAN */}
             <div
               title={
-                !isVip
-                  ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
-                  : hasCheckedInToday
-                    ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
-                    : "Pilih metode absen"
+                isSuspended
+                  ? "Akun dibekukan oleh admin. Fitur absensi dinonaktifkan."
+                  : !isVip
+                    ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
+                    : hasCheckedInToday
+                      ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
+                      : "Pilih metode absen"
               }
               className={`inline-flex items-center p-1 rounded-2xl border transition-all self-start sm:self-auto ${
                 isScannerLocked
@@ -1366,8 +1515,9 @@ export default function Attendance({
                   <div className="flex items-center justify-center">
                     <button
                       type="button"
+                      disabled={isSuspended}
                       onClick={handleStartQrCamera}
-                      className="bg-[#0e4d35] hover:bg-[#093624] text-white text-xs font-bold px-5 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
+                      className="bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold px-5 py-3 rounded-2xl shadow-xs transition-all cursor-pointer"
                     >
                       Buka Kamera Pemindai QR
                     </button>
@@ -1404,20 +1554,21 @@ export default function Attendance({
                     inputMode="numeric"
                     pattern="[0-9]*"
                     maxLength={6}
+                    disabled={isSuspended}
                     value={codeDigits}
                     onChange={(e) => {
                       const onlyDigits = e.target.value.replace(/\D/g, "");
                       setCodeDigits(onlyDigits);
                     }}
                     placeholder="Contoh: 123"
-                    className="w-full px-3.5 py-3 text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none tracking-widest"
+                    className="w-full px-3.5 py-3 text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none tracking-widest disabled:opacity-50"
                   />
                 </div>
 
                 <button
                   type="submit"
-                  disabled={isSubmitting || !codeDigits.trim()}
-                  className="bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-45 text-white text-xs font-bold px-6 py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer shrink-0"
+                  disabled={isSuspended || isSubmitting || !codeDigits.trim()}
+                  className="bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold px-6 py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer shrink-0"
                 >
                   {isSubmitting ? "Memeriksa..." : "Konfirmasi Hadir ✓"}
                 </button>
@@ -1442,12 +1593,18 @@ export default function Attendance({
               </span>
               <span
                 className={`text-[10px] font-extrabold px-3 py-1 rounded-full uppercase tracking-wider ${
-                  isVip
-                    ? "bg-amber-100 text-amber-900"
-                    : "bg-stone-100 text-stone-600"
+                  isSuspended
+                    ? "bg-red-100 text-red-800"
+                    : isVip
+                      ? "bg-amber-100 text-amber-900"
+                      : "bg-stone-100 text-stone-600"
                 }`}
               >
-                {isVip ? "MEMBER VIP" : "AKUN GRATIS"}
+                {isSuspended
+                  ? "AKUN DIBEKUKAN"
+                  : isVip
+                    ? "MEMBER VIP"
+                    : "AKUN GRATIS"}
               </span>
             </div>
 

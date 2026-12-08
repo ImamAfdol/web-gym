@@ -177,18 +177,32 @@ const resolvePaymentExpiryIso = (tx) => {
 export default function Membership({
   userId = "",
   isVip = false,
+  isSuspended = false,
   setIsVip,
   accountKey = "guest",
   onActivated,
 }) {
   const membershipStorageKey = `gym_membership_${accountKey}`;
   const vipStorageKey = `gym_vip_${accountKey}`;
+  const historyStorageKey = `gym_payment_history_${accountKey}`;
 
   const [authUserId, setAuthUserId] = useState(userId || null);
   const [memberFullName, setMemberFullName] = useState("");
   const [memberEmail, setMemberEmail] = useState("");
   const [membershipInfo, setMembershipInfo] = useState(null);
-  const [paymentHistory, setPaymentHistory] = useState([]);
+  const [accountSuspended, setAccountSuspended] = useState(
+    Boolean(isSuspended),
+  );
+  const [suspendedReasonText, setSuspendedReasonText] = useState("");
+  const [paymentHistory, setPaymentHistory] = useState(() => {
+    try {
+      const cached = localStorage.getItem(historyStorageKey);
+      const parsed = cached ? JSON.parse(cached) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [isReturningMember, setIsReturningMember] = useState(false);
   const [hasPurchasedRenewal, setHasPurchasedRenewal] = useState(false);
 
@@ -196,9 +210,14 @@ export default function Membership({
   const [paymentChannel, setPaymentChannel] = useState("midtrans"); // "midtrans" | "cash"
   const [invoiceCode, setInvoiceCode] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
+  const [refreshFeedback, setRefreshFeedback] = useState("");
   const [showTermsModal, setShowTermsModal] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState(null);
   const [logoLoadError, setLogoLoadError] = useState(false);
+
+  // State Pop-Up Notifikasi Berhasil Membeli / Pesanan Cash
+  const [purchasePopup, setPurchasePopup] = useState(null);
 
   const [paymentSuccessBanner, setPaymentSuccessBanner] = useState(null);
   const [paymentErrorBanner, setPaymentErrorBanner] = useState(null);
@@ -209,239 +228,384 @@ export default function Membership({
     }
   }, [userId]);
 
-  // Sinkronkan status VIP & riwayat transaksi dari profiles, gym_payments, dan user_home_states
-  const syncMembershipState = useCallback(async () => {
-    let validLocal = null;
-    try {
-      const saved = localStorage.getItem(membershipStorageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed?.expiresAt && new Date(parsed.expiresAt) > new Date()) {
-          validLocal = parsed;
-        } else {
-          localStorage.removeItem(membershipStorageKey);
-        }
-      }
-    } catch {
-      localStorage.removeItem(membershipStorageKey);
-    }
+  useEffect(() => {
+    setAccountSuspended(Boolean(isSuspended));
+  }, [isSuspended]);
 
-    if (validLocal) {
-      setMembershipInfo(validLocal);
-      if (
-        validLocal.planId === "new_member" ||
-        validLocal.planId === "renewal" ||
-        getRemainingDays(validLocal.expiresAt) > 2
-      ) {
-        setIsReturningMember(true);
-      }
-      if (validLocal.planId === "renewal") {
-        setHasPurchasedRenewal(true);
-      }
-    }
-
-    try {
-      let activeUid = userId || authUserId;
-      let sessionEmail = "";
-      if (!activeUid) {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        activeUid = user?.id || null;
-        sessionEmail = user?.email || "";
-        if (activeUid) setAuthUserId(activeUid);
-      } else {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        sessionEmail = user?.email || "";
+  // Validasi real-time pembekuan akun sebelum memulai transaksi
+  const verifyNotSuspendedBeforeTransaction = useCallback(
+    async (uidToCheck) => {
+      if (accountSuspended || isSuspended) {
+        const msg =
+          suspendedReasonText ||
+          "Akun Anda sedang dibekukan oleh admin gym. Transaksi membership dinonaktifkan.";
+        setSelectedPlan(null);
+        setPaymentErrorBanner(msg);
+        return false;
       }
 
-      if (sessionEmail) {
-        setMemberEmail(sessionEmail);
-      }
+      const targetUid = uidToCheck || authUserId || userId;
+      if (!targetUid) return true;
 
-      if (activeUid) {
-        const [profileRes, paymentHistoryRes, homeStateRes] = await Promise.all(
-          [
-            supabase
-              .from("profiles")
-              .select("*")
-              .eq("id", activeUid)
-              .maybeSingle(),
-            supabase
-              .from("gym_payments")
-              .select(
-                "id, order_id, member_name, plan_name, duration_days, amount, status, payment_type, payment_method, vip_until, created_at",
-              )
-              .eq("user_id", activeUid)
-              .order("created_at", { ascending: false })
-              .limit(15),
-            supabase
-              .from("user_home_states")
-              .select("is_vip")
-              .eq("user_id", activeUid)
-              .maybeSingle(),
-          ],
-        );
+      try {
+        const { data: prof } = await supabase
+          .from("profiles")
+          .select("is_suspended, suspended_reason, suspended_at")
+          .eq("id", targetUid)
+          .maybeSingle();
 
-        if (profileRes?.error && paymentHistoryRes?.error) {
-          return;
-        }
-
-        const profile = profileRes?.data;
-        if (profile?.full_name) {
-          setMemberFullName(profile.full_name);
-        }
-
-        const allTxList = Array.isArray(paymentHistoryRes?.data)
-          ? paymentHistoryRes.data
-          : [];
-        setPaymentHistory(allTxList);
-
-        const paidList = allTxList.filter((tx) =>
-          PAID_STATUSES.includes(
-            String(tx.status || "")
-              .toLowerCase()
-              .trim(),
-          ),
-        );
-
-        const latestAnyTx = paidList[0] || null;
-        const latestMonthlyTx =
-          paidList.find((tx) => {
-            const nameLower = String(tx.plan_name || "").toLowerCase();
-            return (
-              nameLower.includes("member baru") ||
-              nameLower.includes("member lama") ||
-              Number(tx.duration_days) >= 28
-            );
-          }) || null;
-
-        const boughtRenewalBefore = paidList.some((tx) =>
-          String(tx.plan_name || "")
-            .toLowerCase()
-            .includes("member lama"),
-        );
-
-        setHasPurchasedRenewal(
-          boughtRenewalBefore || validLocal?.planId === "renewal",
-        );
-
-        const latestTxExpiry = resolvePaymentExpiryIso(latestAnyTx);
-        const isLatestTxActive =
-          Boolean(latestTxExpiry) && new Date(latestTxExpiry) > new Date();
-
-        const validUntil =
-          profile?.vip_until ||
-          (isLatestTxActive ? latestTxExpiry : null) ||
-          validLocal?.expiresAt ||
-          null;
-
-        const isProfileActive =
-          Boolean(profile?.is_vip) &&
-          (!profile?.vip_until || new Date(profile.vip_until) > new Date());
-        const isHomeVipActive =
-          Boolean(homeStateRes?.data?.is_vip) &&
-          (!profile?.vip_until || new Date(profile.vip_until) > new Date());
-
-        const isStillActive =
-          isProfileActive || isLatestTxActive || isHomeVipActive;
-
-        const resolvedPlanId = latestAnyTx?.plan_name
-          ? resolvePlanIdFromName(latestAnyTx.plan_name)
-          : validLocal?.planId ||
-            (validUntil && getRemainingDays(validUntil) > 2
-              ? "new_member"
-              : "daily");
-
-        const resolvedPlanName =
-          latestAnyTx?.plan_name ||
-          validLocal?.planName ||
-          (resolvedPlanId === "daily" ? "Harian (Visit)" : "Member Baru");
-
-        const hasMonthlyFromLocalOrVip =
-          isStillActive &&
-          (resolvedPlanId === "new_member" ||
-            resolvedPlanId === "renewal" ||
-            (validUntil ? getRemainingDays(validUntil) > 2 : false));
-
-        const hasMonthlyRecord =
-          Boolean(profile?.is_registered_member) ||
-          Boolean(latestMonthlyTx) ||
-          hasMonthlyFromLocalOrVip;
-
-        const referenceExpiry =
-          resolvePaymentExpiryIso(latestMonthlyTx) ||
-          (hasMonthlyRecord ? validUntil : null);
-
-        let eligibleForRenewal = false;
-        if (hasMonthlyRecord) {
-          if (!referenceExpiry) {
-            eligibleForRenewal = true;
-          } else {
-            const expiryTime = new Date(referenceExpiry).getTime();
-            eligibleForRenewal = Date.now() <= expiryTime + GRACE_PERIOD_MS;
-          }
-        }
-
-        setIsReturningMember(eligibleForRenewal);
-
-        if (isStillActive) {
-          if (!isProfileActive) {
-            await supabase
-              .from("profiles")
-              .update({
-                is_vip: true,
-                ...(validUntil ? { vip_until: validUntil } : {}),
-              })
-              .eq("id", activeUid);
-          }
-
-          const syncedData = {
-            planId: eligibleForRenewal
-              ? resolvedPlanId === "renewal"
-                ? "renewal"
-                : "new_member"
-              : resolvedPlanId,
-            planName: eligibleForRenewal
-              ? resolvedPlanId === "renewal"
-                ? "Member Lama"
-                : "Member Baru"
-              : resolvedPlanName,
-            expiresAt: validUntil,
-            isVipActive: true,
-          };
-          setMembershipInfo(syncedData);
-          localStorage.setItem(
-            membershipStorageKey,
-            JSON.stringify(syncedData),
+        if (prof?.is_suspended) {
+          const msg =
+            prof.suspended_reason ||
+            "Akun Anda telah dibekukan oleh admin gym. Transaksi tidak dapat diproses.";
+          setAccountSuspended(true);
+          setSuspendedReasonText(msg);
+          setSelectedPlan(null);
+          setPaymentErrorBanner(msg);
+          window.dispatchEvent(
+            new CustomEvent("gym_account_suspended", {
+              detail: {
+                reason: msg,
+                suspendedAt: prof.suspended_at || new Date().toISOString(),
+              },
+            }),
           );
-          localStorage.setItem(vipStorageKey, "true");
-          if (!isVip && typeof setIsVip === "function") setIsVip(true);
-          return;
-        } else {
-          localStorage.removeItem(membershipStorageKey);
-          localStorage.setItem(vipStorageKey, "false");
-          setMembershipInfo(null);
-          if (isVip && typeof setIsVip === "function") setIsVip(false);
-          return;
+          return false;
+        }
+      } catch {
+        // Abaikan jika gagal mengecek jaringan, lanjutkan proses
+      }
+      return true;
+    },
+    [accountSuspended, isSuspended, suspendedReasonText, authUserId, userId],
+  );
+
+  // Sinkronkan status VIP & riwayat transaksi dari profiles, gym_payments, dan user_home_states
+  const syncMembershipState = useCallback(
+    async (manualTrigger = false) => {
+      if (manualTrigger) {
+        setIsRefreshingStatus(true);
+        setRefreshFeedback("");
+      }
+
+      let validLocal = null;
+      try {
+        const saved = localStorage.getItem(membershipStorageKey);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.expiresAt && new Date(parsed.expiresAt) > new Date()) {
+            validLocal = parsed;
+          } else {
+            localStorage.removeItem(membershipStorageKey);
+          }
+        }
+      } catch {
+        localStorage.removeItem(membershipStorageKey);
+      }
+
+      if (validLocal) {
+        setMembershipInfo(validLocal);
+        if (
+          validLocal.planId === "new_member" ||
+          validLocal.planId === "renewal" ||
+          getRemainingDays(validLocal.expiresAt) > 2
+        ) {
+          setIsReturningMember(true);
+        }
+        if (validLocal.planId === "renewal") {
+          setHasPurchasedRenewal(true);
         }
       }
-    } catch (err) {
-      console.error("Info sinkronisasi membership:", err);
-    }
-  }, [
-    userId,
-    authUserId,
-    membershipStorageKey,
-    vipStorageKey,
-    isVip,
-    setIsVip,
-  ]);
+
+      try {
+        const {
+          data: { user: sessionUser },
+        } = await supabase.auth.getUser();
+
+        const sessionUid = sessionUser?.id || null;
+        const sessionEmail = sessionUser?.email || "";
+        if (sessionUid && sessionUid !== authUserId) {
+          setAuthUserId(sessionUid);
+        }
+        if (sessionEmail) {
+          setMemberEmail(sessionEmail);
+        }
+
+        const candidateUserIds = Array.from(
+          new Set([sessionUid, userId, authUserId].filter(Boolean)),
+        );
+        const primaryUid = sessionUid || userId || authUserId;
+
+        if (primaryUid && candidateUserIds.length > 0) {
+          const [profileRes, paymentHistoryRes, homeStateRes] =
+            await Promise.all([
+              supabase
+                .from("profiles")
+                .select("*")
+                .eq("id", primaryUid)
+                .maybeSingle(),
+              supabase
+                .from("gym_payments")
+                .select("*")
+                .in("user_id", candidateUserIds)
+                .order("created_at", { ascending: false })
+                .limit(25),
+              supabase
+                .from("user_home_states")
+                .select("is_vip")
+                .eq("user_id", primaryUid)
+                .maybeSingle(),
+            ]);
+
+          const profile = profileRes?.data;
+          if (profile?.full_name) {
+            setMemberFullName(profile.full_name);
+          }
+
+          if (profile?.is_suspended) {
+            const msg =
+              profile.suspended_reason ||
+              "Akun Anda sedang dibekukan oleh admin gym.";
+            setAccountSuspended(true);
+            setSuspendedReasonText(msg);
+            window.dispatchEvent(
+              new CustomEvent("gym_account_suspended", {
+                detail: {
+                  reason: msg,
+                  suspendedAt: profile.suspended_at || null,
+                },
+              }),
+            );
+            return;
+          } else if (profile) {
+            setAccountSuspended(false);
+            setSuspendedReasonText("");
+          }
+
+          let allTxList = [];
+          if (
+            !paymentHistoryRes?.error &&
+            Array.isArray(paymentHistoryRes?.data)
+          ) {
+            allTxList = paymentHistoryRes.data;
+            setPaymentHistory(allTxList);
+            try {
+              localStorage.setItem(
+                historyStorageKey,
+                JSON.stringify(allTxList),
+              );
+            } catch {
+              // Abaikan jika storage penuh
+            }
+          } else {
+            try {
+              const cached = localStorage.getItem(historyStorageKey);
+              allTxList = cached ? JSON.parse(cached) : [];
+              if (Array.isArray(allTxList) && allTxList.length > 0) {
+                setPaymentHistory(allTxList);
+              }
+            } catch {
+              allTxList = [];
+            }
+          }
+
+          if (manualTrigger) {
+            const hasPending = allTxList.some(
+              (t) => String(t.status || "").toLowerCase() === "pending",
+            );
+            setRefreshFeedback(
+              hasPending
+                ? "Status diperbarui · Masih menunggu persetujuan kasir/admin"
+                : "Status keanggotaan & struk sudah terbaru",
+            );
+            setTimeout(() => setRefreshFeedback(""), 4000);
+          }
+
+          if (profileRes?.error && paymentHistoryRes?.error) {
+            return;
+          }
+
+          const paidList = allTxList.filter((tx) =>
+            PAID_STATUSES.includes(
+              String(tx.status || "")
+                .toLowerCase()
+                .trim(),
+            ),
+          );
+
+          const latestAnyTx = paidList[0] || null;
+          const latestMonthlyTx =
+            paidList.find((tx) => {
+              const nameLower = String(tx.plan_name || "").toLowerCase();
+              return (
+                nameLower.includes("member baru") ||
+                nameLower.includes("member lama") ||
+                Number(tx.duration_days) >= 28
+              );
+            }) || null;
+
+          // Deteksi apakah user sudah pernah melunasi paket Member Lama
+          const boughtRenewalBefore = paidList.some((tx) => {
+            const lower = String(tx.plan_name || "").toLowerCase();
+            const orderLower = String(tx.order_id || "").toLowerCase();
+            return (
+              lower.includes("member lama") || orderLower.includes("renewal")
+            );
+          });
+
+          const isRenewalMember =
+            boughtRenewalBefore || validLocal?.planId === "renewal";
+          setHasPurchasedRenewal(isRenewalMember);
+
+          const latestTxExpiry = resolvePaymentExpiryIso(latestAnyTx);
+          const isLatestTxActive =
+            Boolean(latestTxExpiry) && new Date(latestTxExpiry) > new Date();
+
+          const validUntil =
+            profile?.vip_until ||
+            (isLatestTxActive ? latestTxExpiry : null) ||
+            validLocal?.expiresAt ||
+            null;
+
+          const isProfileActive =
+            Boolean(profile?.is_vip) &&
+            (!profile?.vip_until || new Date(profile.vip_until) > new Date());
+          const isHomeVipActive =
+            Boolean(homeStateRes?.data?.is_vip) &&
+            (!profile?.vip_until || new Date(profile.vip_until) > new Date());
+
+          const isStillActive =
+            isProfileActive || isLatestTxActive || isHomeVipActive;
+
+          const resolvedPlanId = latestAnyTx?.plan_name
+            ? resolvePlanIdFromName(latestAnyTx.plan_name)
+            : validLocal?.planId ||
+              (validUntil && getRemainingDays(validUntil) > 2
+                ? "new_member"
+                : "daily");
+
+          const resolvedPlanName =
+            latestAnyTx?.plan_name ||
+            validLocal?.planName ||
+            (resolvedPlanId === "daily" ? "Member Harian" : "Member Baru");
+
+          const hasMonthlyFromLocalOrVip =
+            isStillActive &&
+            (resolvedPlanId === "new_member" ||
+              resolvedPlanId === "renewal" ||
+              (validUntil ? getRemainingDays(validUntil) > 2 : false));
+
+          const hasMonthlyRecord =
+            Boolean(profile?.is_registered_member) ||
+            Boolean(latestMonthlyTx) ||
+            hasMonthlyFromLocalOrVip;
+
+          const referenceExpiry =
+            resolvePaymentExpiryIso(latestMonthlyTx) ||
+            (hasMonthlyRecord ? validUntil : null);
+
+          let eligibleForRenewal = false;
+          if (hasMonthlyRecord) {
+            if (!referenceExpiry) {
+              eligibleForRenewal = true;
+            } else {
+              const expiryTime = new Date(referenceExpiry).getTime();
+              eligibleForRenewal = Date.now() <= expiryTime + GRACE_PERIOD_MS;
+            }
+          }
+
+          setIsReturningMember(eligibleForRenewal);
+
+          if (isStillActive) {
+            if (!isProfileActive) {
+              await supabase
+                .from("profiles")
+                .update({
+                  is_vip: true,
+                  ...(validUntil ? { vip_until: validUntil } : {}),
+                })
+                .eq("id", primaryUid);
+            }
+
+            const isDailyOnlyActive =
+              resolvedPlanId === "daily" &&
+              !isRenewalMember &&
+              !eligibleForRenewal;
+
+            const effectivePlanId = isRenewalMember
+              ? "renewal"
+              : isDailyOnlyActive
+                ? "daily"
+                : eligibleForRenewal
+                  ? "new_member"
+                  : resolvedPlanId;
+
+            const effectivePlanName = isRenewalMember
+              ? "Member Lama"
+              : isDailyOnlyActive
+                ? "Member Harian"
+                : eligibleForRenewal
+                  ? "Member Baru"
+                  : resolvedPlanId === "daily"
+                    ? "Member Harian"
+                    : resolvedPlanName;
+
+            const syncedData = {
+              planId: effectivePlanId,
+              planName: effectivePlanName,
+              expiresAt: validUntil,
+              isVipActive: true,
+            };
+            setMembershipInfo(syncedData);
+            localStorage.setItem(
+              membershipStorageKey,
+              JSON.stringify(syncedData),
+            );
+            localStorage.setItem(vipStorageKey, "true");
+            if (!isVip && typeof setIsVip === "function") setIsVip(true);
+            return;
+          } else {
+            localStorage.removeItem(membershipStorageKey);
+            localStorage.setItem(vipStorageKey, "false");
+            setMembershipInfo(null);
+            if (isVip && typeof setIsVip === "function") setIsVip(false);
+            return;
+          }
+        }
+      } catch (err) {
+        console.error("Info sinkronisasi membership:", err);
+      } finally {
+        if (manualTrigger) {
+          setIsRefreshingStatus(false);
+        }
+      }
+    },
+    [
+      userId,
+      authUserId,
+      membershipStorageKey,
+      vipStorageKey,
+      historyStorageKey,
+      isVip,
+      setIsVip,
+    ],
+  );
 
   useEffect(() => {
-    syncMembershipState();
+    syncMembershipState(false);
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user?.id) {
+        setAuthUserId(session.user.id);
+        syncMembershipState(false);
+      }
+    });
+
+    return () => {
+      subscription?.unsubscribe();
+    };
   }, [syncMembershipState]);
 
   const remainingDays = useMemo(
@@ -472,7 +636,7 @@ export default function Membership({
     remainingDays,
   ]);
 
-  // Cek apakah user sedang aktif di paket Harian (Visit) dan belum menjadi member bulanan
+  // Cek apakah user sedang aktif di paket Harian dan belum membeli paket bulanan
   const hasActiveDailyPlan = useMemo(() => {
     if (!isVip || isRegisteredMonthlyMember) return false;
     if (membershipInfo?.planId === "daily") return true;
@@ -492,19 +656,32 @@ export default function Membership({
   }, [isVip, membershipInfo, isRegisteredMonthlyMember, remainingDays]);
 
   const accountStatusLabel = useMemo(() => {
-    if (hasActiveDailyPlan) return "HARIAN (VISIT)";
+    if (accountSuspended) return "AKUN DIBEKUKAN";
+    if (hasActiveDailyPlan) return "MEMBER HARIAN";
     if (hasPurchasedRenewal || membershipInfo?.planId === "renewal") {
       return "MEMBER LAMA";
     }
     if (isRegisteredMonthlyMember || hasActiveMonthlyPlan) return "MEMBER BARU";
     return "BELUM TERDAFTAR";
   }, [
+    accountSuspended,
     hasActiveDailyPlan,
     hasPurchasedRenewal,
     membershipInfo,
     isRegisteredMonthlyMember,
     hasActiveMonthlyPlan,
   ]);
+
+  const activeDisplayPlanName = useMemo(() => {
+    if (!membershipInfo) return "";
+    if (hasActiveDailyPlan || membershipInfo.planId === "daily") {
+      return "Member Harian";
+    }
+    if (hasPurchasedRenewal || membershipInfo.planId === "renewal") {
+      return "Member Lama";
+    }
+    return membershipInfo.planName;
+  }, [membershipInfo, hasActiveDailyPlan, hasPurchasedRenewal]);
 
   const formatRupiah = (amount) =>
     new Intl.NumberFormat("id-ID", {
@@ -513,7 +690,10 @@ export default function Membership({
       maximumFractionDigits: 0,
     }).format(amount);
 
-  const handleOpenCheckout = (plan) => {
+  const handleOpenCheckout = async (plan) => {
+    const canProceed = await verifyNotSuspendedBeforeTransaction();
+    if (!canProceed) return;
+
     const randomCode = `GYM-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
     setInvoiceCode(randomCode);
     setPaymentChannel("midtrans");
@@ -537,6 +717,12 @@ export default function Membership({
         throw new Error(
           "Sesi login tidak ditemukan. Silakan login ulang terlebih dahulu.",
         );
+      }
+
+      const canProceed = await verifyNotSuspendedBeforeTransaction(activeUid);
+      if (!canProceed) {
+        setIsProcessing(false);
+        return;
       }
 
       const now = new Date();
@@ -589,12 +775,40 @@ export default function Membership({
         created_at: now.toISOString(),
       };
 
+      setPaymentHistory((prev) => {
+        const updated = [
+          receiptData,
+          ...prev.filter((item) => item.order_id !== orderId),
+        ];
+        try {
+          localStorage.setItem(historyStorageKey, JSON.stringify(updated));
+        } catch {
+          // Abaikan
+        }
+        return updated;
+      });
+
+      const purchasedPlanName = selectedPlan.name;
+      const purchasedPrice = selectedPlan.price;
+
       setSelectedPlan(null);
-      setActiveReceipt(receiptData);
+
+      setPurchasePopup({
+        type: "cash",
+        title: "Pesanan Tunai Berhasil Dibuat!",
+        subtitle:
+          "Silakan selesaikan pembayaran tunai di meja kasir/resepsionis gym dengan menunjukkan kode invoice berikut.",
+        planName: purchasedPlanName,
+        amount: purchasedPrice,
+        orderId,
+        validUntil: estimatedExpiryIso,
+        receipt: receiptData,
+      });
+
       setPaymentSuccessBanner(
-        `Pesanan tunai (${orderId}) berhasil dibuat! Tunjukkan struk ini ke kasir gym untuk konfirmasi aktivasi VIP.`,
+        `Pesanan tunai (${orderId}) berhasil dibuat! Tunjukkan struk ke kasir gym untuk konfirmasi aktivasi VIP.`,
       );
-      await syncMembershipState();
+      await syncMembershipState(false);
     } catch (err) {
       console.error("Cash Order Error:", err);
       setPaymentErrorBanner(
@@ -621,6 +835,12 @@ export default function Membership({
         throw new Error(
           "Sesi login tidak ditemukan. Silakan login ulang terlebih dahulu.",
         );
+      }
+
+      const canProceed = await verifyNotSuspendedBeforeTransaction(activeUid);
+      if (!canProceed) {
+        setIsProcessing(false);
+        return;
       }
 
       if (!window.snap) {
@@ -733,9 +953,41 @@ export default function Membership({
             console.error("Gagal mencatat riwayat pembayaran:", payLogError);
           }
 
+          const receiptPayload = insertedPay || {
+            order_id: finalOrderId,
+            member_name: resolvedMemberName,
+            plan_name: planToActivate.name,
+            duration_days: effectiveDays,
+            amount: planToActivate.price,
+            status: "settlement",
+            payment_method: paymentMethodLabel,
+            vip_until: expiredDateIso,
+            created_at: now.toISOString(),
+          };
+
+          setPaymentHistory((prev) => {
+            const updated = [
+              receiptPayload,
+              ...prev.filter((item) => item.order_id !== finalOrderId),
+            ];
+            try {
+              localStorage.setItem(historyStorageKey, JSON.stringify(updated));
+            } catch {
+              // Abaikan
+            }
+            return updated;
+          });
+
+          const isNowRenewal =
+            planToActivate.id === "renewal" || hasPurchasedRenewal;
+
           const newMembershipData = {
-            planId: planToActivate.id,
-            planName: planToActivate.name,
+            planId: isNowRenewal ? "renewal" : planToActivate.id,
+            planName: isNowRenewal
+              ? "Member Lama"
+              : planToActivate.id === "daily"
+                ? "Member Harian"
+                : planToActivate.name,
             amountPaid: planToActivate.price,
             paymentMethod: paymentMethodLabel,
             invoiceCode: currentInvoice,
@@ -752,7 +1004,7 @@ export default function Membership({
           localStorage.setItem(vipStorageKey, "true");
           setMembershipInfo(newMembershipData);
           if (becomesRegisteredMember) setIsReturningMember(true);
-          if (planToActivate.id === "renewal") setHasPurchasedRenewal(true);
+          if (isNowRenewal) setHasPurchasedRenewal(true);
 
           if (typeof setIsVip === "function") {
             setIsVip(true);
@@ -764,24 +1016,22 @@ export default function Membership({
           window.dispatchEvent(new Event("gym_home_sync"));
           window.dispatchEvent(new Event("gym_membership_updated"));
 
-          setActiveReceipt(
-            insertedPay || {
-              order_id: finalOrderId,
-              member_name: resolvedMemberName,
-              plan_name: planToActivate.name,
-              duration_days: effectiveDays,
-              amount: planToActivate.price,
-              status: "settlement",
-              payment_method: paymentMethodLabel,
-              vip_until: expiredDateIso,
-              created_at: now.toISOString(),
-            },
-          );
+          setPurchasePopup({
+            type: "online",
+            title: "Pembelian Paket Berhasil!",
+            subtitle:
+              "Selamat! Pembayaranmu telah terverifikasi lunas dan seluruh fasilitas Member VIP kini aktif.",
+            planName: planToActivate.name,
+            amount: planToActivate.price,
+            orderId: finalOrderId,
+            validUntil: expiredDateIso,
+            receipt: receiptPayload,
+          });
 
           setPaymentSuccessBanner(
             `Pembayaran ${planToActivate.name} (${currentInvoice}) berhasil! Akun aktif sebagai Member VIP hingga ${formatExpiryIndo(expiredDateIso)}.`,
           );
-          await syncMembershipState();
+          await syncMembershipState(false);
           setIsProcessing(false);
         },
         onPending: () => {
@@ -847,6 +1097,14 @@ export default function Membership({
         }
       `}</style>
 
+      {/* BANNER AKUN DIBEKUKAN */}
+      {accountSuspended && (
+        <div className="bg-red-50 border border-red-300 text-red-900 rounded-2xl px-5 py-3.5 text-xs font-bold shadow-2xs">
+          {suspendedReasonText ||
+            "Akun Anda sedang dibekukan oleh admin gym. Pembelian dan perpanjangan paket dinonaktifkan sementara."}
+        </div>
+      )}
+
       {/* HEADER HALAMAN */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1.5">
@@ -868,27 +1126,37 @@ export default function Membership({
         {/* BADGE STATUS KEANGGOTAAN & KATEGORI MEMBER */}
         <div
           className={`rounded-2xl px-4 py-2.5 flex items-center space-x-3 shrink-0 border ${
-            isVip && membershipInfo
-              ? "bg-emerald-50 border-emerald-200"
-              : "bg-white border-stone-200/80"
+            accountSuspended
+              ? "bg-red-50 border-red-200"
+              : isVip && membershipInfo
+                ? "bg-emerald-50 border-emerald-200"
+                : "bg-white border-stone-200/80"
           }`}
         >
           <span
             className={`w-2.5 h-2.5 rounded-full ${
-              isVip && membershipInfo
-                ? "bg-[#0e4d35] animate-pulse"
-                : "bg-stone-400"
+              accountSuspended
+                ? "bg-red-600"
+                : isVip && membershipInfo
+                  ? "bg-[#0e4d35] animate-pulse"
+                  : "bg-stone-400"
             }`}
           />
           <div>
             <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
               STATUS AKUN ·{" "}
-              <span className="text-[#0e4d35]">{accountStatusLabel}</span>
+              <span
+                className={accountSuspended ? "text-red-700" : "text-[#0e4d35]"}
+              >
+                {accountStatusLabel}
+              </span>
             </span>
             <span className="text-xs font-bold text-stone-900">
-              {isVip && membershipInfo ? (
+              {accountSuspended ? (
+                "Akses Transaksi Dikunci Admin"
+              ) : isVip && membershipInfo ? (
                 <>
-                  {membershipInfo.planName}
+                  {activeDisplayPlanName}
                   {remainingDays > 0 && (
                     <span className="text-[#0e4d35] font-bold">
                       {" "}
@@ -948,24 +1216,28 @@ export default function Membership({
       {/* GRID 3 KARTU PAKET HARGA */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-1 items-stretch">
         {MEMBERSHIP_PLANS.map((plan) => {
+          const effectiveActivePlanId = hasPurchasedRenewal
+            ? "renewal"
+            : hasActiveDailyPlan
+              ? "daily"
+              : membershipInfo?.planId;
           const isCurrentActivePlan =
-            Boolean(isVip) && membershipInfo?.planId === plan.id;
+            Boolean(isVip) && effectiveActivePlanId === plan.id;
 
-          // Aturan penguncian kartu:
-          // 1. Belum punya member -> Harian & Member Baru terbuka, Member Lama terkunci.
-          // 2. Sudah punya Member Baru / Bulanan -> Member Lama terbuka, Member Baru & Harian (saat bulanan aktif) terkunci.
-          // 3. Membeli Harian (Visit) -> Semua kartu (Harian, Member Lama, Member Baru) terbuka.
           const isLockedByTier =
             (plan.id === "renewal" &&
               !isRegisteredMonthlyMember &&
               !hasActiveDailyPlan) ||
             (plan.id === "new_member" && isRegisteredMonthlyMember) ||
-            (plan.id === "daily" && hasActiveMonthlyPlan);
+            (plan.id === "daily" &&
+              (hasActiveMonthlyPlan || isRegisteredMonthlyMember));
 
-          const isDisabled = isProcessing || isLockedByTier;
+          const isDisabled = isProcessing || isLockedByTier || accountSuspended;
 
           let buttonLabel = plan.buttonText;
-          if (plan.id === "renewal") {
+          if (accountSuspended) {
+            buttonLabel = "Akun Dibekukan";
+          } else if (plan.id === "renewal") {
             if (!isRegisteredMonthlyMember && !hasActiveDailyPlan) {
               buttonLabel = "Khusus Member Terdaftar";
             } else if (hasActiveMonthlyPlan) {
@@ -982,6 +1254,8 @@ export default function Membership({
           } else if (plan.id === "daily") {
             if (hasActiveMonthlyPlan) {
               buttonLabel = "Termasuk Paket Bulanan";
+            } else if (isRegisteredMonthlyMember) {
+              buttonLabel = "Gunakan Perpanjangan";
             } else if (hasActiveDailyPlan) {
               buttonLabel = "Tambah Harian (+1 Hari)";
             } else {
@@ -994,7 +1268,7 @@ export default function Membership({
               <div
                 key={plan.id}
                 className={`bg-[#0e382b] text-white rounded-3xl p-7 border border-emerald-950 shadow-lg flex flex-col justify-between space-y-6 relative overflow-hidden ${
-                  isLockedByTier ? "opacity-75" : ""
+                  isLockedByTier || accountSuspended ? "opacity-75" : ""
                 }`}
               >
                 <div className="space-y-4">
@@ -1006,7 +1280,7 @@ export default function Membership({
                       <span className="text-[10px] font-bold text-emerald-300 bg-emerald-950/80 px-2.5 py-1 rounded-full border border-emerald-700/60">
                         Paket Aktif
                       </span>
-                    ) : !isRegisteredMonthlyMember ? (
+                    ) : !isRegisteredMonthlyMember && !accountSuspended ? (
                       <span className="text-[10px] font-bold text-amber-200 bg-emerald-950/80 px-2.5 py-1 rounded-full border border-amber-400/40">
                         Rekomendasi Akunmu
                       </span>
@@ -1065,7 +1339,9 @@ export default function Membership({
             <div
               key={plan.id}
               className={`bg-white rounded-3xl p-7 border border-stone-200/80 shadow-xs transition-all flex flex-col justify-between space-y-6 ${
-                isLockedByTier ? "opacity-75" : "hover:shadow-md"
+                isLockedByTier || accountSuspended
+                  ? "opacity-75"
+                  : "hover:shadow-md"
               }`}
             >
               <div className="space-y-4">
@@ -1082,9 +1358,10 @@ export default function Membership({
 
                   {isCurrentActivePlan ? (
                     <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-100 px-2.5 py-0.5 rounded-full">
-                      Aktif
+                      Paket Aktif
                     </span>
                   ) : plan.id === "renewal" &&
+                    !accountSuspended &&
                     (isRegisteredMonthlyMember || hasActiveDailyPlan) ? (
                     <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-100 px-2.5 py-0.5 rounded-full">
                       Tersedia untukmu
@@ -1142,26 +1419,35 @@ export default function Membership({
       </div>
 
       {/* RIWAYAT TRANSAKSI & STRUK RESMI GYM */}
-      {paymentHistory.length > 0 && (
-        <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3.5">
-            <div>
-              <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-                BUKTI PEMBAYARAN &amp; STRUK
-              </span>
-              <h2 className="text-lg sm:text-xl font-serif font-bold text-stone-900">
-                Riwayat Transaksi Membership ({paymentHistory.length})
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={syncMembershipState}
-              className="text-xs font-bold text-[#0e4d35] bg-emerald-50 hover:bg-emerald-100 px-3.5 py-2 rounded-xl transition-colors cursor-pointer self-start sm:self-auto"
-            >
-              ↻ Segarkan Status
-            </button>
+      <div className="bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3.5">
+          <div>
+            <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+              BUKTI PEMBAYARAN &amp; STRUK
+            </span>
+            <h2 className="text-lg sm:text-xl font-serif font-bold text-stone-900">
+              Riwayat Transaksi &amp; Struk Membership ({paymentHistory.length})
+            </h2>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            {refreshFeedback && (
+              <span className="text-[11px] font-semibold text-stone-500 bg-stone-100 px-3 py-1.5 rounded-xl">
+                {refreshFeedback}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={isRefreshingStatus}
+              onClick={() => syncMembershipState(true)}
+              className="text-xs font-bold text-[#0e4d35] bg-emerald-50 hover:bg-emerald-100 px-3.5 py-2 rounded-xl transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {isRefreshingStatus ? "↻ Menyegarkan..." : "↻ Segarkan Status"}
+            </button>
+          </div>
+        </div>
+
+        {paymentHistory.length > 0 ? (
           <div className="divide-y divide-stone-100">
             {paymentHistory.map((tx, idx) => {
               const txStatusLower = String(tx.status || "").toLowerCase();
@@ -1206,9 +1492,6 @@ export default function Membership({
                       <strong className="text-stone-700">
                         {tx.payment_method || tx.payment_type || "Midtrans"}
                       </strong>
-                      {tx.vip_until && (
-                        <> · Berlaku s.d. {formatExpiryIndo(tx.vip_until)}</>
-                      )}
                     </p>
                   </div>
 
@@ -1228,8 +1511,59 @@ export default function Membership({
               );
             })}
           </div>
-        </div>
-      )}
+        ) : isVip && membershipInfo ? (
+          <div className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-extrabold text-stone-900">
+                  {activeDisplayPlanName || "Member Baru"}
+                </span>
+                <span className="text-[10px] font-mono bg-stone-100 text-stone-600 px-2 py-0.5 rounded-md">
+                  {membershipInfo.invoiceCode || "GYM-VIP-ACTIVE"}
+                </span>
+                <span className="text-[10px] font-bold bg-emerald-100 text-[#0e4d35] px-2.5 py-0.5 rounded-full">
+                  AKTIF
+                </span>
+              </div>
+              <p className="text-[11px] text-stone-500">
+                Status keanggotaan VIP terverifikasi
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                setActiveReceipt({
+                  order_id: membershipInfo.invoiceCode || "GYM-VIP-ACTIVE",
+                  member_name: memberFullName || memberEmail || "Member Gym",
+                  plan_name: activeDisplayPlanName || "Member Baru",
+                  amount:
+                    membershipInfo.amountPaid ||
+                    (membershipInfo.planId === "renewal"
+                      ? 200000
+                      : membershipInfo.planId === "daily"
+                        ? 30000
+                        : 250000),
+                  status: "verified",
+                  payment_method:
+                    membershipInfo.paymentMethod || "Terverifikasi Sistem",
+                  vip_until: membershipInfo.expiresAt,
+                  created_at:
+                    membershipInfo.activatedAt || new Date().toISOString(),
+                })
+              }
+              className="bg-stone-900 hover:bg-[#0e4d35] text-white text-[11px] font-bold px-3.5 py-2 rounded-xl transition-colors cursor-pointer self-start sm:self-auto"
+            >
+              Lihat Struk
+            </button>
+          </div>
+        ) : (
+          <p className="text-xs text-stone-500 py-2">
+            Belum ada riwayat transaksi. Pilih salah satu paket di atas untuk
+            membuat transaksi dan mencetak struk resmi.
+          </p>
+        )}
+      </div>
 
       {/* BANNER BAWAH: PEMBAYARAN MIDTRANS, CASH & SYARAT KETENTUAN */}
       <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1257,7 +1591,7 @@ export default function Membership({
       </div>
 
       {/* MODAL KONFIRMASI PEMBAYARAN (ONLINE MIDTRANS / TUNAI CASH) */}
-      {selectedPlan && (
+      {selectedPlan && !accountSuspended && (
         <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[92vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-3">
@@ -1413,6 +1747,93 @@ export default function Membership({
                   : paymentChannel === "midtrans"
                     ? "Bayar Online ✓"
                     : "Buat Struk Cash ✓"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* POP-UP NOTIFIKASI BERHASIL MEMBELI / PESANAN TUNAI */}
+      {purchasePopup && (
+        <div className="fixed inset-0 z-50 bg-stone-900/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-6 text-center shadow-2xl border border-stone-100 space-y-4">
+            <div
+              className={`w-16 h-16 rounded-full mx-auto flex items-center justify-center text-3xl font-black shadow-sm ${
+                purchasePopup.type === "online"
+                  ? "bg-emerald-100 text-[#0e4d35]"
+                  : "bg-amber-100 text-amber-700"
+              }`}
+            >
+              {purchasePopup.type === "online" ? "✓" : "🧾"}
+            </div>
+
+            <div className="space-y-1.5">
+              <span
+                className={`inline-block text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full ${
+                  purchasePopup.type === "online"
+                    ? "bg-emerald-50 text-[#0e4d35]"
+                    : "bg-amber-50 text-amber-800"
+                }`}
+              >
+                {purchasePopup.type === "online"
+                  ? "TRANSAKSI TERVERIFIKASI"
+                  : "MENUNGGU PEMBAYARAN KASIR"}
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                {purchasePopup.title}
+              </h3>
+              <p className="text-xs text-stone-500 leading-relaxed">
+                {purchasePopup.subtitle}
+              </p>
+            </div>
+
+            <div className="bg-stone-50 rounded-2xl p-3.5 border border-stone-200/80 space-y-2 text-xs text-left">
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">No. Invoice</span>
+                <span className="font-mono font-bold text-stone-900">
+                  {purchasePopup.orderId}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Paket</span>
+                <span className="font-bold text-stone-900">
+                  {purchasePopup.planName}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-stone-500">Total Nominal</span>
+                <span className="font-bold text-[#0e4d35]">
+                  {formatRupiah(Number(purchasePopup.amount) || 0)}
+                </span>
+              </div>
+              {purchasePopup.validUntil && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-stone-500">Masa Aktif</span>
+                  <span className="font-bold text-stone-800">
+                    s.d. {formatExpiryIndo(purchasePopup.validUntil)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPurchasePopup(null)}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const receiptToOpen = purchasePopup.receipt;
+                  setPurchasePopup(null);
+                  if (receiptToOpen) setActiveReceipt(receiptToOpen);
+                }}
+                className="flex-1 bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer shadow-sm"
+              >
+                Lihat Struk Resmi
               </button>
             </div>
           </div>
