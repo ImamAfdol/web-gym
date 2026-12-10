@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "./lib/supabaseClient";
 import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
@@ -7,7 +7,6 @@ import Training from "./pages/Training";
 import Nutrition from "./pages/Nutrition";
 import Attendance from "./pages/Attendance";
 import AttendanceHistory from "./pages/AttendanceHistory";
-import AICoach from "./pages/AICoach";
 import Contact from "./pages/Contact";
 import UpgradeModal from "./components/UpgradeModal";
 import SettingsModal from "./components/SettingsModal";
@@ -211,12 +210,7 @@ const resolveActiveMembershipFromSources = ({
 };
 
 // Menu khusus Member Aktif (VIP)
-const VIP_ONLY_MENUS = [
-  "Attendance",
-  "AttendanceHistory",
-  "Progress",
-  "AICoach",
-];
+const VIP_ONLY_MENUS = ["Attendance", "AttendanceHistory", "Progress"];
 
 const MORE_MENU_ITEMS = [
   {
@@ -263,7 +257,6 @@ const VALID_MENUS = [
   "Nutrition",
   "Attendance",
   "AttendanceHistory",
-  "AICoach",
   "Contact",
   "Progress",
   "Membership",
@@ -271,12 +264,31 @@ const VALID_MENUS = [
   "Rules",
 ];
 
+const PUBLIC_VIEWS = ["landing", "login", "register"];
+
+const hasRecoveryParamsInUrl = () =>
+  window.location.hash.includes("type=recovery") ||
+  window.location.search.includes("type=recovery");
+
 export default function App() {
   // ==================== 📍 LETAK WEBHOOK URL N8N CHATBOT (GLOBAL) ====================
   const N8N_WEBHOOK_URL =
     "https://webgym-n8n.onrender.com/webhook/dd739d25-420f-4f13-9d31-6f3cd31ccf98/chat";
 
-  const [currentView, setCurrentView] = useState("landing");
+  const [currentView, setCurrentView] = useState(() => {
+    if (hasRecoveryParamsInUrl()) {
+      return "login";
+    }
+    const savedView = sessionStorage.getItem("gym_current_view");
+    return PUBLIC_VIEWS.includes(savedView) ? savedView : "landing";
+  });
+
+  useEffect(() => {
+    if (PUBLIC_VIEWS.includes(currentView)) {
+      sessionStorage.setItem("gym_current_view", currentView);
+    }
+  }, [currentView]);
+
   const [user, setUser] = useState({ id: "", email: "", fullName: "User" });
   const [loading, setLoading] = useState(true);
   const [isCheckingRole, setIsCheckingRole] = useState(false);
@@ -298,11 +310,17 @@ export default function App() {
     sessionStorage.setItem("gym_active_menu", activeMenu);
   }, [activeMenu]);
 
-  const [searchQuery, setSearchQuery] = useState("");
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   const [isMoreDropdownOpen, setIsMoreDropdownOpen] = useState(false);
   const moreDropdownRef = useRef(null);
+
+  // State Lonceng Notifikasi
+  const [isNotifOpen, setIsNotifOpen] = useState(false);
+  const [adminAnnouncements, setAdminAnnouncements] = useState([]);
+  const [readNotifIds, setReadNotifIds] = useState([]);
+  const [notifTick, setNotifTick] = useState(0);
+  const notifDropdownRef = useRef(null);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -311,6 +329,12 @@ export default function App() {
         !moreDropdownRef.current.contains(event.target)
       ) {
         setIsMoreDropdownOpen(false);
+      }
+      if (
+        notifDropdownRef.current &&
+        !notifDropdownRef.current.contains(event.target)
+      ) {
+        setIsNotifOpen(false);
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
@@ -323,6 +347,15 @@ export default function App() {
     user.fullName ||
     "guest"
   ).toLowerCase();
+
+  // Muat daftar ID notifikasi yang sudah dibaca per akun
+  useEffect(() => {
+    const savedRead = safeJsonParse(
+      localStorage.getItem(`gym_read_notifs_${accountKey}`),
+      [],
+    );
+    setReadNotifIds(Array.isArray(savedRead) ? savedRead : []);
+  }, [accountKey]);
 
   const [currentTime, setCurrentTime] = useState("");
 
@@ -337,6 +370,78 @@ export default function App() {
     const timer = setInterval(updateTime, 10000);
     return () => clearInterval(timer);
   }, []);
+
+  // ==================== MUAT PENGUMUMAN ADMIN UNTUK LONCENG ====================
+  const fetchNavbarAnnouncements = useCallback(async () => {
+    try {
+      const nowIso = new Date().toISOString();
+      let { data, error } = await supabase
+        .from("gym_announcements")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(8);
+
+      if (error) {
+        const fallbackRes = await supabase
+          .from("announcements")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(8);
+        data = fallbackRes.data;
+        error = fallbackRes.error;
+      }
+
+      if (error || !Array.isArray(data)) return;
+
+      const activeItems = data.filter((item) => {
+        if (item.is_active === false || item.status === "inactive")
+          return false;
+        const expiryField =
+          item.expires_at || item.expired_at || item.valid_until || null;
+        if (expiryField && new Date(expiryField).toISOString() < nowIso) {
+          return false;
+        }
+        return Boolean(
+          item.title || item.judul || item.content || item.message || item.isi,
+        );
+      });
+
+      setAdminAnnouncements(activeItems);
+    } catch (err) {
+      console.error("Gagal memuat notifikasi pengumuman:", err);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (currentView !== "app" || isAdmin) return;
+    fetchNavbarAnnouncements();
+
+    const channel = supabase
+      .channel("navbar-gym-announcements")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_announcements" },
+        () => fetchNavbarAnnouncements(),
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "announcements" },
+        () => fetchNavbarAnnouncements(),
+      )
+      .subscribe();
+
+    const refreshNotifState = () => setNotifTick((t) => t + 1);
+    window.addEventListener("gym_home_sync", refreshNotifState);
+    window.addEventListener("gym_workout_completed", refreshNotifState);
+    window.addEventListener("storage", refreshNotifState);
+
+    return () => {
+      supabase.removeChannel(channel);
+      window.removeEventListener("gym_home_sync", refreshNotifState);
+      window.removeEventListener("gym_workout_completed", refreshNotifState);
+      window.removeEventListener("storage", refreshNotifState);
+    };
+  }, [currentView, isAdmin, fetchNavbarAnnouncements]);
 
   // ==================== VERIFIKASI ROLE ADMIN / MEMBER & STATUS PEMBEKUAN ====================
   useEffect(() => {
@@ -555,11 +660,14 @@ export default function App() {
       });
 
       const data = await response.json();
-      const aiReply =
+      const rawReply =
         data.output ||
         data.text ||
         data[0]?.output ||
         "Maaf, tidak dapat memproses jawaban saat ini.";
+      const aiReply = String(rawReply)
+        .replace(/<!--NUTRITION_JSON:[\s\S]*?-->/g, "")
+        .trim();
 
       setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
     } catch (error) {
@@ -1032,6 +1140,7 @@ export default function App() {
       if (isMounted) {
         homeHydratedRef.current = true;
         setLoadedAccountKey(accountKey);
+        setNotifTick((t) => t + 1);
       }
     };
 
@@ -1074,6 +1183,7 @@ export default function App() {
 
     const handleLocalHomeChange = () => {
       schedulePushHomeToCloud(400);
+      setNotifTick((t) => t + 1);
     };
 
     window.addEventListener("storage", handleLocalHomeChange);
@@ -1133,7 +1243,11 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
-      if (session?.user && !isJustRegistered) {
+      const isRecoveryMode = hasRecoveryParamsInUrl();
+
+      if (isRecoveryMode) {
+        setCurrentView("login");
+      } else if (session?.user && !isJustRegistered) {
         const extracted = extractUserFromSession(session.user);
         setUser((prev) => (prev.id === extracted.id ? prev : extracted));
         if (sessionStorage.getItem(`gym_role_${extracted.id}`) === "admin") {
@@ -1159,6 +1273,12 @@ export default function App() {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
+
+      if (event === "PASSWORD_RECOVERY" || hasRecoveryParamsInUrl()) {
+        setCurrentView("login");
+        setLoading(false);
+        return;
+      }
 
       if (session?.user && !isJustRegistered) {
         if (event === "TOKEN_REFRESHED") {
@@ -1187,7 +1307,9 @@ export default function App() {
           sessionStorage.removeItem("just_registered");
           setCurrentView("login");
         } else {
-          setCurrentView("landing");
+          setCurrentView((prev) =>
+            prev === "login" || prev === "register" ? prev : "landing",
+          );
         }
       }
       setLoading(false);
@@ -1214,6 +1336,7 @@ export default function App() {
     }
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
+    sessionStorage.setItem("gym_current_view", "landing");
     setIsAdmin(false);
     setIsSuspended(false);
     setSuspendedReason("");
@@ -1221,6 +1344,237 @@ export default function App() {
     setActiveMenu("Home");
     setCurrentView("landing");
   };
+
+  // ==================== DAFTAR NOTIFIKASI LONCENG ====================
+  const notificationsList = useMemo(() => {
+    const items = [];
+    const todayStr = getTodayDateString();
+    const now = new Date();
+    const fullDays = [
+      "Minggu",
+      "Senin",
+      "Selasa",
+      "Rabu",
+      "Kamis",
+      "Jumat",
+      "Sabtu",
+    ];
+    const todayName = fullDays[now.getDay()];
+
+    // 1. Pengumuman dari Admin
+    adminAnnouncements.forEach((ann, idx) => {
+      const id = `ann_${ann.id ?? idx}`;
+      items.push({
+        id,
+        badge: "PENGUMUMAN",
+        badgeTone: "emerald",
+        title: ann.title || ann.judul || "Info dari Admin Gym",
+        desc: ann.content || ann.message || ann.isi || "",
+        targetMenu: "Home",
+        actionLabel: "Lihat di Home",
+        isCompleted: false,
+      });
+    });
+
+    // 2. Pengingat Masa Aktif VIP
+    if (isVip && vipUntil) {
+      const expiry = parseExpiryDate(vipUntil);
+      if (expiry) {
+        const diffDays = Math.ceil((expiry - now) / 86400000);
+        if (diffDays >= 0 && diffDays <= 3) {
+          items.push({
+            id: `vip_expiring_${todayStr}`,
+            badge: "MEMBERSHIP",
+            badgeTone: "amber",
+            title:
+              diffDays === 0
+                ? "Masa aktif VIP berakhir hari ini"
+                : `Masa aktif VIP tersisa ${diffDays} hari`,
+            desc: "Perpanjang paket VIP agar fitur QR Absensi, Progres, dan AI Coach tetap aktif.",
+            targetMenu: "Membership",
+            actionLabel: "Perpanjang VIP",
+            isCompleted: false,
+          });
+        }
+      }
+    } else if (!isVip && !isAdmin) {
+      items.push({
+        id: `vip_promo_${todayStr}`,
+        badge: "VIP",
+        badgeTone: "amber",
+        title: "Akun saat ini Member Gratis",
+        desc: "Aktifkan Membership VIP untuk membuka Absensi QR, Statistik Progres, dan AI Coach.",
+        targetMenu: "Membership",
+        actionLabel: "Lihat Paket VIP",
+        isCompleted: false,
+      });
+    }
+
+    // 3. Pengingat Jadwal Latihan & Api Streak
+    const savedDates = safeJsonParse(
+      localStorage.getItem(`gym_workout_dates_${accountKey}`),
+      [],
+    );
+    const completedToday =
+      Array.isArray(savedDates) && savedDates.includes(todayStr);
+
+    const savedSchedule = safeJsonParse(
+      localStorage.getItem(`gym_user_schedule_${accountKey}`),
+      EMPTY_SCHEDULE_MAP,
+    );
+    const todaySchedule =
+      savedSchedule && Array.isArray(savedSchedule[todayName])
+        ? savedSchedule[todayName]
+        : [];
+
+    if (todaySchedule.length > 0) {
+      items.push({
+        id: `workout_due_${todayStr}`,
+        badge: "LATIHAN HARI INI",
+        badgeTone: "emerald",
+        title: completedToday
+          ? `Jadwal latihan hari ${todayName} sudah dikerjakan`
+          : `Ada ${todaySchedule.length} jadwal latihan hari ${todayName}`,
+        desc: completedToday
+          ? `Program ${todaySchedule[0].title || todaySchedule[0].name || "Latihan Terjadwal"} selesai. Api konsistensi hari ini menyala.`
+          : `Program: ${todaySchedule[0].title || todaySchedule[0].name || "Latihan Terjadwal"}. Selesaikan untuk menyalakan api konsistensi.`,
+        targetMenu: "Training",
+        actionLabel: completedToday ? "" : "Mulai Latihan",
+        isCompleted: completedToday,
+      });
+    }
+
+    if (Array.isArray(savedDates) && savedDates.length > 0 && !completedToday) {
+      const sorted = [...savedDates].sort();
+      const lastDateStr = sorted[sorted.length - 1];
+      if (lastDateStr && /^\d{4}-\d{2}-\d{2}$/.test(lastDateStr)) {
+        const [ly, lm, ld] = lastDateStr.split("-").map(Number);
+        const lastUtc = Date.UTC(ly, lm - 1, ld);
+        const todayUtc = Date.UTC(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+        );
+        const missedDays = Math.max(
+          0,
+          Math.round((todayUtc - lastUtc) / 86400000) - 1,
+        );
+        if (missedDays === 2) {
+          items.push({
+            id: `streak_warning_${todayStr}`,
+            badge: "PERINGATAN API",
+            badgeTone: "red",
+            title: "Api latihanmu akan padam besok!",
+            desc: "Kamu sudah 2 hari tidak latihan. Selesaikan latihan hari ini agar hitungan beruntun tidak reset ke 0.",
+            targetMenu: "Training",
+            actionLabel: "Latihan Sekarang",
+            isCompleted: false,
+          });
+        }
+      }
+    }
+
+    // 4. Pengingat Hidrasi Harian
+    const waterNow = Number(
+      localStorage.getItem(`gym_water_intake_${accountKey}`) || 0,
+    );
+    const waterGoal = Number(
+      localStorage.getItem(`gym_target_water_${accountKey}`) || 2500,
+    );
+    if (waterGoal > 0) {
+      const isWaterDone = waterNow >= waterGoal;
+      items.push({
+        id: `water_reminder_${todayStr}`,
+        badge: "HIDRASI",
+        badgeTone: "cyan",
+        title: isWaterDone
+          ? `Target minum tercapai (${waterNow.toLocaleString("id-ID")} / ${waterGoal.toLocaleString("id-ID")} ml)`
+          : `Target minum baru ${waterNow.toLocaleString("id-ID")} / ${waterGoal.toLocaleString("id-ID")} ml`,
+        desc: isWaterDone
+          ? "Kebutuhan hidrasi harianmu hari ini sudah terpenuhi."
+          : `Masih kurang ${(waterGoal - waterNow).toLocaleString("id-ID")} ml lagi untuk memenuhi target hidrasi hari ini.`,
+        targetMenu: "Home",
+        targetSection: "home-hydration-section",
+        actionLabel: isWaterDone ? "" : "Catat Minum",
+        isCompleted: isWaterDone,
+      });
+    }
+
+    // 5. Pengingat Kalori Harian
+    const targetCalories = Number(nutritionData?.targetCalories || 0);
+    const consumedCalories = Array.isArray(nutritionData?.foodLogs)
+      ? nutritionData.foodLogs.reduce(
+          (sum, item) => sum + (Number(item.cal) || 0),
+          0,
+        )
+      : 0;
+
+    if (targetCalories > 0) {
+      const isCalorieDone = consumedCalories >= targetCalories;
+      const remainingCalories = Math.max(
+        0,
+        Math.round(targetCalories - consumedCalories),
+      );
+      items.push({
+        id: `calorie_reminder_${todayStr}`,
+        badge: "NUTRISI",
+        badgeTone: "emerald",
+        title: isCalorieDone
+          ? `Target kalori tercapai (${Math.round(consumedCalories).toLocaleString("id-ID")} / ${Math.round(targetCalories).toLocaleString("id-ID")} kkal)`
+          : `Asupan kalori baru ${Math.round(consumedCalories).toLocaleString("id-ID")} / ${Math.round(targetCalories).toLocaleString("id-ID")} kkal`,
+        desc: isCalorieDone
+          ? "Asupan kalori harianmu hari ini sudah memenuhi target."
+          : `Masih kurang ${remainingCalories.toLocaleString("id-ID")} kkal lagi untuk memenuhi target kalori harianmu.`,
+        targetMenu: "Nutrition",
+        actionLabel: isCalorieDone ? "" : "Catat Asupan",
+        isCompleted: isCalorieDone,
+      });
+    } else {
+      items.push({
+        id: `calorie_setup_${todayStr}`,
+        badge: "NUTRISI",
+        badgeTone: "emerald",
+        title: "Target kalori harian belum diatur",
+        desc: "Hitung kebutuhan kalori & makronutrisimu di menu Nutrisi agar asupan harian terpantau.",
+        targetMenu: "Nutrition",
+        actionLabel: "Atur Target",
+        isCompleted: false,
+      });
+    }
+
+    return items;
+  }, [
+    adminAnnouncements,
+    isVip,
+    vipUntil,
+    isAdmin,
+    accountKey,
+    nutritionData,
+    notifTick,
+  ]);
+
+  const unreadNotifCount = useMemo(
+    () =>
+      notificationsList.filter(
+        (item) => !item.isCompleted && !readNotifIds.includes(item.id),
+      ).length,
+    [notificationsList, readNotifIds],
+  );
+
+  const markNotificationsRead = useCallback(
+    (idsToMark) => {
+      if (!Array.isArray(idsToMark) || idsToMark.length === 0) return;
+      setReadNotifIds((prev) => {
+        const merged = Array.from(new Set([...prev, ...idsToMark]));
+        localStorage.setItem(
+          `gym_read_notifs_${accountKey}`,
+          JSON.stringify(merged),
+        );
+        return merged;
+      });
+    },
+    [accountKey],
+  );
 
   if (loading || isCheckingRole) {
     return (
@@ -1237,14 +1591,15 @@ export default function App() {
     return (
       <LandingPage
         onGoToLogin={() => setCurrentView("login")}
-        onGoToRegister={() => setCurrentView("login")}
+        onGoToRegister={() => setCurrentView("register")}
       />
     );
   }
 
-  if (currentView === "login") {
+  if (currentView === "login" || currentView === "register") {
     return (
       <Login
+        initialRegister={currentView === "register"}
         onGoToHome={() => setCurrentView("landing")}
         onLoginSuccess={(userData) => {
           if (userData) {
@@ -1302,8 +1657,9 @@ export default function App() {
     (item) => item.id === effectiveActiveMenu,
   );
 
-  const handleSelectMenu = (id) => {
+  const handleSelectMenu = (id, targetSection = null) => {
     setIsMoreDropdownOpen(false);
+    setIsNotifOpen(false);
     if (isFreeUser && VIP_ONLY_MENUS.includes(id)) {
       setActiveMenu("Membership");
       setMembershipLockBanner(
@@ -1313,6 +1669,11 @@ export default function App() {
     }
     setMembershipLockBanner("");
     setActiveMenu(id);
+
+    if (id === "Home" && targetSection) {
+      sessionStorage.setItem("gym_scroll_target", targetSection);
+      window.dispatchEvent(new Event("gym_scroll_target_updated"));
+    }
   };
 
   const renderMiddleContent = () => {
@@ -1392,14 +1753,6 @@ export default function App() {
             userId={user.id}
             accountKey={accountKey}
             setActiveMenu={handleSelectMenu}
-            onRestrictedClick={handleRestrictedClick}
-          />
-        );
-      case "AICoach":
-        return (
-          <AICoach
-            isVip={isVip}
-            accountKey={accountKey}
             onRestrictedClick={handleRestrictedClick}
           />
         );
@@ -1572,19 +1925,6 @@ export default function App() {
         </div>
 
         <div className="flex items-center space-x-3.5 sm:space-x-5">
-          <div className="relative hidden lg:block w-52 xl:w-64">
-            <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 text-xs">
-              🔍
-            </span>
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari apa saja..."
-              className="w-full bg-stone-50 border border-stone-200/90 rounded-full pl-9 pr-3.5 py-2 text-xs text-stone-700 focus:outline-none focus:border-emerald-500 focus:bg-white transition-all font-medium placeholder-stone-400 shadow-2xs"
-            />
-          </div>
-
           <div className="hidden sm:flex items-center space-x-1.5 text-xs font-bold text-stone-700 bg-emerald-50 border border-emerald-200/60 px-3 py-1.5 rounded-full">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             <span className="text-[10px] font-black text-emerald-700 uppercase">
@@ -1595,20 +1935,160 @@ export default function App() {
             </span>
           </div>
 
-          <button className="w-9 h-9 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-center text-stone-600 hover:bg-stone-100 transition-colors relative cursor-pointer">
-            🔔
-            <span className="w-2 h-2 rounded-full bg-red-500 absolute top-2 right-2 border border-white"></span>
-          </button>
+          {/* LONCENG NOTIFIKASI & PENGINGAT */}
+          <div ref={notifDropdownRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setIsMoreDropdownOpen(false);
+                setIsNotifOpen((prev) => !prev);
+              }}
+              title="Notifikasi & Pengingat"
+              className="w-9 h-9 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-center text-stone-600 hover:bg-stone-100 transition-colors relative cursor-pointer"
+            >
+              🔔
+              {unreadNotifCount > 0 && (
+                <span className="w-2 h-2 rounded-full bg-red-500 absolute top-2 right-2 border border-white"></span>
+              )}
+            </button>
+
+            {isNotifOpen && (
+              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-stone-200/90 rounded-3xl shadow-2xl overflow-hidden z-50">
+                <div className="px-4 py-3.5 bg-stone-50/80 border-b border-stone-100 flex items-center justify-between">
+                  <div className="flex items-center space-x-2">
+                    <h4 className="text-xs font-extrabold text-stone-900">
+                      Notifikasi & Pengingat
+                    </h4>
+                    {unreadNotifCount > 0 && (
+                      <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-2 py-0.5 rounded-full">
+                        {unreadNotifCount} baru
+                      </span>
+                    )}
+                  </div>
+                  {unreadNotifCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        markNotificationsRead(
+                          notificationsList.map((item) => item.id),
+                        )
+                      }
+                      className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                    >
+                      Tandai dibaca
+                    </button>
+                  )}
+                </div>
+
+                <div className="max-h-80 overflow-y-auto divide-y divide-stone-100">
+                  {notificationsList.length > 0 ? (
+                    notificationsList.map((notif) => {
+                      const isUnread =
+                        !notif.isCompleted && !readNotifIds.includes(notif.id);
+                      const badgeStyle =
+                        notif.badgeTone === "red"
+                          ? "bg-red-100 text-red-800"
+                          : notif.badgeTone === "amber"
+                            ? "bg-amber-100 text-amber-800"
+                            : notif.badgeTone === "cyan"
+                              ? "bg-cyan-100 text-cyan-800"
+                              : "bg-emerald-100 text-emerald-800";
+
+                      return (
+                        <div
+                          key={notif.id}
+                          onClick={() => {
+                            markNotificationsRead([notif.id]);
+                            if (notif.targetMenu) {
+                              handleSelectMenu(
+                                notif.targetMenu,
+                                notif.targetSection || null,
+                              );
+                            }
+                          }}
+                          className={`p-4 transition-colors cursor-pointer hover:bg-stone-50 space-y-1.5 ${
+                            notif.isCompleted
+                              ? "bg-stone-50/60"
+                              : isUnread
+                                ? "bg-emerald-50/30"
+                                : "bg-white"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center flex-wrap gap-1.5">
+                              <span
+                                className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full ${badgeStyle}`}
+                              >
+                                {notif.badge}
+                              </span>
+                              {notif.isCompleted && (
+                                <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-600 text-white">
+                                  ✓ Selesai
+                                </span>
+                              )}
+                            </div>
+                            {isUnread && (
+                              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-xs font-bold leading-snug ${
+                              notif.isCompleted
+                                ? "text-stone-600"
+                                : "text-stone-900"
+                            }`}
+                          >
+                            {notif.title}
+                          </p>
+                          {notif.desc && (
+                            <p className="text-[11px] text-stone-500 leading-relaxed line-clamp-2">
+                              {notif.desc}
+                            </p>
+                          )}
+                          {!notif.isCompleted && notif.actionLabel && (
+                            <span className="inline-block text-[11px] font-bold text-emerald-700 pt-0.5">
+                              {notif.actionLabel} ➔
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="p-6 text-center space-y-1">
+                      <p className="text-xs font-bold text-stone-700">
+                        Semua beres!
+                      </p>
+                      <p className="text-[11px] text-stone-400">
+                        Tidak ada pengingat atau pengumuman baru saat ini.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
           <div
             onClick={() => setShowSettingsModal(true)}
             className="flex items-center space-x-2.5 bg-stone-50 hover:bg-stone-100 border border-stone-200/80 rounded-full pl-1.5 pr-3 py-1 cursor-pointer transition-all shadow-2xs group"
             title="Pengaturan Akun & Logout"
           >
-            <div className="w-7 h-7 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-xs">
-              {user.fullName
-                ? user.fullName.substring(0, 2).toUpperCase()
-                : "US"}
+            <div className="w-7 h-7 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-xs overflow-hidden">
+              {user.avatarUrl ||
+              (user.id && localStorage.getItem(`gym_avatar_${user.id}`)) ? (
+                <img
+                  src={
+                    user.avatarUrl ||
+                    localStorage.getItem(`gym_avatar_${user.id}`)
+                  }
+                  alt="Avatar"
+                  className="w-full h-full object-cover"
+                />
+              ) : user.fullName ? (
+                user.fullName.substring(0, 2).toUpperCase()
+              ) : (
+                "US"
+              )}
             </div>
             <div className="text-left hidden sm:block">
               <h4 className="text-xs font-bold text-stone-900 group-hover:text-emerald-700 transition-colors leading-tight">
@@ -1727,14 +2207,30 @@ export default function App() {
               }
               setIsChatOpen(true);
             }}
-            className="w-14 h-14 rounded-full bg-[#047857] hover:bg-[#065f46] text-white shadow-xl flex items-center justify-center text-2xl transition-all duration-300 hover:scale-105 cursor-pointer"
+            className="w-14 h-14 rounded-full bg-white hover:bg-emerald-50 border-2 border-[#047857] shadow-xl flex items-center justify-center p-2 overflow-hidden transition-all duration-300 hover:scale-105 cursor-pointer"
             title={
               isFreeUser
                 ? "GYM AI Coach (Khusus Member VIP)"
                 : "Tanya GYM AI Coach"
             }
           >
-            🤖
+            <img
+              src="/logo-gym.jpg"
+              alt="GYM AI Coach"
+              onError={(e) => {
+                e.currentTarget.style.display = "none";
+                if (e.currentTarget.nextElementSibling) {
+                  e.currentTarget.nextElementSibling.style.display = "flex";
+                }
+              }}
+              className="w-full h-full object-contain mix-blend-multiply contrast-110"
+            />
+            <span
+              style={{ display: "none" }}
+              className="font-black text-xs tracking-tight text-stone-900 items-center justify-center"
+            >
+              GYM<span className="text-emerald-500">.</span>
+            </span>
           </button>
         )}
 
@@ -1742,8 +2238,25 @@ export default function App() {
           <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
             <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
-                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-base">
-                  🤖
+                <div className="w-9 h-9 rounded-full bg-white flex items-center justify-center p-1 overflow-hidden shadow-2xs shrink-0">
+                  <img
+                    src="/logo-gym.jpg"
+                    alt="Logo GYM"
+                    onError={(e) => {
+                      e.currentTarget.style.display = "none";
+                      if (e.currentTarget.nextElementSibling) {
+                        e.currentTarget.nextElementSibling.style.display =
+                          "flex";
+                      }
+                    }}
+                    className="w-full h-full object-contain mix-blend-multiply contrast-110"
+                  />
+                  <span
+                    style={{ display: "none" }}
+                    className="font-black text-[10px] tracking-tight text-stone-900 items-center justify-center"
+                  >
+                    GYM<span className="text-emerald-500">.</span>
+                  </span>
                 </div>
                 <div>
                   <h4 className="text-xs font-black tracking-wide">

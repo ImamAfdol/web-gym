@@ -1,599 +1,517 @@
-import React, { useState } from "react";
+import React, { useState, useEffect, useRef } from "react";
+import { supabase } from "../lib/supabaseClient";
+
+const resizeImageToDataUrl = (file, maxSize = 240, quality = 0.82) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = maxSize;
+        canvas.height = maxSize;
+        const ctx = canvas.getContext("2d");
+
+        // Crop tengah agar rasio foto profil selalu 1:1 rapi
+        const minSide = Math.min(img.width, img.height);
+        const sx = (img.width - minSide) / 2;
+        const sy = (img.height - minSide) / 2;
+
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, maxSize, maxSize);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = () => reject(new Error("Gagal memproses gambar."));
+      img.src = event.target?.result;
+    };
+    reader.onerror = () => reject(new Error("Gagal membaca file foto."));
+    reader.readAsDataURL(file);
+  });
 
 export default function SettingsModal({
   isOpen,
   onClose,
-  userName = "Nayla",
+  userName = "User",
   isVip = false,
   onLogout,
   onUpdateUser,
 }) {
-  const [activeTab, setActiveTab] = useState("profile");
+  const [userId, setUserId] = useState("");
+  const [email, setEmail] = useState("");
+  const [fullName, setFullName] = useState(userName);
+  const [avatarUrl, setAvatarUrl] = useState("");
 
-  // State Form
-  const [profileData, setProfileData] = useState({
-    fullName: userName,
-    username: "nayla_fit",
-    email: "nayla@example.com",
-    phone: "+62 812-3456-7890",
-  });
+  const [isSaving, setIsSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState({ type: "", text: "" });
 
-  const [fitnessData, setFitnessData] = useState({
-    weight: "55",
-    height: "165",
-    gender: "female",
-    birthDate: "2002-05-14",
-    goal: "weight_loss",
-    calories: "2200",
-    protein: "175",
-    carbs: "250",
-    fat: "60",
-  });
+  // State opsional ubah password
+  const [showPasswordBox, setShowPasswordBox] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPasswordText, setShowPasswordText] = useState(false);
 
-  const [notifications, setNotifications] = useState({
-    workoutReminder: true,
-    nutritionReminder: true,
-    promoEmail: false,
-  });
+  const fileInputRef = useRef(null);
 
-  const [preferences, setPreferences] = useState({
-    theme: "light",
-    language: "id",
-    unit: "metric",
-  });
+  useEffect(() => {
+    if (!isOpen) return;
 
-  const [security, setSecurity] = useState({
-    twoFactor: false,
-    isPrivateProfile: false,
-  });
+    setFullName(userName || "User");
+    setStatusMsg({ type: "", text: "" });
+    setShowPasswordBox(false);
+    setNewPassword("");
+    setConfirmPassword("");
+    setShowPasswordText(false);
+
+    const loadCurrentUser = async () => {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (!user) return;
+
+      setUserId(user.id);
+      setEmail(user.email || "");
+
+      const metaName = user.user_metadata?.full_name;
+      if (metaName && (!userName || userName === "User")) {
+        setFullName(metaName);
+      }
+
+      const cachedAvatar = localStorage.getItem(`gym_avatar_${user.id}`);
+      const metaAvatar = user.user_metadata?.avatar_url || "";
+      setAvatarUrl(cachedAvatar || metaAvatar || "");
+    };
+
+    loadCurrentUser();
+  }, [isOpen, userName]);
 
   if (!isOpen) return null;
 
-  const handleSaveAll = (e) => {
-    e.preventDefault();
-    if (onUpdateUser) {
-      onUpdateUser({ fullName: profileData.fullName });
+  // Validasi kata sandi (manual tanpa auto-koreksi)
+  const hasTypedPassword = newPassword.length > 0;
+  const startsWithUppercase = /^[A-Z]/.test(newPassword);
+  const hasMinLength = newPassword.length >= 8;
+  const isConfirmTyped = confirmPassword.length > 0;
+  const isConfirmMatch = isConfirmTyped && newPassword === confirmPassword;
+  const wantsPasswordChange =
+    showPasswordBox && (hasTypedPassword || isConfirmTyped);
+
+  const handlePhotoChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith("image/")) {
+      setStatusMsg({
+        type: "error",
+        text: "Pilih file gambar (JPG, PNG, atau WebP).",
+      });
+      return;
     }
-    onClose();
+
+    if (file.size > 5 * 1024 * 1024) {
+      setStatusMsg({
+        type: "error",
+        text: "Ukuran foto maksimal 5 MB.",
+      });
+      return;
+    }
+
+    try {
+      const compressedDataUrl = await resizeImageToDataUrl(file, 240, 0.82);
+      setAvatarUrl(compressedDataUrl);
+      setStatusMsg({ type: "", text: "" });
+    } catch (err) {
+      setStatusMsg({
+        type: "error",
+        text: err.message || "Gagal mengunggah foto profil.",
+      });
+    } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
   };
 
-  const tabs = [
-    { id: "profile", label: "Profil & Akun", icon: "👤" },
-    { id: "fitness", label: "Metric & Target", icon: "⚖️" },
-    { id: "billing", label: "Langganan", icon: "💳" },
-    { id: "notifications", label: "Notifikasi", icon: "🔔" },
-    { id: "preferences", label: "Tampilan & Preferensi", icon: "⚙️" },
-    { id: "security", label: "Keamanan & Privasi", icon: "🔒" },
-  ];
+  const handleRemovePhoto = () => {
+    setAvatarUrl("");
+    setStatusMsg({ type: "", text: "" });
+  };
+
+  const handleSaveAll = async (e) => {
+    e.preventDefault();
+    const trimmedName = fullName.trim() || "User";
+    setStatusMsg({ type: "", text: "" });
+
+    // Validasi jika pengguna mengisi kolom kata sandi baru
+    if (wantsPasswordChange) {
+      if (!startsWithUppercase) {
+        setStatusMsg({
+          type: "error",
+          text: "Kata sandi baru harus diawali huruf besar (A–Z).",
+        });
+        return;
+      }
+      if (!hasMinLength) {
+        setStatusMsg({
+          type: "error",
+          text: "Kata sandi baru minimal 8 karakter.",
+        });
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        setStatusMsg({
+          type: "error",
+          text: "Konfirmasi kata sandi tidak cocok.",
+        });
+        return;
+      }
+    }
+
+    setIsSaving(true);
+
+    try {
+      if (userId) {
+        if (avatarUrl) {
+          localStorage.setItem(`gym_avatar_${userId}`, avatarUrl);
+        } else {
+          localStorage.removeItem(`gym_avatar_${userId}`);
+        }
+
+        const authUpdates = {
+          data: {
+            full_name: trimmedName,
+            avatar_url: avatarUrl || null,
+          },
+        };
+
+        if (wantsPasswordChange) {
+          authUpdates.password = newPassword;
+        }
+
+        const { error: authError } =
+          await supabase.auth.updateUser(authUpdates);
+        if (authError) throw authError;
+
+        await supabase
+          .from("profiles")
+          .update({ full_name: trimmedName })
+          .eq("id", userId);
+      }
+
+      if (onUpdateUser) {
+        onUpdateUser({ fullName: trimmedName, avatarUrl });
+      }
+      window.dispatchEvent(new Event("gym_profile_updated"));
+
+      if (wantsPasswordChange) {
+        setNewPassword("");
+        setConfirmPassword("");
+        setShowPasswordText(false);
+        setShowPasswordBox(false);
+        setStatusMsg({
+          type: "success",
+          text: "Perubahan profil & kata sandi baru berhasil disimpan.",
+        });
+        setTimeout(() => {
+          onClose();
+        }, 1000);
+      } else {
+        onClose();
+      }
+    } catch (err) {
+      console.error("Gagal menyimpan perubahan:", err);
+      setStatusMsg({
+        type: "error",
+        text: err.message || "Gagal menyimpan perubahan. Silakan coba lagi.",
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const initials = (fullName || "US").substring(0, 2).toUpperCase();
 
   return (
-    <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl max-w-3xl w-full h-[85vh] flex flex-col shadow-2xl overflow-hidden border border-stone-100 font-sans text-stone-800">
-        {/* HEADER MODAL */}
-        <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between shrink-0">
-          <h3 className="text-base font-black text-stone-900">
-            Pengaturan Akun & Preferensi
-          </h3>
+    <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-sm flex items-center justify-center p-4 font-sans">
+      <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-stone-200/80 text-stone-800">
+        {/* HEADER */}
+        <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between sticky top-0 bg-white z-10">
+          <div>
+            <h3 className="text-base font-black text-stone-900">
+              Pengaturan Akun
+            </h3>
+            <p className="text-[11px] text-stone-400 font-medium">
+              Foto profil, nama tampilan & keamanan akun
+            </p>
+          </div>
           <button
+            type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold text-xs transition-colors"
+            className="w-8 h-8 rounded-full bg-stone-100 text-stone-500 hover:bg-stone-200 flex items-center justify-center font-bold text-xs transition-colors cursor-pointer"
           >
             ✕
           </button>
         </div>
 
-        {/* BODY MODAL */}
-        <div className="flex-1 flex overflow-hidden">
-          {/* SIDEBAR TAB (KIRI) */}
-          <aside className="w-56 bg-stone-50 border-r border-stone-100 p-3 space-y-1 overflow-y-auto shrink-0">
-            {tabs.map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={`w-full flex items-center space-x-2.5 px-3 py-2.5 rounded-xl text-xs font-bold transition-all ${
-                  activeTab === tab.id
-                    ? "bg-white text-emerald-700 shadow-sm border border-stone-200/60"
-                    : "text-stone-500 hover:bg-stone-100"
+        {/* FORM KONTEN */}
+        <form onSubmit={handleSaveAll} className="p-6 space-y-5">
+          {statusMsg.text && (
+            <div
+              className={`px-3.5 py-2.5 rounded-2xl text-xs font-bold border ${
+                statusMsg.type === "error"
+                  ? "bg-red-50 border-red-200 text-red-700"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-700"
+              }`}
+            >
+              {statusMsg.text}
+            </div>
+          )}
+
+          {/* FOTO PROFIL */}
+          <div className="flex items-center space-x-4 bg-[#F9F8F3] p-3.5 rounded-2xl border border-stone-200/70">
+            <div className="w-16 h-16 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-lg overflow-hidden border-2 border-white shadow-xs shrink-0">
+              {avatarUrl ? (
+                <img
+                  src={avatarUrl}
+                  alt="Foto Profil"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                initials
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center space-x-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handlePhotoChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-xs font-bold bg-white border border-stone-200 px-3.5 py-1.5 rounded-xl text-stone-800 hover:border-emerald-500 hover:text-emerald-700 transition-colors cursor-pointer"
+                >
+                  {avatarUrl ? "Ganti Foto" : "Unggah Foto"}
+                </button>
+                {avatarUrl && (
+                  <button
+                    type="button"
+                    onClick={handleRemovePhoto}
+                    className="text-xs font-bold text-red-500 hover:text-red-700 px-2 py-1.5 cursor-pointer"
+                  >
+                    Hapus
+                  </button>
+                )}
+              </div>
+              <p className="text-[10px] text-stone-400">
+                Format JPG/PNG, otomatis disesuaikan 1:1.
+              </p>
+            </div>
+          </div>
+
+          {/* NAMA LENGKAP */}
+          <div>
+            <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+              Nama Tampilan
+            </label>
+            <input
+              type="text"
+              required
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Masukkan nama lengkap"
+              className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-stone-900 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          {/* INFO EMAIL & STATUS KEANGGOTAAN */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-stone-50 border border-stone-200/70 rounded-xl px-3.5 py-2.5">
+              <span className="text-[10px] font-bold text-stone-400 uppercase block">
+                Email Akun
+              </span>
+              <span className="text-xs font-semibold text-stone-700 block truncate mt-0.5">
+                {email || "-"}
+              </span>
+            </div>
+
+            <div className="bg-stone-50 border border-stone-200/70 rounded-xl px-3.5 py-2.5">
+              <span className="text-[10px] font-bold text-stone-400 uppercase block">
+                Status Member
+              </span>
+              <span
+                className={`text-xs font-extrabold block mt-0.5 ${
+                  isVip ? "text-[#047857]" : "text-stone-600"
                 }`}
               >
-                <span>{tab.icon}</span>
-                <span className="truncate">{tab.label}</span>
-              </button>
-            ))}
-
-            <div className="pt-4 mt-4 border-t border-stone-200/60">
-              <button
-                onClick={() => {
-                  onClose();
-                  if (onLogout) onLogout();
-                }}
-                className="w-full flex items-center space-x-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-red-600 hover:bg-red-50 transition-colors"
-              >
-                <span>🚪</span>
-                <span>Keluar (Logout)</span>
-              </button>
+                {isVip ? "Member Aktif VIP" : "Member Gratis"}
+              </span>
             </div>
-          </aside>
+          </div>
 
-          {/* KONTEN UTAMA (KANAN) */}
-          <main className="flex-1 p-6 overflow-y-auto">
-            <form onSubmit={handleSaveAll} className="space-y-6">
-              {/* TAB 1: PROFIL & AKUN */}
-              {activeTab === "profile" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Profil & Informasi Pribadi
-                  </h4>
-
-                  <div className="flex items-center space-x-4 bg-stone-50 p-3 rounded-2xl border border-stone-100">
-                    <div className="w-12 h-12 rounded-full bg-emerald-600 text-white font-black flex items-center justify-center text-base">
-                      {profileData.fullName.substring(0, 1).toUpperCase()}
-                    </div>
-                    <div className="flex space-x-2">
-                      <button
-                        type="button"
-                        className="text-xs font-bold bg-white border border-stone-200 px-3 py-1.5 rounded-xl text-stone-700 hover:bg-stone-50"
-                      >
-                        Unggah Foto
-                      </button>
-                      <button
-                        type="button"
-                        className="text-xs font-bold text-red-500 hover:underline px-2"
-                      >
-                        Hapus
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Nama Lengkap
-                      </label>
-                      <input
-                        type="text"
-                        value={profileData.fullName}
-                        onChange={(e) =>
-                          setProfileData({
-                            ...profileData,
-                            fullName: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Username
-                      </label>
-                      <input
-                        type="text"
-                        value={profileData.username}
-                        onChange={(e) =>
-                          setProfileData({
-                            ...profileData,
-                            username: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Email
-                      </label>
-                      <input
-                        type="email"
-                        value={profileData.email}
-                        onChange={(e) =>
-                          setProfileData({
-                            ...profileData,
-                            email: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Nomor Telepon
-                      </label>
-                      <input
-                        type="text"
-                        value={profileData.phone}
-                        onChange={(e) =>
-                          setProfileData({
-                            ...profileData,
-                            phone: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="pt-4 border-t border-stone-100">
-                    <h5 className="text-xs font-bold text-red-600 mb-2">
-                      Zona Bahaya (Danger Zone)
-                    </h5>
+          {/* UBAH KATA SANDI + PENGINGAT DI AWAL */}
+          <div className="pt-1">
+            {!showPasswordBox ? (
+              <button
+                type="button"
+                onClick={() => setShowPasswordBox(true)}
+                className="text-xs font-bold text-stone-600 hover:text-[#047857] transition-colors cursor-pointer"
+              >
+                Ubah Kata Sandi ›
+              </button>
+            ) : (
+              <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-extrabold text-stone-800">
+                    Kata Sandi Baru
+                  </span>
+                  <div className="flex items-center space-x-3">
                     <button
                       type="button"
-                      className="text-xs font-bold text-red-600 bg-red-50 border border-red-200 px-3 py-2 rounded-xl hover:bg-red-100 transition-colors"
+                      onClick={() => setShowPasswordText((prev) => !prev)}
+                      className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer"
                     >
-                      Nonaktifkan / Hapus Akun Permanen
+                      {showPasswordText ? "Sembunyikan" : "Lihat"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPasswordBox(false);
+                        setNewPassword("");
+                        setConfirmPassword("");
+                        setShowPasswordText(false);
+                      }}
+                      className="text-[11px] font-bold text-stone-400 hover:text-stone-700 cursor-pointer"
+                    >
+                      Tutup
                     </button>
                   </div>
                 </div>
-              )}
 
-              {/* TAB 2: METRIC & TARGET KEBUGARAN */}
-              {activeTab === "fitness" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Data Fisik & Target Nutrisi
-                  </h4>
+                {/* PENGINGAT DI AWAL SEBELUM MENGETIK */}
+                <div className="bg-amber-50 border border-amber-200/80 text-amber-900 rounded-xl px-3 py-2 text-[11px] font-semibold leading-snug">
+                  Pengingat: Kata sandi baru wajib{" "}
+                  <span className="font-extrabold">
+                    diawali huruf besar (A–Z)
+                  </span>{" "}
+                  dan <span className="font-extrabold">minimal 8 karakter</span>
+                  .
+                </div>
 
-                  <div className="grid grid-cols-3 gap-3">
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Berat Badan (kg)
-                      </label>
-                      <input
-                        type="number"
-                        value={fitnessData.weight}
-                        onChange={(e) =>
-                          setFitnessData({
-                            ...fitnessData,
-                            weight: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Tinggi Badan (cm)
-                      </label>
-                      <input
-                        type="number"
-                        value={fitnessData.height}
-                        onChange={(e) =>
-                          setFitnessData({
-                            ...fitnessData,
-                            height: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                        Jenis Kelamin
-                      </label>
-                      <select
-                        value={fitnessData.gender}
-                        onChange={(e) =>
-                          setFitnessData({
-                            ...fitnessData,
-                            gender: e.target.value,
-                          })
-                        }
-                        className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                      >
-                        <option value="female">Wanita</option>
-                        <option value="male">Pria</option>
-                      </select>
-                    </div>
+                <input
+                  type={showPasswordText ? "text" : "password"}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Masukkan kata sandi baru"
+                  className={`w-full border rounded-xl px-3 py-2 text-xs font-medium focus:outline-none transition-colors ${
+                    hasTypedPassword && (!startsWithUppercase || !hasMinLength)
+                      ? "bg-red-50/50 border-red-400 text-red-900 focus:border-red-500"
+                      : startsWithUppercase && hasMinLength
+                        ? "bg-emerald-50/30 border-emerald-500 text-stone-900 focus:border-emerald-600"
+                        : "bg-white border-stone-200 focus:border-emerald-500"
+                  }`}
+                />
+
+                <input
+                  type={showPasswordText ? "text" : "password"}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Ulangi kata sandi baru"
+                  className={`w-full border rounded-xl px-3 py-2 text-xs font-medium focus:outline-none transition-colors ${
+                    isConfirmTyped && !isConfirmMatch
+                      ? "bg-red-50/50 border-red-400 text-red-900 focus:border-red-500"
+                      : isConfirmMatch
+                        ? "bg-emerald-50/30 border-emerald-500 text-stone-900 focus:border-emerald-600"
+                        : "bg-white border-stone-200 focus:border-emerald-500"
+                  }`}
+                />
+
+                {/* RINGKASAN STATUS KETENTUAN */}
+                <div className="bg-white border border-stone-200/80 rounded-xl p-2.5 space-y-1">
+                  <p className="text-[10px] font-extrabold text-stone-500 uppercase tracking-wider mb-1">
+                    Ketentuan Kata Sandi:
+                  </p>
+                  <div
+                    className={`flex items-center space-x-1.5 text-[11px] font-semibold ${
+                      startsWithUppercase
+                        ? "text-[#047857]"
+                        : hasTypedPassword
+                          ? "text-red-600"
+                          : "text-stone-500"
+                    }`}
+                  >
+                    <span>
+                      {startsWithUppercase ? "✓" : hasTypedPassword ? "✕" : "•"}
+                    </span>
+                    <span>Diawali huruf besar (A–Z)</span>
                   </div>
-
-                  <div>
-                    <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                      Target Utama
-                    </label>
-                    <select
-                      value={fitnessData.goal}
-                      onChange={(e) =>
-                        setFitnessData({ ...fitnessData, goal: e.target.value })
-                      }
-                      className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                    >
-                      <option value="weight_loss">
-                        Menurunkan Berat Badan (Weight Loss)
-                      </option>
-                      <option value="muscle_gain">
-                        Membentuk Otot (Muscle Gain)
-                      </option>
-                      <option value="maintenance">
-                        Menjaga Berat Badan (Maintenance)
-                      </option>
-                    </select>
+                  <div
+                    className={`flex items-center space-x-1.5 text-[11px] font-semibold ${
+                      hasMinLength
+                        ? "text-[#047857]"
+                        : hasTypedPassword
+                          ? "text-red-600"
+                          : "text-stone-500"
+                    }`}
+                  >
+                    <span>
+                      {hasMinLength ? "✓" : hasTypedPassword ? "✕" : "•"}
+                    </span>
+                    <span>Minimal 8 karakter</span>
                   </div>
-
-                  <div className="pt-2">
-                    <h5 className="text-xs font-bold text-stone-800 mb-2">
-                      Target Nutrisi Harian
-                    </h5>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                          Target Kalori (kkal)
-                        </label>
-                        <input
-                          type="number"
-                          value={fitnessData.calories}
-                          onChange={(e) =>
-                            setFitnessData({
-                              ...fitnessData,
-                              calories: e.target.value,
-                            })
-                          }
-                          className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                          Protein (gram)
-                        </label>
-                        <input
-                          type="number"
-                          value={fitnessData.protein}
-                          onChange={(e) =>
-                            setFitnessData({
-                              ...fitnessData,
-                              protein: e.target.value,
-                            })
-                          }
-                          className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium focus:outline-none focus:border-emerald-500"
-                        />
-                      </div>
-                    </div>
+                  <div
+                    className={`flex items-center space-x-1.5 text-[11px] font-semibold ${
+                      isConfirmMatch
+                        ? "text-[#047857]"
+                        : isConfirmTyped
+                          ? "text-red-600"
+                          : "text-stone-500"
+                    }`}
+                  >
+                    <span>
+                      {isConfirmMatch ? "✓" : isConfirmTyped ? "✕" : "•"}
+                    </span>
+                    <span>Konfirmasi kata sandi cocok</span>
                   </div>
                 </div>
-              )}
-
-              {/* TAB 3: LANGGANAN & PEMBAYARAN */}
-              {activeTab === "billing" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Status Keanggotaan & Pembayaran
-                  </h4>
-
-                  <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] font-black uppercase text-emerald-700 block">
-                        Paket Saat Ini
-                      </span>
-                      <h5 className="text-base font-black text-stone-900">
-                        {isVip ? "⭐ VIP Pro Member" : "🌱 Anggota Gratis"}
-                      </h5>
-                      <p className="text-[11px] text-stone-500">
-                        {isVip
-                          ? "Berlaku hingga 31 Desember 2026"
-                          : "Akses fitur dasar gratis"}
-                      </p>
-                    </div>
-                    {!isVip && (
-                      <button
-                        type="button"
-                        className="bg-emerald-600 text-white font-extrabold text-xs px-4 py-2 rounded-xl"
-                      >
-                        Upgrade Pro
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="pt-2">
-                    <h5 className="text-xs font-bold text-stone-800 mb-2">
-                      Riwayat Transaksi
-                    </h5>
-                    <div className="text-xs text-stone-500 bg-stone-50 p-3 rounded-xl border border-stone-100">
-                      Belum ada riwayat transaksi.
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 4: NOTIFIKASI */}
-              {activeTab === "notifications" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Pengaturan Notifikasi
-                  </h4>
-
-                  <div className="space-y-3">
-                    <label className="flex items-center justify-between p-3 bg-stone-50 rounded-xl border border-stone-100 cursor-pointer">
-                      <span className="text-xs font-bold text-stone-700">
-                        Pengingat Jam Latihan
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={notifications.workoutReminder}
-                        onChange={(e) =>
-                          setNotifications({
-                            ...notifications,
-                            workoutReminder: e.target.checked,
-                          })
-                        }
-                        className="accent-emerald-600 w-4 h-4"
-                      />
-                    </label>
-
-                    <label className="flex items-center justify-between p-3 bg-stone-50 rounded-xl border border-stone-100 cursor-pointer">
-                      <span className="text-xs font-bold text-stone-700">
-                        Pengingat Jurnal Nutrisi & Makanan
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={notifications.nutritionReminder}
-                        onChange={(e) =>
-                          setNotifications({
-                            ...notifications,
-                            nutritionReminder: e.target.checked,
-                          })
-                        }
-                        className="accent-emerald-600 w-4 h-4"
-                      />
-                    </label>
-
-                    <label className="flex items-center justify-between p-3 bg-stone-50 rounded-xl border border-stone-100 cursor-pointer">
-                      <span className="text-xs font-bold text-stone-700">
-                        Email Buletin & Promosi
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={notifications.promoEmail}
-                        onChange={(e) =>
-                          setNotifications({
-                            ...notifications,
-                            promoEmail: e.target.checked,
-                          })
-                        }
-                        className="accent-emerald-600 w-4 h-4"
-                      />
-                    </label>
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 5: TAMPILAN & PREFERENSI */}
-              {activeTab === "preferences" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Preferensi Aplikasi
-                  </h4>
-
-                  <div>
-                    <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                      Tema Tampilan
-                    </label>
-                    <select
-                      value={preferences.theme}
-                      onChange={(e) =>
-                        setPreferences({
-                          ...preferences,
-                          theme: e.target.value,
-                        })
-                      }
-                      className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium"
-                    >
-                      <option value="light">Mode Terang (Light)</option>
-                      <option value="dark">Mode Gelap (Dark)</option>
-                      <option value="system">Mengikuti Sistem HP/Laptop</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                      Bahasa
-                    </label>
-                    <select
-                      value={preferences.language}
-                      onChange={(e) =>
-                        setPreferences({
-                          ...preferences,
-                          language: e.target.value,
-                        })
-                      }
-                      className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium"
-                    >
-                      <option value="id">Bahasa Indonesia</option>
-                      <option value="en">English</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
-                      Satuan Ukuran
-                    </label>
-                    <select
-                      value={preferences.unit}
-                      onChange={(e) =>
-                        setPreferences({ ...preferences, unit: e.target.value })
-                      }
-                      className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs font-medium"
-                    >
-                      <option value="metric">Metrik (kg, cm)</option>
-                      <option value="imperial">Imperial (lbs, inch)</option>
-                    </select>
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 6: KEAMANAN & PRIVASI */}
-              {activeTab === "security" && (
-                <div className="space-y-4">
-                  <h4 className="text-xs font-extrabold uppercase text-stone-400 tracking-wider">
-                    Keamanan & Privasi
-                  </h4>
-
-                  <label className="flex items-center justify-between p-3 bg-stone-50 rounded-xl border border-stone-100 cursor-pointer">
-                    <div>
-                      <span className="text-xs font-bold text-stone-700 block">
-                        Verifikasi 2 Langkah (2FA)
-                      </span>
-                      <span className="text-[10px] text-stone-400">
-                        Proteksi ekstra saat masuk akun
-                      </span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={security.twoFactor}
-                      onChange={(e) =>
-                        setSecurity({
-                          ...security,
-                          twoFactor: e.target.checked,
-                        })
-                      }
-                      className="accent-emerald-600 w-4 h-4"
-                    />
-                  </label>
-
-                  <label className="flex items-center justify-between p-3 bg-stone-50 rounded-xl border border-stone-100 cursor-pointer">
-                    <div>
-                      <span className="text-xs font-bold text-stone-700 block">
-                        Profil Privat
-                      </span>
-                      <span className="text-[10px] text-stone-400">
-                        Sembunyikan statistik latihan dari pengguna lain
-                      </span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={security.isPrivateProfile}
-                      onChange={(e) =>
-                        setSecurity({
-                          ...security,
-                          isPrivateProfile: e.target.checked,
-                        })
-                      }
-                      className="accent-emerald-600 w-4 h-4"
-                    />
-                  </label>
-                </div>
-              )}
-
-              {/* TOMBOL SIMPAN */}
-              <div className="pt-4 border-t border-stone-100 flex justify-end space-x-3">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 bg-stone-100 text-stone-700 rounded-xl text-xs font-bold"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-extrabold shadow-md transition-all"
-                >
-                  Simpan Perubahan
-                </button>
               </div>
-            </form>
-          </main>
-        </div>
+            )}
+          </div>
+
+          {/* FOOTER AKSI: LOGOUT & SIMPAN PERUBAHAN */}
+          <div className="pt-4 border-t border-stone-100 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                if (onLogout) onLogout();
+              }}
+              className="px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-extrabold transition-colors cursor-pointer"
+            >
+              Keluar (Logout)
+            </button>
+
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isSaving}
+                className="px-4 py-2 bg-[#047857] hover:bg-[#065f46] text-white rounded-xl text-xs font-extrabold shadow-xs transition-all disabled:opacity-50 cursor-pointer"
+              >
+                {isSaving ? "Menyimpan..." : "Simpan Perubahan"}
+              </button>
+            </div>
+          </div>
+        </form>
       </div>
     </div>
   );
