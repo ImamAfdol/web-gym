@@ -356,6 +356,7 @@ export default function App() {
 
   const [isMoreDropdownOpen, setIsMoreDropdownOpen] = useState(false);
   const moreDropdownRef = useRef(null);
+  const mobileMoreDropdownRef = useRef(null);
 
   // State Lonceng Notifikasi
   const [isNotifOpen, setIsNotifOpen] = useState(false);
@@ -366,10 +367,13 @@ export default function App() {
 
   useEffect(() => {
     const handleClickOutside = (event) => {
-      if (
+      const clickedInsideMoreDropdown =
         moreDropdownRef.current &&
-        !moreDropdownRef.current.contains(event.target)
-      ) {
+        moreDropdownRef.current.contains(event.target);
+      const clickedInsideMobileMoreDropdown =
+        mobileMoreDropdownRef.current &&
+        mobileMoreDropdownRef.current.contains(event.target);
+      if (!clickedInsideMoreDropdown && !clickedInsideMobileMoreDropdown) {
         setIsMoreDropdownOpen(false);
       }
       if (
@@ -1711,17 +1715,18 @@ export default function App() {
   );
 
   const handleSelectMenu = (id, targetSection = null) => {
-    setIsMoreDropdownOpen(false);
     setIsNotifOpen(false);
     if (isFreeUser && VIP_ONLY_MENUS.includes(id)) {
       setActiveMenu("Membership");
       setMembershipLockBanner(
         "Fitur ini khusus Member Aktif. Silakan pilih dan aktifkan paket Membership di bawah untuk membuka Absensi QR, Riwayat Hadir, Progres, dan AI Coach.",
       );
+      setIsMoreDropdownOpen(false);
       return;
     }
     setMembershipLockBanner("");
     setActiveMenu(id);
+    setIsMoreDropdownOpen(false);
 
     if (id === "Home" && targetSection) {
       sessionStorage.setItem("gym_scroll_target", targetSection);
@@ -2177,58 +2182,60 @@ export default function App() {
           );
         })}
 
-        <button
-          type="button"
-          onClick={() => setIsMoreDropdownOpen((prev) => !prev)}
-          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors cursor-pointer ${
-            isMoreMenuActive || isMoreDropdownOpen
-              ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
-              : "text-stone-500 hover:text-stone-900"
-          }`}
-        >
-          <span>Lainnya</span>
-          <svg
-            className={`w-3 h-3 transition-transform duration-200 ${
-              isMoreDropdownOpen ? "rotate-180" : ""
+        <div ref={mobileMoreDropdownRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setIsMoreDropdownOpen((prev) => !prev)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors cursor-pointer ${
+              isMoreMenuActive || isMoreDropdownOpen
+                ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
+                : "text-stone-500 hover:text-stone-900"
             }`}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            viewBox="0 0 24 24"
           >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M19 9l-7 7-7-7"
-            />
-          </svg>
-        </button>
+            <span>Lainnya</span>
+            <svg
+              className={`w-3 h-3 transition-transform duration-200 ${
+                isMoreDropdownOpen ? "rotate-180" : ""
+              }`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </button>
 
-        {isMoreDropdownOpen && (
-          <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
-            {MORE_MENU_ITEMS.map((subItem) => {
-              const isSubActive = effectiveActiveMenu === subItem.id;
-              const isSubLocked = isFreeUser && subItem.vipOnly;
-              return (
-                <button
-                  key={subItem.id}
-                  type="button"
-                  onClick={() => handleSelectMenu(subItem.id)}
-                  className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold transition-colors cursor-pointer ${
-                    isSubLocked
-                      ? "text-stone-400"
-                      : isSubActive
-                        ? "bg-[#E3F2ED] text-[#047857]"
-                        : "text-stone-700 hover:bg-[#047857] hover:text-white"
-                  }`}
-                >
-                  <span>{subItem.label}</span>
-                  {!isSubLocked && isSubActive && <span>✓</span>}
-                </button>
-              );
-            })}
-          </div>
-        )}
+          {isMoreDropdownOpen && (
+            <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
+              {MORE_MENU_ITEMS.map((subItem) => {
+                const isSubActive = effectiveActiveMenu === subItem.id;
+                const isSubLocked = isFreeUser && subItem.vipOnly;
+                return (
+                  <button
+                    key={subItem.id}
+                    type="button"
+                    onClick={() => handleSelectMenu(subItem.id)}
+                    className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold transition-colors cursor-pointer ${
+                      isSubLocked
+                        ? "text-stone-400"
+                        : isSubActive
+                          ? "bg-[#E3F2ED] text-[#047857]"
+                          : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                    }`}
+                  >
+                    <span>{subItem.label}</span>
+                    {!isSubLocked && isSubActive && <span>✓</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* ==================== KONTEN UTAMA DASHBOARD ==================== */}

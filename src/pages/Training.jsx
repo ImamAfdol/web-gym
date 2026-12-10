@@ -1545,7 +1545,7 @@ export default function Training({
               .eq("workout_date", todayStr),
             supabase
               .from("gym_attendance_logs")
-              .select("id, check_in_at, checked_out_at, status")
+                .select("id")
               .eq("user_id", uid)
               .eq("check_in_date", todayStr)
               .limit(1)
