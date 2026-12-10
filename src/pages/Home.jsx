@@ -21,6 +21,8 @@ const FULL_SCHEDULE_DAYS = [
 ];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
 const MAX_MISSED_EDITABLE_DAYS = 1;
+const MAX_ALLOWED_MISSED_DAYS = 3; // Reset api ke 0 jika tidak latihan >= 3 hari berturut-turut
+const DAYS_PER_FIRE_COLOR = 7; // Ganti warna api Mejikuhibiniu setiap 7 hari beruntun
 
 const EMPTY_SCHEDULES = [];
 
@@ -33,10 +35,11 @@ const EMPTY_STREAK = {
   Sab: false,
 };
 
-// 7 Tingkat Warna Api Mejikuhibiniu (Merah, Jingga, Kuning, Hijau, Biru, Nila, Ungu)
+// 7 Tingkat Warna Api Mejikuhibiniu (berubah setiap 7 hari beruntun untuk VIP)
 const MEJIKUHIBINIU_LEVELS = [
   {
     name: "Merah",
+    range: "Hari 1–7",
     color: "#EF4444",
     bg: "#FEF2F2",
     border: "#FCA5A5",
@@ -44,6 +47,7 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Jingga",
+    range: "Hari 8–14",
     color: "#F97316",
     bg: "#FFF7ED",
     border: "#FDBA74",
@@ -51,6 +55,7 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Kuning",
+    range: "Hari 15–21",
     color: "#EAB308",
     bg: "#FEFCE8",
     border: "#FDE047",
@@ -58,6 +63,7 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Hijau",
+    range: "Hari 22–28",
     color: "#10B981",
     bg: "#ECFDF5",
     border: "#6EE7B7",
@@ -65,6 +71,7 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Biru",
+    range: "Hari 29–35",
     color: "#3B82F6",
     bg: "#EFF6FF",
     border: "#93C5FD",
@@ -72,6 +79,7 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Nila",
+    range: "Hari 36–42",
     color: "#4F46E5",
     bg: "#EEF2FF",
     border: "#A5B4FC",
@@ -79,12 +87,22 @@ const MEJIKUHIBINIU_LEVELS = [
   },
   {
     name: "Ungu",
+    range: "Hari 43+",
     color: "#9333EA",
     bg: "#FAF5FF",
     border: "#D8B4FE",
     text: "#6B21A8",
   },
 ];
+
+const getVipFireTierByStreak = (streak) => {
+  if (!streak || streak <= 0) return null;
+  const tierIndex = Math.min(
+    Math.floor((streak - 1) / DAYS_PER_FIRE_COLOR),
+    MEJIKUHIBINIU_LEVELS.length - 1,
+  );
+  return MEJIKUHIBINIU_LEVELS[tierIndex];
+};
 
 const createEmptyScheduleMap = () => ({
   Senin: [],
@@ -133,7 +151,7 @@ function parseLocalDateStr(dateStr) {
   return new Date(y, m - 1, d);
 }
 
-// Selisih hari kalender antara slotDateStr dan todayStr (0 = hari ini, 1 = 1 hari lalu, dst.)
+// Selisih hari kalender antara earlierDateStr dan laterDateStr (0 = hari ini, 1 = 1 hari lalu, dst.)
 function getCalendarDaysDiff(earlierDateStr, laterDateStr) {
   const earlier = parseLocalDateStr(earlierDateStr);
   const later = parseLocalDateStr(laterDateStr);
@@ -185,56 +203,47 @@ function deriveWeekStreakFromDates(workoutDates, refDate = new Date()) {
   return result;
 }
 
-// Menghitung jumlah hari aktif penuh (Senin-Sabtu, tidak termasuk Minggu) di antara 2 tanggal
-function countMissedActiveDaysBetween(earlierDate, laterDate) {
-  let missed = 0;
-  const cursor = new Date(
-    earlierDate.getFullYear(),
-    earlierDate.getMonth(),
-    earlierDate.getDate() + 1,
-  );
-  const end = new Date(
-    laterDate.getFullYear(),
-    laterDate.getMonth(),
-    laterDate.getDate(),
-  );
-
-  while (cursor < end) {
-    if (cursor.getDay() !== 0) {
-      missed++;
-    }
-    cursor.setDate(cursor.getDate() + 1);
-  }
-  return missed;
+// Menghitung jumlah hari penuh berturut-turut tanpa latihan di antara 2 tanggal
+function countMissedCalendarDaysBetween(earlierDateStr, laterDateStr) {
+  const diff = getCalendarDaysDiff(earlierDateStr, laterDateStr);
+  return Math.max(0, diff - 1);
 }
 
-// Hitung skor api beruntun; hanya reset ke 0 jika tidak latihan >= 3 hari aktif berturut-turut
-function calculateFireStreak(workoutDates, todayDate = new Date()) {
+// Hitung skor api beruntun; reset ke 0 jika tidak latihan >= 3 hari penuh berturut-turut
+function calculateFireStreak(
+  workoutDates,
+  todayDate = new Date(),
+  streakFloorDate = null,
+) {
   if (!Array.isArray(workoutDates) || workoutDates.length === 0) return 0;
 
   const todayStr = toLocalDateStr(todayDate);
+  const normFloor = normalizeToLocalDateStr(streakFloorDate);
   const uniqueSorted = Array.from(
     new Set(
       workoutDates
         .map(normalizeToLocalDateStr)
-        .filter((d) => d && d <= todayStr),
+        .filter((d) => d && d <= todayStr && (!normFloor || d >= normFloor)),
     ),
   ).sort();
 
   if (uniqueSorted.length === 0) return 0;
 
-  const latestDate = parseLocalDateStr(uniqueSorted[uniqueSorted.length - 1]);
-  const missedSinceLast = countMissedActiveDaysBetween(latestDate, todayDate);
-  if (missedSinceLast >= 3) {
+  const latestDateStr = uniqueSorted[uniqueSorted.length - 1];
+  const missedSinceLast = countMissedCalendarDaysBetween(
+    latestDateStr,
+    todayStr,
+  );
+  if (missedSinceLast >= MAX_ALLOWED_MISSED_DAYS) {
     return 0;
   }
 
   let streak = 1;
   for (let i = uniqueSorted.length - 1; i > 0; i--) {
-    const curr = parseLocalDateStr(uniqueSorted[i]);
-    const prev = parseLocalDateStr(uniqueSorted[i - 1]);
-    const gap = countMissedActiveDaysBetween(prev, curr);
-    if (gap < 3) {
+    const currStr = uniqueSorted[i];
+    const prevStr = uniqueSorted[i - 1];
+    const gap = countMissedCalendarDaysBetween(prevStr, currStr);
+    if (gap < MAX_ALLOWED_MISSED_DAYS) {
       streak++;
     } else {
       break;
@@ -242,6 +251,17 @@ function calculateFireStreak(workoutDates, todayDate = new Date()) {
   }
 
   return streak;
+}
+
+function formatAnnouncementDate(rawDate) {
+  if (!rawDate) return "";
+  const parsed = new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return parsed.toLocaleDateString("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
 export default function Home({
@@ -256,6 +276,7 @@ export default function Home({
   workoutSchedules = EMPTY_SCHEDULES,
 }) {
   // ==================== WAKTU & UCAPAN SALAM ====================
+  const [dateTick, setDateTick] = useState(() => toLocalDateStr(new Date()));
   const daysMap = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
   const fullDaysMap = [
     "Minggu",
@@ -266,36 +287,69 @@ export default function Home({
     "Jumat",
     "Sabtu",
   ];
-  const todayDateObj = new Date();
+  const todayDateObj = useMemo(() => new Date(), [dateTick]);
   const todayIndex = todayDateObj.getDay();
   const todayKey = daysMap[todayIndex];
   const todayFullName = fullDaysMap[todayIndex];
   const isWorkoutDayOfWeek = STREAK_DAYS.includes(todayKey);
 
   const getGreeting = () => {
-    const hour = todayDateObj.getHours();
+    const hour = new Date().getHours();
     if (hour < 11) return "Selamat Pagi";
     if (hour < 15) return "Selamat Siang";
     if (hour < 18) return "Selamat Sore";
     return "Selamat Malam";
   };
 
-  // ==================== 1. STATE HIDRASI, STREAK & VIP API MEJIKUHIBINIU ====================
+  // ==================== 1. STATE HIDRASI, STREAK & PENGUMUMAN ====================
   const [resolvedUserId, setResolvedUserId] = useState(userId || "");
   const [waterIntake, setWaterIntake] = useState(0);
   const [targetWater, setTargetWater] = useState(2500);
   const [workoutDates, setWorkoutDates] = useState([]);
+  const [streakFloorDate, setStreakFloorDate] = useState(null);
 
   const [inputWaterMl, setInputWaterMl] = useState(250);
   const [showWaterModal, setShowWaterModal] = useState(false);
   const [tempWaterTarget, setTempWaterTarget] = useState(2500);
   const [streakCount, setStreakCount] = useState(0);
 
-  // Konsistensi pembelian member VIP untuk warna api Mejikuhibiniu
-  const [vipConsistencyCount, setVipConsistencyCount] = useState(0);
-
   // Jadwal latihan yang tersinkron dengan halaman Training.jsx
   const [scheduleByDay, setScheduleByDay] = useState(createEmptyScheduleMap);
+
+  // State Pengumuman dari Admin
+  const [announcements, setAnnouncements] = useState([]);
+  const [activeAnnouncementIdx, setActiveAnnouncementIdx] = useState(0);
+  const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState([]);
+  const [expandedAnnouncementId, setExpandedAnnouncementId] = useState(null);
+  const [highlightHydration, setHighlightHydration] = useState(false);
+
+  useEffect(() => {
+    const handleScrollToTarget = () => {
+      const targetId = sessionStorage.getItem("gym_scroll_target");
+      if (!targetId) return;
+      sessionStorage.removeItem("gym_scroll_target");
+
+      setTimeout(() => {
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          if (targetId === "home-hydration-section") {
+            setHighlightHydration(true);
+            setTimeout(() => setHighlightHydration(false), 1800);
+          }
+        }
+      }, 120);
+    };
+
+    handleScrollToTarget();
+    window.addEventListener("gym_scroll_target_updated", handleScrollToTarget);
+    return () => {
+      window.removeEventListener(
+        "gym_scroll_target_updated",
+        handleScrollToTarget,
+      );
+    };
+  }, []);
 
   const parsedInputMl = Math.max(0, parseInt(inputWaterMl, 10) || 0);
   const isCloudHydratedRef = useRef(false);
@@ -304,11 +358,22 @@ export default function Home({
   const waterSyncTimerRef = useRef(null);
   const manualUncheckedDatesRef = useRef(new Set());
   const prevTodayCompletedPropRef = useRef(Boolean(todayWorkout?.completed));
+  const workoutDatesRef = useRef([]);
+  const streakFloorDateRef = useRef(null);
+  const fetchVersionRef = useRef(0);
+
+  useEffect(() => {
+    workoutDatesRef.current = workoutDates;
+  }, [workoutDates]);
+
+  useEffect(() => {
+    streakFloorDateRef.current = streakFloorDate;
+  }, [streakFloorDate]);
 
   // Status centang Sen–Sab selalu diturunkan dari tanggal kalender minggu berjalan (otomatis reset tiap Senin)
   const weekStreak = useMemo(
-    () => deriveWeekStreakFromDates(workoutDates, new Date()),
-    [workoutDates],
+    () => deriveWeekStreakFromDates(workoutDates, todayDateObj),
+    [workoutDates, todayDateObj],
   );
 
   // Pastikan userId Supabase terdeteksi baik dari prop maupun auth session
@@ -357,6 +422,129 @@ export default function Home({
     [resolvedUserId, userId, accountKey, effectiveKey],
   );
 
+  // Sinkronkan cache manualUncheckedDatesRef & streakFloorDate dengan localStorage per akun
+  useEffect(() => {
+    const savedUnchecked = safeParseJson(
+      localStorage.getItem(`gym_manual_unchecked_${effectiveKey}`),
+      [],
+    );
+    manualUncheckedDatesRef.current = new Set(
+      Array.isArray(savedUnchecked)
+        ? savedUnchecked.map(normalizeToLocalDateStr).filter(Boolean)
+        : [],
+    );
+
+    const savedFloor = normalizeToLocalDateStr(
+      localStorage.getItem(`gym_streak_floor_${effectiveKey}`),
+    );
+    streakFloorDateRef.current = savedFloor;
+    setStreakFloorDate(savedFloor);
+  }, [effectiveKey]);
+
+  const persistManualUncheckedCache = useCallback(
+    (uidOverride = resolvedUserId) => {
+      const list = Array.from(manualUncheckedDatesRef.current);
+      getStorageKeyVariants(uidOverride).forEach((k) => {
+        localStorage.setItem(`gym_manual_unchecked_${k}`, JSON.stringify(list));
+      });
+    },
+    [getStorageKeyVariants, resolvedUserId],
+  );
+
+  const updateStreakFloorDate = useCallback(
+    (nextFloorDate, uidOverride = resolvedUserId) => {
+      const normalized = normalizeToLocalDateStr(nextFloorDate);
+      streakFloorDateRef.current = normalized;
+      setStreakFloorDate(normalized);
+      getStorageKeyVariants(uidOverride).forEach((k) => {
+        if (normalized) {
+          localStorage.setItem(`gym_streak_floor_${k}`, normalized);
+        } else {
+          localStorage.removeItem(`gym_streak_floor_${k}`);
+        }
+      });
+    },
+    [getStorageKeyVariants, resolvedUserId],
+  );
+
+  // ==================== MUAT PENGUMUMAN ADMIN (REAL-TIME) ====================
+  const fetchAnnouncements = useCallback(async () => {
+    try {
+      const nowIso = new Date().toISOString();
+      let { data, error } = await supabase
+        .from("gym_announcements")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(10);
+
+      // Fallback jika nama tabel di database adalah `announcements`
+      if (error) {
+        const fallbackRes = await supabase
+          .from("announcements")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(10);
+        data = fallbackRes.data;
+        error = fallbackRes.error;
+      }
+
+      if (error || !Array.isArray(data)) return;
+
+      const activeList = data.filter((item) => {
+        if (item.is_active === false || item.status === "inactive")
+          return false;
+        const expiryField =
+          item.expires_at || item.expired_at || item.valid_until || null;
+        if (expiryField && new Date(expiryField).toISOString() < nowIso) {
+          return false;
+        }
+        return Boolean(
+          item.title || item.judul || item.content || item.message || item.isi,
+        );
+      });
+
+      setAnnouncements(activeList);
+      setActiveAnnouncementIdx(0);
+    } catch (err) {
+      console.error("Gagal memuat pengumuman:", err);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAnnouncements();
+
+    const channel = supabase
+      .channel("home-gym-announcements")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_announcements" },
+        () => {
+          fetchAnnouncements();
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "announcements" },
+        () => {
+          fetchAnnouncements();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [fetchAnnouncements]);
+
+  const visibleAnnouncements = useMemo(
+    () =>
+      announcements.filter(
+        (item, idx) =>
+          !dismissedAnnouncementIds.includes(item.id ?? `ann_${idx}`),
+      ),
+    [announcements, dismissedAnnouncementIds],
+  );
+
   const writeStreakLocalCache = useCallback(
     (
       cleanDates,
@@ -383,14 +571,20 @@ export default function Home({
     [getStorageKeyVariants, resolvedUserId],
   );
 
-  // Helper simpan perubahan Home langsung ke tabel Supabase `user_home_states` & beri sinyal sinkronisasi setelah selesai
+  // Helper simpan perubahan Home langsung ke tabel Supabase `user_home_states`
   const persistHomeToSupabase = useCallback(
     async (overrides = {}, uidOverride = resolvedUserId) => {
       const activeUid = uidOverride || resolvedUserId;
       if (!activeUid) {
         if (!overrides.skipSyncEvent) {
-          window.dispatchEvent(new Event("gym_home_local_change"));
-          window.dispatchEvent(new Event("gym_home_sync"));
+          window.dispatchEvent(
+            new CustomEvent("gym_home_local_change", {
+              detail: { source: "home" },
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("gym_home_sync", { detail: { source: "home" } }),
+          );
         }
         return;
       }
@@ -410,7 +604,7 @@ export default function Home({
       const rawDates =
         overrides.workout_dates !== undefined
           ? overrides.workout_dates
-          : workoutDates;
+          : workoutDatesRef.current;
       const cleanDates = Array.from(
         new Set(
           (Array.isArray(rawDates) ? rawDates : [])
@@ -426,10 +620,17 @@ export default function Home({
           : scheduleByDay;
       const nextVip =
         overrides.is_vip !== undefined ? overrides.is_vip : Boolean(isVip);
+      const computedFire = calculateFireStreak(
+        cleanDates,
+        now,
+        streakFloorDateRef.current,
+      );
       const nextVipStreak =
         overrides.vip_streak !== undefined
           ? overrides.vip_streak
-          : vipConsistencyCount;
+          : nextVip
+            ? Math.ceil(computedFire / DAYS_PER_FIRE_COLOR)
+            : 0;
 
       const { error } = await supabase.from("user_home_states").upsert(
         {
@@ -455,19 +656,17 @@ export default function Home({
       }
 
       if (!overrides.skipSyncEvent) {
-        window.dispatchEvent(new Event("gym_home_local_change"));
-        window.dispatchEvent(new Event("gym_home_sync"));
+        window.dispatchEvent(
+          new CustomEvent("gym_home_local_change", {
+            detail: { source: "home" },
+          }),
+        );
+        window.dispatchEvent(
+          new CustomEvent("gym_home_sync", { detail: { source: "home" } }),
+        );
       }
     },
-    [
-      resolvedUserId,
-      waterIntake,
-      targetWater,
-      workoutDates,
-      scheduleByDay,
-      isVip,
-      vipConsistencyCount,
-    ],
+    [resolvedUserId, waterIntake, targetWater, scheduleByDay, isVip],
   );
 
   // Muat riwayat tanggal latihan dari localStorage cache akun aktif (terkunci per YYYY-MM-DD)
@@ -505,6 +704,7 @@ export default function Home({
 
     const derivedStreak = deriveWeekStreakFromDates(uniqueDates, now);
     writeStreakLocalCache(uniqueDates, derivedStreak, currentWeekId);
+    workoutDatesRef.current = uniqueDates;
     setWorkoutDates(uniqueDates);
   }, [effectiveKey, writeStreakLocalCache]);
 
@@ -563,14 +763,24 @@ export default function Home({
     setScheduleByDay(map);
   }, [effectiveKey, workoutSchedules]);
 
-  const loadHydrationAndVipFromStorage = useCallback(() => {
+  const loadHydrationFromStorage = useCallback(() => {
+    const todayStr = toLocalDateStr(new Date());
     if (!isUpdatingWaterRef.current) {
-      const savedWater = Number(
-        localStorage.getItem(`gym_water_intake_${effectiveKey}`),
+      const savedWaterDate = localStorage.getItem(
+        `gym_water_date_${effectiveKey}`,
       );
-      setWaterIntake(
-        Number.isFinite(savedWater) && savedWater >= 0 ? savedWater : 0,
-      );
+      if (savedWaterDate && savedWaterDate !== todayStr) {
+        setWaterIntake(0);
+        localStorage.setItem(`gym_water_intake_${effectiveKey}`, "0");
+        localStorage.setItem(`gym_water_date_${effectiveKey}`, todayStr);
+      } else {
+        const savedWater = Number(
+          localStorage.getItem(`gym_water_intake_${effectiveKey}`),
+        );
+        setWaterIntake(
+          Number.isFinite(savedWater) && savedWater >= 0 ? savedWater : 0,
+        );
+      }
     }
 
     const savedTarget = Number(
@@ -579,38 +789,15 @@ export default function Home({
     setTargetWater(
       Number.isFinite(savedTarget) && savedTarget > 0 ? savedTarget : 2500,
     );
-
-    const savedVipCount = Number(
-      localStorage.getItem(`gym_vip_streak_${effectiveKey}`) || 0,
-    );
-    const prevVipStatus =
-      localStorage.getItem(`gym_vip_prev_status_${effectiveKey}`) === "true";
-
-    let nextVipCount = savedVipCount;
-    if (isVip && !prevVipStatus) {
-      nextVipCount = savedVipCount + 1;
-      localStorage.setItem(
-        `gym_vip_streak_${effectiveKey}`,
-        nextVipCount.toString(),
-      );
-    } else if (isVip && savedVipCount === 0) {
-      nextVipCount = 1;
-      localStorage.setItem(`gym_vip_streak_${effectiveKey}`, "1");
-    }
-    localStorage.setItem(
-      `gym_vip_prev_status_${effectiveKey}`,
-      isVip ? "true" : "false",
-    );
-    setVipConsistencyCount(nextVipCount);
-  }, [effectiveKey, isVip]);
+  }, [effectiveKey]);
 
   // 1. Muat cache lokal awal terlebih dahulu
   useEffect(() => {
-    loadHydrationAndVipFromStorage();
+    loadHydrationFromStorage();
     loadStreakFromStorage();
     loadScheduleFromStorage();
   }, [
-    loadHydrationAndVipFromStorage,
+    loadHydrationFromStorage,
     loadStreakFromStorage,
     loadScheduleFromStorage,
   ]);
@@ -624,6 +811,7 @@ export default function Home({
       return;
     }
 
+    const requestVersion = ++fetchVersionRef.current;
     const now = new Date();
     const todayStr = toLocalDateStr(now);
     const currentWeekId = getMondayWeekId(now);
@@ -642,7 +830,13 @@ export default function Home({
         .limit(180),
     ]);
 
-    if (isTogglingStreakRef.current) return;
+    // Abaikan hasil jika user sudah mengklik tombol hari saat fetch ini sedang berjalan
+    if (
+      isTogglingStreakRef.current ||
+      requestVersion !== fetchVersionRef.current
+    ) {
+      return;
+    }
 
     const data = homeRes.data;
     if (homeRes.error) {
@@ -657,20 +851,23 @@ export default function Home({
       localStorage.getItem(`gym_user_schedule_${effectiveKey}`),
       createEmptyScheduleMap(),
     );
-    let resolvedVipStreak =
-      Number(localStorage.getItem(`gym_vip_streak_${effectiveKey}`)) || 0;
 
     if (data) {
+      const updatedDateStr = normalizeToLocalDateStr(data.updated_at);
       if (
         typeof data.water_intake === "number" &&
         !isUpdatingWaterRef.current
       ) {
-        resolvedWater = Math.max(0, data.water_intake);
+        resolvedWater =
+          updatedDateStr && updatedDateStr !== todayStr
+            ? 0
+            : Math.max(0, data.water_intake);
         setWaterIntake(resolvedWater);
         localStorage.setItem(
           `gym_water_intake_${effectiveKey}`,
           String(resolvedWater),
         );
+        localStorage.setItem(`gym_water_date_${effectiveKey}`, todayStr);
       }
 
       if (typeof data.target_water === "number") {
@@ -694,15 +891,6 @@ export default function Home({
         localStorage.setItem(
           `gym_user_schedule_${effectiveKey}`,
           JSON.stringify(normalizedSchedule),
-        );
-      }
-
-      if (typeof data.vip_streak === "number") {
-        resolvedVipStreak = Math.max(0, data.vip_streak);
-        setVipConsistencyCount(resolvedVipStreak);
-        localStorage.setItem(
-          `gym_vip_streak_${effectiveKey}`,
-          String(resolvedVipStreak),
         );
       }
     }
@@ -767,9 +955,17 @@ export default function Home({
       }
     });
 
+    if (
+      isTogglingStreakRef.current ||
+      requestVersion !== fetchVersionRef.current
+    ) {
+      return;
+    }
+
     const mergedDates = Array.from(mergedDateSet).sort();
     const derivedStreak = deriveWeekStreakFromDates(mergedDates, now);
 
+    workoutDatesRef.current = mergedDates;
     setWorkoutDates(mergedDates);
     writeStreakLocalCache(mergedDates, derivedStreak, currentWeekId);
 
@@ -781,6 +977,11 @@ export default function Home({
       mergedDates.length !== prevCloudCount ||
       data?.week_streak_id !== currentWeekId
     ) {
+      const fireDays = calculateFireStreak(
+        mergedDates,
+        now,
+        streakFloorDateRef.current,
+      );
       await supabase.from("user_home_states").upsert(
         {
           user_id: resolvedUserId,
@@ -791,7 +992,7 @@ export default function Home({
           workout_dates: mergedDates,
           user_schedule: resolvedSchedule,
           is_vip: Boolean(isVip),
-          vip_streak: resolvedVipStreak,
+          vip_streak: isVip ? Math.ceil(fireDays / DAYS_PER_FIRE_COLOR) : 0,
           updated_at: new Date().toISOString(),
         },
         { onConflict: "user_id" },
@@ -805,20 +1006,25 @@ export default function Home({
     fetchCloudHomeState();
   }, [fetchCloudHomeState]);
 
-  // Dengarkan sinkronisasi dari App.jsx (`gym_home_sync`), halaman Latihan (`gym_workout_completed`), tab lain, & pergantian hari
+  // Dengarkan sinkronisasi dari halaman lain (`Training`, `Attendance`, dll.) & pergantian hari
   useEffect(() => {
-    const handleFullSync = () => {
-      if (isTogglingStreakRef.current) return;
-      loadHydrationAndVipFromStorage();
+    const handleFullSync = (event) => {
+      if (event?.detail?.source === "home" || isTogglingStreakRef.current) {
+        return;
+      }
+      loadHydrationFromStorage();
       loadScheduleFromStorage();
       loadStreakFromStorage();
       fetchCloudHomeState();
     };
-    const handleWorkoutCompletedExternal = () => {
-      if (isTogglingStreakRef.current) return;
+    const handleWorkoutCompletedExternal = (event) => {
+      if (event?.detail?.source === "home" || isTogglingStreakRef.current) {
+        return;
+      }
       const todayStr = toLocalDateStr(new Date());
       manualUncheckedDatesRef.current.delete(todayStr);
-      handleFullSync();
+      persistManualUncheckedCache();
+      handleFullSync(event);
     };
 
     window.addEventListener("storage", handleFullSync);
@@ -829,6 +1035,8 @@ export default function Home({
     );
     window.addEventListener("focus", handleFullSync);
     const midnightWatcher = setInterval(() => {
+      const latestDateStr = toLocalDateStr(new Date());
+      setDateTick((prev) => (prev !== latestDateStr ? latestDateStr : prev));
       loadStreakFromStorage();
       fetchCloudHomeState();
     }, 60000);
@@ -844,19 +1052,22 @@ export default function Home({
       clearInterval(midnightWatcher);
     };
   }, [
-    loadHydrationAndVipFromStorage,
+    loadHydrationFromStorage,
     loadScheduleFromStorage,
     loadStreakFromStorage,
     fetchCloudHomeState,
+    persistManualUncheckedCache,
   ]);
 
   const syncWaterValue = useCallback(
     (nextValue) => {
       isUpdatingWaterRef.current = true;
       setWaterIntake(nextValue);
+      const todayStr = toLocalDateStr(new Date());
 
       getStorageKeyVariants().forEach((k) => {
         localStorage.setItem(`gym_water_intake_${k}`, String(nextValue));
+        localStorage.setItem(`gym_water_date_${k}`, todayStr);
       });
 
       if (waterSyncTimerRef.current) {
@@ -869,7 +1080,11 @@ export default function Home({
             water_intake: nextValue,
             skipSyncEvent: true,
           });
-          window.dispatchEvent(new Event("gym_home_local_change"));
+          window.dispatchEvent(
+            new CustomEvent("gym_home_local_change", {
+              detail: { source: "home" },
+            }),
+          );
         } finally {
           setTimeout(() => {
             isUpdatingWaterRef.current = false;
@@ -916,6 +1131,7 @@ export default function Home({
       const todayStr = toLocalDateStr(now);
       const currentWeekId = getMondayWeekId(now);
       manualUncheckedDatesRef.current.delete(todayStr);
+      persistManualUncheckedCache();
 
       setWorkoutDates((prevDates) => {
         if (prevDates.includes(todayStr)) return prevDates;
@@ -924,6 +1140,7 @@ export default function Home({
         ).sort();
         const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
 
+        workoutDatesRef.current = updatedDates;
         writeStreakLocalCache(updatedDates, updatedWeekStreak, currentWeekId);
         persistHomeToSupabase({
           week_streak: updatedWeekStreak,
@@ -938,20 +1155,26 @@ export default function Home({
     isWorkoutDayOfWeek,
     writeStreakLocalCache,
     persistHomeToSupabase,
+    persistManualUncheckedCache,
   ]);
 
-  // Hitung skor api beruntun (hanya reset jika tidak latihan 3 hari aktif berturut-turut)
+  // Hitung skor api beruntun (otomatis reset ke 0 jika tidak latihan >= 3 hari berturut-turut)
   useEffect(() => {
-    const activeFireCount = calculateFireStreak(workoutDates, new Date());
+    const activeFireCount = calculateFireStreak(
+      workoutDates,
+      new Date(),
+      streakFloorDate,
+    );
     setStreakCount(activeFireCount);
-  }, [workoutDates]);
+    if (activeFireCount === 0 && streakFloorDate) {
+      updateStreakFloorDate(null);
+    }
+  }, [workoutDates, dateTick, streakFloorDate, updateStreakFloorDate]);
 
-  // Simpan langsung ke localStorage + Supabase saat Member VIP mengklik kotak hari Senin - Sabtu
-  // Dimatikan untuk akun gratis/baru; aktif kembali setelah membership aktif dengan kompensasi maksimal 1 hari sebelum
+  // Simpan langsung ke state, localStorage, & Supabase dalam 1x klik untuk Hari Ini dan 1 hari kemarin
   const toggleDayStreak = async (dayKey) => {
     if (!isVip) return;
     if (!STREAK_DAYS.includes(dayKey)) return;
-    if (isTogglingStreakRef.current) return;
 
     const now = new Date();
     const todayStr = toLocalDateStr(now);
@@ -962,34 +1185,59 @@ export default function Home({
     // Tolak hari masa depan (< 0) maupun hari yang sudah terlewat lebih dari 1 hari (> 1)
     if (diffDays < 0 || diffDays > MAX_MISSED_EDITABLE_DAYS) return;
 
+    // Batalkan semua fetch cloud yang sedang berjalan agar tidak menimpa klik ini
+    fetchVersionRef.current += 1;
     isTogglingStreakRef.current = true;
+
+    // 1. UPDATE OPTIMISTIS SEKETIKA (0ms) MENGGUNAKAN REF TERBARU
+    const currentDates = workoutDatesRef.current;
+    const prevStreakBeforeClick = calculateFireStreak(
+      currentDates,
+      now,
+      streakFloorDateRef.current,
+    );
+    const currentWeekStatus = deriveWeekStreakFromDates(currentDates, now);
+    const willBeCompleted = !currentWeekStatus[dayKey];
+
+    // Jika api sudah padam (0) sebelum klik dan user mencentang kemarin, mulai hitungan baru dari tanggal tersebut (1),
+    // tidak menyambung riwayat lama sebelum jeda 3 hari
+    if (willBeCompleted && prevStreakBeforeClick === 0) {
+      updateStreakFloorDate(targetDateStr);
+    }
+
+    if (willBeCompleted) {
+      manualUncheckedDatesRef.current.delete(targetDateStr);
+    } else {
+      manualUncheckedDatesRef.current.add(targetDateStr);
+    }
+    persistManualUncheckedCache();
+
+    const updatedDates = willBeCompleted
+      ? Array.from(new Set([...currentDates, targetDateStr])).sort()
+      : currentDates.filter((d) => d !== targetDateStr);
+    const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
+
+    workoutDatesRef.current = updatedDates;
+    setWorkoutDates(updatedDates);
+    writeStreakLocalCache(updatedDates, updatedWeekStreak, currentWeekId);
+
+    // 2. SINKRONKAN KE SUPABASE DI LATAR BELAKANG TANPA MENGHAMBAT UI
     try {
       let activeUid = resolvedUserId;
       if (!activeUid) {
         const { data } = await supabase.auth.getUser();
         activeUid = data?.user?.id || "";
-        if (activeUid) setResolvedUserId(activeUid);
+        if (activeUid) {
+          setResolvedUserId(activeUid);
+          writeStreakLocalCache(
+            updatedDates,
+            updatedWeekStreak,
+            currentWeekId,
+            activeUid,
+          );
+          persistManualUncheckedCache(activeUid);
+        }
       }
-
-      const willBeCompleted = !weekStreak[dayKey];
-      if (willBeCompleted) {
-        manualUncheckedDatesRef.current.delete(targetDateStr);
-      } else {
-        manualUncheckedDatesRef.current.add(targetDateStr);
-      }
-
-      const updatedDates = willBeCompleted
-        ? Array.from(new Set([...workoutDates, targetDateStr])).sort()
-        : workoutDates.filter((d) => d !== targetDateStr);
-      const updatedWeekStreak = deriveWeekStreakFromDates(updatedDates, now);
-
-      setWorkoutDates(updatedDates);
-      writeStreakLocalCache(
-        updatedDates,
-        updatedWeekStreak,
-        currentWeekId,
-        activeUid,
-      );
 
       await persistHomeToSupabase(
         {
@@ -1100,25 +1348,28 @@ export default function Home({
         }
       }
 
-      window.dispatchEvent(new Event("gym_home_local_change"));
-      window.dispatchEvent(new Event("gym_workout_completed"));
-      window.dispatchEvent(new Event("gym_home_sync"));
+      window.dispatchEvent(
+        new CustomEvent("gym_home_local_change", {
+          detail: { source: "home" },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("gym_workout_completed", {
+          detail: { source: "home" },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("gym_home_sync", { detail: { source: "home" } }),
+      );
     } finally {
-      // Beri jeda singkat agar listener sync yang dipicu diri sendiri tidak menimpa state
-      setTimeout(() => {
-        isTogglingStreakRef.current = false;
-      }, 300);
+      isTogglingStreakRef.current = false;
     }
   };
 
-  // Warna api: menyala jika streakCount > 0 (Mejikuhibiniu untuk VIP, hijau emerald untuk non-VIP)
+  // Warna api: menyala jika streakCount > 0 (Mejikuhibiniu berubah tiap 7 hari untuk VIP, hijau emerald untuk non-VIP)
   const isFireLit = streakCount > 0;
   const activeFireTier =
-    isFireLit && vipConsistencyCount > 0
-      ? MEJIKUHIBINIU_LEVELS[
-          Math.min(vipConsistencyCount - 1, MEJIKUHIBINIU_LEVELS.length - 1)
-        ]
-      : null;
+    isFireLit && isVip ? getVipFireTierByStreak(streakCount) : null;
 
   // ==================== 2. DATA NUTRISI GLOBAL (KOSONG JIKA BELUM DIISI USER) ====================
   const targetCalories = Number(nutritionData?.targetCalories) || 0;
@@ -1201,6 +1452,13 @@ export default function Home({
 
   const todayDateStr = toLocalDateStr(todayDateObj);
 
+  // Pengumuman aktif saat ini
+  const safeAnnIndex =
+    visibleAnnouncements.length > 0
+      ? Math.min(activeAnnouncementIdx, visibleAnnouncements.length - 1)
+      : 0;
+  const currentAnnouncement = visibleAnnouncements[safeAnnIndex] || null;
+
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
       {/* ==================== 1. HEADER UTAMA ==================== */}
@@ -1258,6 +1516,155 @@ export default function Home({
           </button>
         </div>
       </div>
+
+      {/* ==================== 1.5 BANNER PENGUMUMAN DARI ADMIN ==================== */}
+      {currentAnnouncement &&
+        (() => {
+          const annId = currentAnnouncement.id ?? `ann_${safeAnnIndex}`;
+          const annTitle =
+            currentAnnouncement.title ||
+            currentAnnouncement.judul ||
+            "Pengumuman Gym";
+          const annBody =
+            currentAnnouncement.content ||
+            currentAnnouncement.message ||
+            currentAnnouncement.isi ||
+            "";
+          const annType = String(
+            currentAnnouncement.type ||
+              currentAnnouncement.category ||
+              currentAnnouncement.priority ||
+              "INFO GYM",
+          ).toUpperCase();
+          const isUrgent =
+            annType.includes("PENTING") ||
+            annType.includes("DARURAT") ||
+            annType.includes("LIBUR") ||
+            currentAnnouncement.is_important === true;
+          const annDate = formatAnnouncementDate(
+            currentAnnouncement.created_at || currentAnnouncement.published_at,
+          );
+          const isExpanded = expandedAnnouncementId === annId;
+          const isLongText = annBody.length > 180;
+
+          return (
+            <div
+              className={`rounded-3xl p-5 sm:p-6 border shadow-xs transition-all ${
+                isUrgent
+                  ? "bg-amber-50/90 border-amber-300/80"
+                  : "bg-white border-emerald-200/80"
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="flex items-start space-x-3.5 min-w-0 flex-1">
+                  <div
+                    className={`w-10 h-10 rounded-2xl flex items-center justify-center text-base shrink-0 font-bold ${
+                      isUrgent
+                        ? "bg-amber-500 text-white"
+                        : "bg-[#E3F2ED] text-[#047857]"
+                    }`}
+                  >
+                    📢
+                  </div>
+
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex items-center flex-wrap gap-2">
+                      <span
+                        className={`text-[10px] font-black uppercase tracking-widest px-2.5 py-0.5 rounded-full ${
+                          isUrgent
+                            ? "bg-amber-500/20 text-amber-900 border border-amber-400/50"
+                            : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                        }`}
+                      >
+                        {annType}
+                      </span>
+                      {annDate && (
+                        <span className="text-[11px] text-stone-400 font-medium">
+                          {annDate}
+                        </span>
+                      )}
+                      {visibleAnnouncements.length > 1 && (
+                        <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded-full">
+                          {safeAnnIndex + 1} / {visibleAnnouncements.length}
+                        </span>
+                      )}
+                    </div>
+
+                    <h3 className="text-base sm:text-lg font-serif font-bold text-stone-900 leading-snug">
+                      {annTitle}
+                    </h3>
+
+                    {annBody && (
+                      <p className="text-xs text-stone-600 leading-relaxed whitespace-pre-line">
+                        {isLongText && !isExpanded
+                          ? `${annBody.slice(0, 180)}...`
+                          : annBody}
+                      </p>
+                    )}
+
+                    {isLongText && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedAnnouncementId(isExpanded ? null : annId)
+                        }
+                        className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer pt-0.5"
+                      >
+                        {isExpanded ? "Sembunyikan" : "Baca selengkapnya"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center space-x-2 self-end sm:self-start shrink-0">
+                  {visibleAnnouncements.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveAnnouncementIdx((prev) =>
+                            prev === 0
+                              ? visibleAnnouncements.length - 1
+                              : prev - 1,
+                          )
+                        }
+                        title="Pengumuman sebelumnya"
+                        className="w-8 h-8 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        ‹
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveAnnouncementIdx((prev) =>
+                            prev === visibleAnnouncements.length - 1
+                              ? 0
+                              : prev + 1,
+                          )
+                        }
+                        title="Pengumuman berikutnya"
+                        className="w-8 h-8 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        ›
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDismissedAnnouncementIds((prev) => [...prev, annId])
+                    }
+                    title="Tutup pengumuman"
+                    className="w-8 h-8 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-500 hover:text-stone-800 text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* ==================== 2. GRID UTAMA ATAS ==================== */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1435,7 +1842,14 @@ export default function Home({
       {/* ==================== 3. BARIS TENGAH (HIDRASI & JADWAL LATIHAN HARI INI) ==================== */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {/* HIDRASI AIR MINUM */}
-        <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs flex flex-col justify-between space-y-4">
+        <div
+          id="home-hydration-section"
+          className={`bg-white rounded-3xl p-6 border shadow-xs flex flex-col justify-between space-y-4 scroll-mt-24 transition-all duration-500 ${
+            highlightHydration
+              ? "border-cyan-500 ring-4 ring-cyan-500/20"
+              : "border-stone-200/80"
+          }`}
+        >
           <div className="flex items-center justify-between">
             <div>
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
@@ -1607,18 +2021,18 @@ export default function Home({
               </h3>
               <p className="text-xs text-stone-600 mt-1">
                 {streakCount > 0
-                  ? "Pertahankan ritmemu! Api hanya padam jika tidak latihan 3 hari berturut-turut."
+                  ? "Pertahankan ritmemu! Api otomatis padam jika tidak latihan 3 hari berturut-turut."
                   : "Mulai hari ini dan bangun ritmemu dari Senin sampai Sabtu."}
               </p>
             </div>
 
-            {/* BADGE API BERUNTUN (MEJIKUHIBINIU UNTUK VIP) */}
+            {/* BADGE API BERUNTUN (MEJIKUHIBINIU BERUBAH TIAP 7 HARI UNTUK VIP) */}
             <div
               title={
                 !isFireLit
                   ? "Api padam (0). Latihan hari ini untuk menyalakan kembali apimu!"
                   : activeFireTier
-                    ? `Api VIP ${activeFireTier.name} (${streakCount} hari beruntun)`
+                    ? `Api VIP ${activeFireTier.name} (${activeFireTier.range} · ganti warna tiap 7 hari)`
                     : `Api aktif (${streakCount} hari beruntun)`
               }
               style={{
@@ -1690,10 +2104,10 @@ export default function Home({
                   disabled={isDisabled}
                   onClick={() => toggleDayStreak(day)}
                   title={tooltipText}
-                  className={`flex flex-col items-center space-y-2 group ${
+                  className={`flex flex-col items-center space-y-2 group rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 select-none ${
                     isDisabled
                       ? "cursor-not-allowed opacity-70"
-                      : "cursor-pointer"
+                      : "cursor-pointer active:scale-[0.98]"
                   }`}
                 >
                   <div
