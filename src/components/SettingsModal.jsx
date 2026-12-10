@@ -232,9 +232,9 @@ export default function SettingsModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-sm flex items-center justify-center p-4 font-sans">
-      <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-stone-200/80 text-stone-800">
+      <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl border border-stone-200/80 text-stone-800">
         {/* HEADER */}
-        <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between sticky top-0 bg-white z-10">
+        <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between shrink-0 bg-white">
           <div>
             <h3 className="text-base font-black text-stone-900">
               Pengaturan Akun
@@ -252,20 +252,24 @@ export default function SettingsModal({
           </button>
         </div>
 
-        {/* FORM KONTEN */}
-        <form onSubmit={handleSaveAll} className="p-6 space-y-5">
-          {statusMsg.text && (
-            <div
-              className={`px-3.5 py-2.5 rounded-2xl text-xs font-bold border ${
-                statusMsg.type === "error"
-                  ? "bg-red-50 border-red-200 text-red-700"
-                  : "bg-emerald-50 border-emerald-200 text-emerald-700"
-              }`}
-            >
-              {statusMsg.text}
-            </div>
-          )}
+        {statusMsg.text && (
+          <div
+            role={statusMsg.type === "error" ? "alert" : "status"}
+            className={`mx-6 mt-4 shrink-0 px-3.5 py-2.5 rounded-2xl text-xs font-bold border ${
+              statusMsg.type === "error"
+                ? "bg-red-50 border-red-200 text-red-700"
+                : "bg-emerald-50 border-emerald-200 text-emerald-700"
+            }`}
+          >
+            {statusMsg.text}
+          </div>
+        )}
 
+        {/* FORM KONTEN */}
+        <form
+          onSubmit={handleSaveAll}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-6 space-y-5"
+        >
           {/* FOTO PROFIL */}
           <div className="flex items-center space-x-4 bg-[#F9F8F3] p-3.5 rounded-2xl border border-stone-200/70">
             <div className="w-16 h-16 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-lg overflow-hidden border-2 border-white shadow-xs shrink-0">
@@ -482,7 +486,7 @@ export default function SettingsModal({
           </div>
 
           {/* FOOTER AKSI: LOGOUT & SIMPAN PERUBAHAN */}
-          <div className="pt-4 border-t border-stone-100 flex items-center justify-between gap-3">
+          <div className="sticky bottom-0 -mx-6 px-6 py-4 border-t border-stone-100 flex items-center justify-between gap-3 bg-white">
             <button
               type="button"
               onClick={() => {

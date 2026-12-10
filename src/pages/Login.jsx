@@ -146,6 +146,7 @@ export default function Login({
   onLoginSuccess,
   onGoToHome,
   initialRegister = false,
+  initialErrorMessage = "",
 }) {
   const [isRegister, setIsRegister] = useState(Boolean(initialRegister));
   const [fullName, setFullName] = useState("");
@@ -154,7 +155,7 @@ export default function Login({
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
+  const [errorMessage, setErrorMessage] = useState(initialErrorMessage);
 
   // State Modal Sukses
   const [successModal, setSuccessModal] = useState({
@@ -500,7 +501,7 @@ export default function Login({
       `}</style>
 
       {/* ==================== PANEL KIRI (BRANDING) ==================== */}
-      <div className="lg:w-1/2 w-full bg-[#0A0A0A] text-[#F9F8F3] p-8 lg:p-16 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-stone-800/80 relative overflow-hidden min-h-screen font-sans-clean">
+      <div className="hidden lg:flex lg:w-1/2 bg-[#0A0A0A] text-[#F9F8F3] p-8 lg:p-16 flex-col justify-between border-b lg:border-b-0 lg:border-r border-stone-800/80 relative overflow-hidden min-h-screen font-sans-clean">
         <div className="absolute -top-24 -left-24 w-96 h-96 bg-emerald-500/10 rounded-full blur-[120px] pointer-events-none"></div>
 
         {/* BAR ATAS PANEL KIRI: TOMBOL KEMBALI DI UJUNG KIRI SEJAJAR DENGAN DAFTAR SEKARANG */}
@@ -566,7 +567,7 @@ export default function Login({
       </div>
 
       {/* ==================== PANEL KANAN (FORM FORMULIR) ==================== */}
-      <div className="lg:w-1/2 w-full bg-[#EAE6DF] text-[#0A0A0A] p-6 sm:p-10 lg:p-12 flex flex-col justify-between min-h-screen relative overflow-hidden font-sans-clean">
+      <div className="w-full lg:w-1/2 bg-[#EAE6DF] text-[#0A0A0A] p-6 sm:p-10 lg:p-12 flex flex-col justify-between min-h-screen relative overflow-hidden font-sans-clean">
         <div className="absolute top-1/4 right-1/4 w-80 h-80 bg-emerald-400/30 rounded-full blur-[120px] pointer-events-none"></div>
         <div className="absolute bottom-1/4 left-1/4 w-96 h-96 bg-white/70 rounded-full blur-[100px] pointer-events-none"></div>
 

@@ -504,7 +504,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
       {/* ==================== 1. NAVBAR FIXED ==================== */}
       <nav
-        className={`w-full px-6 md:px-16 fixed top-0 left-0 right-0 z-50 transition-all duration-300 font-sans-clean border-b ${
+        className={`w-full px-4 sm:px-6 md:px-16 fixed top-0 left-0 right-0 z-50 transition-all duration-300 font-sans-clean border-b ${
           isScrolled
             ? "py-4 bg-[#0A0A0A]/95 backdrop-blur-lg border-stone-800 shadow-xl"
             : "py-6 bg-[#0A0A0A]/85 backdrop-blur-md border-stone-800/60"
@@ -514,10 +514,10 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           <a
             href="#beranda"
             onClick={(e) => handleSmoothNavigate(e, "#beranda")}
-            className="flex items-center space-x-3 cursor-pointer group active:scale-95 transition-transform outline-none focus:outline-none focus-visible:outline-none select-none"
+            className="flex shrink-0 items-center space-x-2 sm:space-x-3 cursor-pointer group active:scale-95 transition-transform outline-none focus:outline-none focus-visible:outline-none select-none"
           >
             <TransparentGymLogo className="w-10 h-10 object-contain group-hover:scale-105 transition-transform" />
-            <span className="text-2xl font-black tracking-widest text-[#F9F8F3] font-serif-luxury">
+            <span className="text-xl sm:text-2xl font-black tracking-widest text-[#F9F8F3] font-serif-luxury">
               GYM<span className="text-emerald-400">.</span>
             </span>
           </a>
@@ -604,16 +604,16 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
             </a>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
             <button
               onClick={handleGoToLogin}
-              className="text-xs font-bold uppercase tracking-wider text-stone-300 hover:text-white px-3 py-2 transition-all active:scale-95 cursor-pointer outline-none focus:outline-none"
+              className="text-xs font-bold uppercase tracking-wider text-stone-300 hover:text-white px-2 sm:px-3 py-2 transition-all active:scale-95 cursor-pointer outline-none focus:outline-none"
             >
               Masuk
             </button>
             <button
               onClick={handleGoToRegister}
-              className="bg-[#F9F8F3] hover:bg-emerald-400 hover:text-black text-[#0A0A0A] text-xs font-bold px-5 sm:px-6 py-2.5 rounded-full transition-all shadow-md hover:shadow-emerald-500/20 tracking-wider uppercase active:scale-95 cursor-pointer outline-none focus:outline-none"
+              className="bg-[#F9F8F3] hover:bg-emerald-400 hover:text-black text-[#0A0A0A] text-xs font-bold px-3 sm:px-5 md:px-6 py-2.5 rounded-full transition-all shadow-md hover:shadow-emerald-500/20 tracking-wider uppercase active:scale-95 cursor-pointer outline-none focus:outline-none"
             >
               Daftar VIP
             </button>
@@ -632,7 +632,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
         {/* Mobile Dropdown Navigation */}
         {mobileMenuOpen && (
-          <div className="lg:hidden pt-4 pb-2 mt-4 border-t border-stone-800/80 flex flex-col space-y-3 text-xs uppercase tracking-widest text-stone-300 font-semibold animate-hero-1">
+          <div className="absolute left-0 right-0 top-full z-[60] lg:hidden max-h-[calc(100vh-5rem)] overflow-y-auto overscroll-contain border-b border-stone-800 bg-[#0A0A0A] px-4 sm:px-6 py-4 shadow-xl flex flex-col space-y-3 text-xs uppercase tracking-widest text-stone-300 font-semibold animate-hero-1">
             <a
               href="#beranda"
               onClick={(e) => handleSmoothNavigate(e, "#beranda", true)}

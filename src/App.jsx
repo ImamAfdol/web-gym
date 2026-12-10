@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { supabase } from "./lib/supabaseClient";
+import {
+  setSessionExpiredHandler,
+  supabase,
+} from "./lib/supabaseClient";
 import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
 import Home from "./pages/Home";
@@ -279,6 +282,9 @@ export default function App() {
     if (hasRecoveryParamsInUrl()) {
       return "login";
     }
+    if (window.location.pathname === "/login") {
+      return "login";
+    }
     const savedView = sessionStorage.getItem("gym_current_view");
     return PUBLIC_VIEWS.includes(savedView) ? savedView : "landing";
   });
@@ -291,6 +297,8 @@ export default function App() {
 
   const [user, setUser] = useState({ id: "", email: "", fullName: "User" });
   const [loading, setLoading] = useState(true);
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState("");
+  const sessionExpiredHandledRef = useRef(false);
   const [isCheckingRole, setIsCheckingRole] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isVip, setIsVip] = useState(false);
@@ -300,6 +308,40 @@ export default function App() {
   const [suspendedAt, setSuspendedAt] = useState(null);
   const [showModal, setShowModal] = useState(false);
   const [membershipLockBanner, setMembershipLockBanner] = useState("");
+
+  const handleSessionExpired = useCallback(async () => {
+    if (sessionExpiredHandledRef.current) return;
+    sessionExpiredHandledRef.current = true;
+
+    if (user.id) {
+      sessionStorage.removeItem(`gym_role_${user.id}`);
+    }
+    sessionStorage.setItem("gym_current_view", "login");
+    window.history.replaceState(null, "", "/login");
+    setSessionExpiredMessage("Sesi Anda telah berakhir, silakan masuk kembali.");
+    setCurrentView("login");
+    setUser({ id: "", email: "", fullName: "User" });
+    setIsAdmin(false);
+    setIsVip(false);
+    setVipUntil(null);
+    setIsSuspended(false);
+    setSuspendedReason("");
+    setSuspendedAt(null);
+
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        console.error("Gagal mengakhiri sesi Supabase:", error);
+      }
+    } catch (error) {
+      console.error("Gagal mengakhiri sesi Supabase:", error);
+    }
+  }, [user.id]);
+
+  useEffect(() => {
+    setSessionExpiredHandler(handleSessionExpired);
+    return () => setSessionExpiredHandler(null);
+  }, [handleSessionExpired]);
 
   const [activeMenu, setActiveMenu] = useState(() => {
     const savedMenu = sessionStorage.getItem("gym_active_menu");
@@ -1600,8 +1642,19 @@ export default function App() {
     return (
       <Login
         initialRegister={currentView === "register"}
-        onGoToHome={() => setCurrentView("landing")}
+        initialErrorMessage={sessionExpiredMessage}
+        onGoToHome={() => {
+          sessionExpiredHandledRef.current = false;
+          setSessionExpiredMessage("");
+          window.history.replaceState(null, "", "/");
+          setCurrentView("landing");
+        }}
         onLoginSuccess={(userData) => {
+          sessionExpiredHandledRef.current = false;
+          setSessionExpiredMessage("");
+          if (window.location.pathname === "/login") {
+            window.history.replaceState(null, "", "/");
+          }
           if (userData) {
             setUser((prev) => ({
               ...prev,
@@ -1953,7 +2006,7 @@ export default function App() {
             </button>
 
             {isNotifOpen && (
-              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-stone-200/90 rounded-3xl shadow-2xl overflow-hidden z-50">
+              <div className="fixed inset-x-4 top-16 z-50 w-auto rounded-3xl border border-stone-200/90 bg-white shadow-2xl overflow-hidden sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 md:w-96">
                 <div className="px-4 py-3.5 bg-stone-50/80 border-b border-stone-100 flex items-center justify-between">
                   <div className="flex items-center space-x-2">
                     <h4 className="text-xs font-extrabold text-stone-900">

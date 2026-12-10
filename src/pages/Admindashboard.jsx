@@ -2504,7 +2504,7 @@ export default function AdminDashboard({
               </div>
             </div>
 
-            <div className="overflow-x-auto">
+            <div className="w-full min-w-0 overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
@@ -3443,7 +3443,7 @@ export default function AdminDashboard({
               </div>
 
               {reportTab === "finance" ? (
-                <div className="overflow-x-auto pb-1">
+                <div className="w-full min-w-0 overflow-x-auto pb-1">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
@@ -3493,7 +3493,7 @@ export default function AdminDashboard({
                   </table>
                 </div>
               ) : (
-                <div className="overflow-x-auto pb-1">
+                <div className="w-full min-w-0 overflow-x-auto pb-1">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="border-b border-stone-200 text-[10px] font-bold text-stone-400 uppercase">
