@@ -1,21 +1,19 @@
-import React, { useState, useEffect } from "react";
-import { supabase } from "../lib/supabaseClient";
+import { useState } from "react";
 
 // ==================== 📍 PENGATURAN PROFIL OWNER, JADWAL & KAPASITAS GYM ====================
 const GYM_CONFIG = {
   ownerTrainer: {
     prefixTitle: "Coach",
-    highlightName: "[Nama Owner]", // Ganti dengan nama owner/pelatih
+    highlightName: "Muhammad Shodiq",
     role: "Owner & Personal Trainer",
-    photo: "/owner.jpg", // Simpan foto owner di folder public/owner.jpg
+    photo: "/images/owner.jpg",
     note: "Pendampingan pemula, koreksi postur & program latihan. Langsung dipandu oleh pemilik gym.",
     tags: ["Pemula", "Koreksi postur", "Program latihan"],
     experienceValue: "5+ th",
     experienceLabel: "Pengalaman",
     certificationValue: "Tersertifikasi",
     certificationLabel: "Sertifikasi",
-    whatsappNumber: "6281234567890", // Format 628xxx tanpa tanda +
-    coachingHours: "Hadir setiap hari buka (Sesi Pagi & Sesi Sore)",
+    coachingHours: "Hadir di sesi pagi & malam hari",
     specialties: [
       "Pengenalan & Teknik Dasar Alat Gym",
       "Program Penurunan Berat Badan (Fat Loss)",
@@ -53,67 +51,116 @@ const GYM_CONFIG = {
       isClosedDay: true,
     },
   ],
-  // Koordinat titik lokasi gym untuk deteksi radius GPS otomatis
-  latitude: -1.610122,
-  longitude: 103.61312,
-  detectionRadiusMeters: 100,
-  maxCapacity: 30,
 };
 
 const FACILITY_ITEMS = [
   {
     number: 1,
-    title: "Area Kardio",
-    desc: "Treadmill, spinning bike, dan standing waist twister.",
-    image: "/fasilitas-kardio.jpg",
+    title: "Area Latihan Beban",
+    desc: "Dumbbell, barbel, bench press rack, dan mesin beban lengkap untuk pembentukan otot.",
+    icon: "dumbbell",
+    featured: true,
   },
   {
     number: 2,
-    title: "Free Weight & Rack",
-    desc: "Bench press rack, dumbbell, dan barbel.",
-    image: "/fasilitas-freeweight.jpg",
+    title: "Area Kardio",
+    desc: "Treadmill, spinning bike, dan alat latihan kardiovaskular untuk daya tahan jantung.",
+    icon: "bike",
+    featured: true,
   },
   {
     number: 3,
-    title: "Mesin Plate-Loaded",
-    desc: "Incline chest press dan mesin beban lainnya.",
-    image: "/fasilitas-plateloaded.jpg",
+    title: "Kasir & Resepsionis",
+    desc: "Pendaftaran member, pembayaran harian, dan pusat informasi layanan.",
+    icon: "receipt",
   },
   {
     number: 4,
     title: "Ruang Ganti & Loker",
-    desc: "Loker pribadi untuk menyimpan barang.",
-    image: "/fasilitas-loker.jpg",
+    desc: "Ruang ganti nyaman serta loker pribadi untuk menyimpan barang.",
+    icon: "lock",
   },
   {
     number: 5,
-    title: "Air Minum & Toilet",
-    desc: "Isi ulang air minum dan toilet bersih.",
-    image: "/fasilitas-toilet.jpg",
+    title: "Kamar Mandi & Toilet",
+    desc: "Fasilitas kamar mandi dan toilet yang bersih dan terawat.",
+    icon: "shower",
   },
   {
     number: 6,
-    title: "Parkir",
-    desc: "Area parkir motor dan mobil.",
-    image: "/fasilitas-parkir.jpg",
+    title: "Area Parkir",
+    desc: "Area parkir motor dan mobil yang luas dan aman.",
+    icon: "car",
   },
 ];
 
-// Rumus Haversine untuk menghitung jarak (meter) antara perangkat user dan lokasi gym
-function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371e3;
-  const toRad = (deg) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-      Math.cos(toRad(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
+const FacilityIcon = ({ type, className = "w-6 h-6" }) => {
+  const iconPaths = {
+    dumbbell: (
+      <>
+        <path d="M6.5 6.5l11 11" />
+        <path d="M3.5 9.5l6-6" />
+        <path d="M14.5 20.5l6-6" />
+        <path d="M2 10l2-2" />
+        <path d="M20 16l2-2" />
+        <path d="M4.5 12.5l8-8" />
+        <path d="M11.5 19.5l8-8" />
+      </>
+    ),
+    bike: (
+      <>
+        <circle cx="5.5" cy="17.5" r="3.5" />
+        <circle cx="18.5" cy="17.5" r="3.5" />
+        <path d="M8.5 17.5l3-6 3 6h-6l-2-4h3" />
+        <path d="M12 11.5h4l2.5 6" />
+        <path d="M8.5 7.5h3" />
+      </>
+    ),
+    receipt: (
+      <>
+        <path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3z" />
+        <path d="M9 8h6M9 12h6M9 16h4" />
+      </>
+    ),
+    lock: (
+      <>
+        <rect x="4" y="10" width="16" height="11" rx="2" />
+        <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+        <path d="M12 14v3" />
+      </>
+    ),
+    shower: (
+      <>
+        <path d="M4 12h10v5a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-5z" />
+        <path d="M8 12V7a4 4 0 0 1 8 0" />
+        <path d="M18 5l2-2M19 9l3-1M16 4l1-3" />
+      </>
+    ),
+    car: (
+      <>
+        <path d="M5 17h14l-1.5-6h-11L5 17z" />
+        <path d="M7 11l2-4h6l2 4" />
+        <circle cx="7.5" cy="17" r="1.5" />
+        <circle cx="16.5" cy="17" r="1.5" />
+      </>
+    ),
+  };
+
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      {iconPaths[type]}
+    </svg>
+  );
+};
 
 // Mengecek status Buka, Istirahat Siang, atau Tutup secara otomatis
 function getOperationalStatus(now = new Date()) {
@@ -169,182 +216,12 @@ function getOperationalStatus(now = new Date()) {
   };
 }
 
-export default function Facilities({ accountKey = "guest" }) {
-  const [activeCheckIns, setActiveCheckIns] = useState(0);
-  const [isAtGymLocation, setIsAtGymLocation] = useState(false);
-  const [locationStatus, setLocationStatus] = useState("checking");
-  const [distanceMeters, setDistanceMeters] = useState(null);
-  const [loadedImages, setLoadedImages] = useState({});
+export default function Facilities() {
   const [ownerPhotoFailed, setOwnerPhotoFailed] = useState(false);
   const [showTrainerModal, setShowTrainerModal] = useState(false);
 
   const todayDayIndex = new Date().getDay();
   const opStatus = getOperationalStatus();
-
-  // 1. Cek jumlah member yang sedang aktif check-in (dalam 2 jam terakhir)
-  useEffect(() => {
-    const fetchLiveCrowd = async () => {
-      let count = 0;
-      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-
-      try {
-        const localAttendance = JSON.parse(
-          localStorage.getItem(`gym_attendance_${accountKey}`) || "[]",
-        );
-        const recentLocal = localAttendance.filter((item) => {
-          const ts = new Date(item.timestamp || item.created_at || item.date);
-          return !Number.isNaN(ts.getTime()) && ts >= twoHoursAgo;
-        });
-        count += recentLocal.length;
-      } catch {
-        // Abaikan jika data lokal kosong
-      }
-
-      try {
-        const { data, error } = await supabase
-          .from("attendance_logs")
-          .select("id, created_at")
-          .gte("created_at", twoHoursAgo.toISOString());
-
-        if (!error && Array.isArray(data)) {
-          count = Math.max(count, data.length);
-        }
-      } catch {
-        // Fallback otomatis jika tabel belum tersedia
-      }
-
-      setActiveCheckIns(count);
-    };
-
-    fetchLiveCrowd();
-  }, [accountKey]);
-
-  // 2. Deteksi lokasi perangkat user saat membuka halaman
-  const checkUserLocation = () => {
-    if (!navigator.geolocation) {
-      setLocationStatus("denied");
-      return;
-    }
-
-    setLocationStatus("checking");
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const dist = calculateDistanceMeters(
-          position.coords.latitude,
-          position.coords.longitude,
-          GYM_CONFIG.latitude,
-          GYM_CONFIG.longitude,
-        );
-        const roundedDist = Math.round(dist);
-        setDistanceMeters(roundedDist);
-
-        if (roundedDist <= GYM_CONFIG.detectionRadiusMeters) {
-          setIsAtGymLocation(true);
-          setLocationStatus("at_gym");
-        } else {
-          setIsAtGymLocation(false);
-          setLocationStatus("outside");
-        }
-      },
-      () => {
-        setIsAtGymLocation(false);
-        setLocationStatus("denied");
-      },
-      { enableHighAccuracy: true, timeout: 8000 },
-    );
-  };
-
-  useEffect(() => {
-    checkUserLocation();
-  }, []);
-
-  // 3. Hitung status kepadatan: "Sepi" | "Cukup ramai" | "Ramai"
-  const getCrowdStatus = () => {
-    if (opStatus.state === "break") {
-      return {
-        label: "Istirahat",
-        percent: 0,
-        barColor: "bg-stone-300",
-        hint: opStatus.detail,
-      };
-    }
-
-    if (opStatus.state === "closed") {
-      return {
-        label: "Tutup",
-        percent: 0,
-        barColor: "bg-stone-300",
-        hint: opStatus.detail,
-      };
-    }
-
-    const totalDetected = activeCheckIns + (isAtGymLocation ? 1 : 0);
-
-    if (totalDetected > 0) {
-      const ratio = totalDetected / GYM_CONFIG.maxCapacity;
-      if (ratio < 0.35) {
-        return {
-          label: "Sepi",
-          percent: Math.max(22, Math.round(ratio * 100)),
-          barColor: "bg-[#0e4d35]",
-          hint: `${totalDetected} member terdeteksi di lokasi · Alat tersedia bebas.`,
-        };
-      }
-      if (ratio <= 0.7) {
-        return {
-          label: "Cukup ramai",
-          percent: Math.round(ratio * 100),
-          barColor: "bg-[#C89B3C]",
-          hint: `${totalDetected} member terdeteksi di lokasi · Waktu sepi biasanya sesi pagi.`,
-        };
-      }
-      return {
-        label: "Ramai",
-        percent: Math.min(100, Math.round(ratio * 100)),
-        barColor: "bg-red-600",
-        hint: `${totalDetected} member terdeteksi di lokasi · Beberapa alat mungkin bergantian.`,
-      };
-    }
-
-    if (opStatus.state === "open_morning") {
-      return {
-        label: "Sepi",
-        percent: 28,
-        barColor: "bg-[#0e4d35]",
-        hint: "Sesi pagi umumnya lebih lengang dan nyaman untuk latihan.",
-      };
-    }
-
-    const currentHour = new Date().getHours();
-    if (currentHour >= 17 && currentHour <= 20) {
-      return {
-        label: "Ramai",
-        percent: 82,
-        barColor: "bg-red-600",
-        hint: "Jam sibuk sesi sore–malam. Waktu sepi biasanya pada sesi pagi.",
-      };
-    }
-
-    return {
-      label: "Cukup ramai",
-      percent: 56,
-      barColor: "bg-[#C89B3C]",
-      hint: "Waktu sepi biasanya pada sesi pagi (08.00 – 12.00).",
-    };
-  };
-
-  const crowd = getCrowdStatus();
-
-  const handleOpenOwnerWhatsApp = () => {
-    const text = encodeURIComponent(
-      `Halo ${GYM_CONFIG.ownerTrainer.prefixTitle} ${GYM_CONFIG.ownerTrainer.highlightName}, saya ingin berkonsultasi terkait latihan di gym.`,
-    );
-    window.open(
-      `https://wa.me/${GYM_CONFIG.ownerTrainer.whatsappNumber}?text=${text}`,
-      "_blank",
-      "noopener,noreferrer",
-    );
-  };
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
@@ -360,8 +237,7 @@ export default function Facilities({ accountKey = "guest" }) {
           </span>
         </h1>
         <p className="text-xs sm:text-sm text-stone-500 font-medium">
-          Profil pelatih, jam operasional, kepadatan, dan fasilitas yang bisa
-          Anda pakai.
+          Profil pelatih, jam operasional, dan fasilitas yang bisa Anda pakai.
         </p>
       </div>
 
@@ -376,18 +252,17 @@ export default function Facilities({ accountKey = "guest" }) {
                 src={GYM_CONFIG.ownerTrainer.photo}
                 alt={`${GYM_CONFIG.ownerTrainer.prefixTitle} ${GYM_CONFIG.ownerTrainer.highlightName}`}
                 onError={() => setOwnerPhotoFailed(true)}
-                className="absolute inset-0 w-full h-full object-cover"
+                className="absolute inset-0 w-full h-full object-cover object-top rounded-2xl"
               />
             ) : (
-              /* SILUET DEFAULT JIKA FOTO /owner.jpg BELUM DIMASUKKAN */
+              /* SILUET DEFAULT JIKA FOTO OWNER BELUM DIMASUKKAN */
               <div className="absolute inset-0 pointer-events-none">
-                <span className="absolute top-3.5 left-3.5 text-[10px] font-bold text-emerald-200/60 uppercase tracking-widest">
-                  [FOTO OWNER]
-                </span>
                 <div className="w-24 h-24 rounded-full bg-emerald-800/45 absolute top-1/4 left-1/2 -translate-x-1/2" />
                 <div className="w-56 h-36 rounded-t-full bg-emerald-800/45 absolute -bottom-8 left-1/2 -translate-x-1/2" />
               </div>
             )}
+
+            <div className="absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/55 to-transparent pointer-events-none" />
 
             <div className="relative z-10 mt-auto">
               <span className="inline-block bg-[#D4AF37] text-stone-950 text-[10px] font-black px-3 py-1 rounded-full uppercase tracking-wider shadow-xs">
@@ -412,6 +287,10 @@ export default function Facilities({ accountKey = "guest" }) {
 
               <p className="text-xs text-stone-500 font-medium leading-relaxed">
                 {GYM_CONFIG.ownerTrainer.note}
+              </p>
+
+              <p className="text-xs text-[#0e4d35] font-bold">
+                Hadir di sesi pagi &amp; malam hari
               </p>
 
               {/* TAG SPESIALISASI */}
@@ -446,10 +325,46 @@ export default function Facilities({ accountKey = "guest" }) {
                   {GYM_CONFIG.ownerTrainer.certificationLabel}
                 </span>
               </div>
+
+              <div className="bg-[#F3EFEA] rounded-2xl px-4 py-3">
+                <span className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block mb-2">
+                  Prestasi &amp; Penghargaan
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowTrainerModal(true)}
+                    className="text-left cursor-pointer"
+                  >
+                    <img
+                      src="/images/piala-piagam.jpg"
+                      alt="Piala & Piagam"
+                      className="w-full h-16 object-cover rounded-lg border border-stone-200"
+                    />
+                    <span className="text-[9px] font-bold text-stone-600 mt-1 block">
+                      Piala &amp; Piagam
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTrainerModal(true)}
+                    className="text-left cursor-pointer"
+                  >
+                    <img
+                      src="/images/medali.jpg"
+                      alt="Medali"
+                      className="w-full h-16 object-cover rounded-lg border border-stone-200"
+                    />
+                    <span className="text-[9px] font-bold text-stone-600 mt-1 block">
+                      Medali
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
 
-            {/* 2 TOMBOL AKSI */}
-            <div className="space-y-2 pt-0.5">
+            {/* TOMBOL AKSI */}
+            <div className="pt-0.5">
               <button
                 type="button"
                 onClick={() => setShowTrainerModal(true)}
@@ -458,19 +373,12 @@ export default function Facilities({ accountKey = "guest" }) {
                 Lihat profil &amp; jadwal pelatih →
               </button>
 
-              <button
-                type="button"
-                onClick={handleOpenOwnerWhatsApp}
-                className="w-full bg-[#F3EFEA] hover:bg-stone-200/80 text-stone-800 border border-stone-200/80 text-xs font-bold py-2.5 px-4 rounded-2xl transition-all cursor-pointer"
-              >
-                WhatsApp
-              </button>
             </div>
           </div>
         </div>
 
         {/* KARTU KANAN: JAM OPERASIONAL (HIJAU TUA) */}
-        <div className="lg:col-span-5 bg-[#0e382b] text-white rounded-3xl p-6 sm:p-7 border border-emerald-950 shadow-sm flex flex-col justify-between space-y-5 relative overflow-hidden">
+        <div className="lg:col-span-5 bg-[#0e382b] text-white rounded-3xl p-6 sm:p-7 border border-emerald-950 shadow-sm flex flex-col justify-between h-full relative overflow-hidden">
           {/* DEKORASI JAM HALUS DI POJOK KANAN ATAS */}
           <div className="w-36 h-36 rounded-full border-4 border-white/[0.04] absolute -top-10 -right-10 pointer-events-none" />
 
@@ -547,118 +455,75 @@ export default function Facilities({ accountKey = "guest" }) {
             </div>
           </div>
 
-          <p className="text-xs text-emerald-100/80 font-medium relative z-10">
+          <div className="bg-white/5 border border-white/10 rounded-xl p-4 my-4 relative z-10">
+            <h4 className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider mb-3">
+              JADWAL SESI &amp; PENDAMPINGAN
+            </h4>
+            <div className="space-y-2.5 text-[11px] leading-relaxed">
+              <p>
+                <strong className="text-white">Sesi Pagi (08.00 – 12.00)</strong>
+                {" "}— Didampingi Coach Muhammad Shodiq (Jumat s/d 11.00)
+              </p>
+              <p>
+                <strong className="text-white">Istirahat Siang (12.00 – 16.00)</strong>
+                {" "}— Gym tutup sementara
+              </p>
+              <p>
+                <strong className="text-white">Sesi Sore &amp; Malam (16.00 – 22.00)</strong>
+                {" "}— Didampingi Coach Muhammad Shodiq (Sabtu s/d 18.00)
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-emerald-100/80 font-medium relative z-10 border-t border-white/10 pt-3">
             {opStatus.detail}
           </p>
         </div>
       </div>
 
-      {/* BARIS KEPADATAN SAAT INI */}
-      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-stone-200/80 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center space-x-2.5">
-            <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest">
-              KEPADATAN SAAT INI
-            </span>
-            {locationStatus === "at_gym" ? (
-              <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
-                📍 Anda di Lokasi Gym
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={checkUserLocation}
-                className="text-[10px] font-bold text-stone-400 hover:text-[#0e4d35] transition-colors cursor-pointer"
+      {/* BENTO GRID 6 KARTU FASILITAS */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4 pt-1">
+        {FACILITY_ITEMS.map((item) => (
+          <div
+            key={item.number}
+            className={`rounded-3xl p-5 sm:p-6 shadow-xs hover:shadow-md transition-all flex flex-col justify-between ${
+              item.featured
+                ? "lg:col-span-6 border border-emerald-900/15 bg-gradient-to-br from-white to-emerald-50/40"
+                : "lg:col-span-3 bg-white border border-stone-200/80"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div
+                className={`rounded-2xl bg-[#E3F2ED] text-[#0e4d35] flex items-center justify-center shrink-0 ${
+                  item.featured ? "w-12 h-12" : "w-9 h-9"
+                }`}
               >
-                {locationStatus === "checking"
-                  ? "Mendeteksi lokasi..."
-                  : distanceMeters !== null
-                    ? `📍 Jarak ${(distanceMeters / 1000).toFixed(1)} km`
-                    : "📍 Perbarui Lokasi"}
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-baseline space-x-3">
-            <h3 className="text-xl sm:text-2xl font-serif font-bold text-stone-900">
-              {crowd.label}
-            </h3>
-            <span className="text-xs text-stone-500 font-medium">
-              {crowd.hint}
-            </span>
-          </div>
-        </div>
-
-        <div className="w-full md:w-64 shrink-0 space-y-1.5">
-          <div className="w-full h-2.5 bg-stone-100 rounded-full overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ${crowd.barColor}`}
-              style={{ width: `${crowd.percent}%` }}
-            />
-          </div>
-          <div className="flex justify-between text-[10px] font-bold text-stone-400">
-            <span>Sepi</span>
-            <span>Cukup ramai</span>
-            <span>Ramai</span>
-          </div>
-        </div>
-      </div>
-
-      {/* GRID 6 KARTU FASILITAS */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 pt-1">
-        {FACILITY_ITEMS.map((item) => {
-          const isImageReady = loadedImages[item.number] === true;
-          const isImageFailed = loadedImages[item.number] === false;
-
-          return (
-            <div
-              key={item.number}
-              className="bg-white rounded-3xl p-5 sm:p-6 border border-stone-200/80 shadow-xs hover:shadow-md transition-all flex flex-col justify-between space-y-4"
-            >
-              {/* SLOT GAMBAR DARI FOLDER PUBLIC/ */}
-              {!isImageFailed && (
-                <div
-                  className={`w-full h-36 rounded-2xl overflow-hidden bg-stone-100 border border-stone-200/60 ${
-                    isImageReady ? "block" : "hidden"
-                  }`}
-                >
-                  <img
-                    src={item.image}
-                    alt={item.title}
-                    onLoad={() =>
-                      setLoadedImages((prev) => ({
-                        ...prev,
-                        [item.number]: true,
-                      }))
-                    }
-                    onError={() =>
-                      setLoadedImages((prev) => ({
-                        ...prev,
-                        [item.number]: false,
-                      }))
-                    }
-                    className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
-                  />
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <span className="w-8 h-8 rounded-xl bg-[#E3F2ED] text-[#0e4d35] font-bold text-xs flex items-center justify-center">
-                  {item.number}
-                </span>
-
-                <div className="space-y-1">
-                  <h3 className="text-sm sm:text-base font-bold text-stone-900">
-                    {item.title}
-                  </h3>
-                  <p className="text-xs text-stone-500 leading-relaxed font-medium">
-                    {item.desc}
-                  </p>
-                </div>
+                <FacilityIcon
+                  type={item.icon}
+                  className={item.featured ? "w-7 h-7" : "w-5 h-5"}
+                />
               </div>
+              {item.featured && (
+                <span className="text-[9px] font-bold text-[#0e4d35] uppercase tracking-wider bg-white/80 border border-emerald-900/10 px-2.5 py-1 rounded-full">
+                  Unggulan
+                </span>
+              )}
             </div>
-          );
-        })}
+
+            <div className={`space-y-1 ${item.featured ? "mt-8" : "mt-5"}`}>
+              <h3
+                className={`font-bold text-stone-900 ${
+                  item.featured ? "text-lg" : "text-sm"
+                }`}
+              >
+                {item.title}
+              </h3>
+              <p className="text-xs text-stone-500 leading-relaxed font-medium">
+                {item.desc}
+              </p>
+            </div>
+          </div>
+        ))}
       </div>
 
       {/* MODAL DETAIL PROFIL & JADWAL PELATIH */}
@@ -696,6 +561,24 @@ export default function Facilities({ accountKey = "guest" }) {
 
               <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-3.5 space-y-2">
                 <span className="text-[10px] font-bold text-stone-500 uppercase block">
+                  Prestasi &amp; Penghargaan
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <img
+                    src="/images/piala-piagam.jpg"
+                    alt="Piala & Piagam"
+                    className="w-full h-28 object-cover rounded-xl border border-stone-200"
+                  />
+                  <img
+                    src="/images/medali.jpg"
+                    alt="Medali"
+                    className="w-full h-28 object-cover rounded-xl border border-stone-200"
+                  />
+                </div>
+              </div>
+
+              <div className="bg-stone-50 border border-stone-200/80 rounded-2xl p-3.5 space-y-2">
+                <span className="text-[10px] font-bold text-stone-500 uppercase block">
                   FOKUS &amp; SPESIALISASI LATIHAN
                 </span>
                 <ul className="space-y-1.5">
@@ -717,18 +600,11 @@ export default function Facilities({ accountKey = "guest" }) {
               </p>
             </div>
 
-            <div className="flex items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleOpenOwnerWhatsApp}
-                className="flex-1 bg-[#F3EFEA] hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
-              >
-                Chat WhatsApp
-              </button>
+            <div className="pt-1">
               <button
                 type="button"
                 onClick={() => setShowTrainerModal(false)}
-                className="flex-1 bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-all cursor-pointer"
               >
                 Tutup
               </button>
