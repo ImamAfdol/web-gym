@@ -538,6 +538,7 @@ export default function Nutrition({
   const [formError, setFormError] = useState("");
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
 
   const [allHistoricalLogs, setAllHistoricalLogs] = useState([]);
   const loadedPacksKeyRef = useRef(localPacksStorageKey);
@@ -574,7 +575,7 @@ export default function Nutrition({
     setIsSyncingCloud(true);
 
     try {
-      const [profileRes, logsRes, packsRes] = await Promise.all([
+      const [profileRes, logsRes, packsRes, homeRes] = await Promise.all([
         supabase
           .from("user_nutrition_profiles")
           .select("*")
@@ -591,6 +592,11 @@ export default function Nutrition({
           .select("*")
           .eq("user_id", effectiveUserId)
           .order("created_at", { ascending: false }),
+        supabase
+          .from("user_home_states")
+          .select("nutrition_chat_messages")
+          .eq("user_id", effectiveUserId)
+          .maybeSingle(),
       ]);
 
       let loadedProfile = null;
@@ -659,6 +665,14 @@ export default function Nutrition({
 
       if (!packsRes.error && Array.isArray(packsRes.data)) {
         setFavoritePacks(packsRes.data);
+      }
+
+      if (
+        !homeRes.error &&
+        Array.isArray(homeRes.data?.nutrition_chat_messages) &&
+        homeRes.data.nutrition_chat_messages.length > 0
+      ) {
+        setChatMessages(homeRes.data.nutrition_chat_messages);
       }
     } catch (err) {
       console.error("Gagal menyinkronkan data nutrisi dari Supabase:", err);
@@ -1155,7 +1169,6 @@ export default function Nutrition({
   }, []);
 
   // ==================== 5. STATE & HANDLER CHATBOT AI ====================
-  const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [aiIntakeDraft, setAiIntakeDraft] = useState(null);
@@ -1329,18 +1342,48 @@ export default function Nutrition({
     ? targetCalories - totalConsumed.cal
     : 0;
 
+  const persistNutritionChatMessages = useCallback(
+    async (messages) => {
+      if (!effectiveUserId) return;
+
+      const { error } = await supabase
+        .from("user_home_states")
+        .upsert(
+          {
+            user_id: effectiveUserId,
+            nutrition_chat_messages: messages,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id" },
+        );
+
+      if (error) {
+        console.error(
+          "Gagal menyimpan riwayat chatbot nutrisi ke Supabase:",
+          error.message,
+        );
+      }
+    },
+    [effectiveUserId],
+  );
+
   // ==================== KIRIM PESAN KE CHATBOT N8N (KHUSUS VIP) ====================
   const sendMessageToAI = async (messageText) => {
     if (!isVip) {
       if (onRestrictedClick) onRestrictedClick();
       return;
     }
+    if (!effectiveUserId) return;
     if (!messageText.trim() || isChatLoading) return;
 
     const userText = messageText.trim();
     setChatInput("");
     setAiIntakeNotice("");
-    setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
+    setChatMessages((prev) => {
+      const next = [...prev, { sender: "user", text: userText }];
+      persistNutritionChatMessages(next);
+      return next;
+    });
     setIsChatLoading(true);
 
     const nutritionOutputRule =
@@ -1371,7 +1414,7 @@ export default function Nutrition({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chatInput: enrichedInput,
-          sessionId: `nutrition_chat_${effectiveUserId || accountKey}`,
+          sessionId: `nutrition_chat_${effectiveUserId}`,
         }),
       });
 
@@ -1382,13 +1425,24 @@ export default function Nutrition({
         data[0]?.output ||
         "Maaf, tidak dapat memproses jawaban saat ini.";
 
-      setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
+      setChatMessages((prev) => {
+        const next = [...prev, { sender: "ai", text: aiReply }];
+        persistNutritionChatMessages(next);
+        return next;
+      });
     } catch (error) {
       console.error("Chatbot Error:", error);
-      setChatMessages((prev) => [
-        ...prev,
-        { sender: "ai", text: "Maaf, terjadi kendala koneksi ke server AI." },
-      ]);
+      setChatMessages((prev) => {
+        const next = [
+          ...prev,
+          {
+            sender: "ai",
+            text: "Maaf, terjadi kendala koneksi ke server AI.",
+          },
+        ];
+        persistNutritionChatMessages(next);
+        return next;
+      });
     } finally {
       setIsChatLoading(false);
     }

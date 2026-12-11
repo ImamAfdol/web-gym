@@ -38,6 +38,13 @@ const EMPTY_WEEK_STREAK = {
   Sab: false,
 };
 
+const DEFAULT_GLOBAL_CHAT_MESSAGES = [
+  {
+    sender: "ai",
+    text: "Halo! Saya GYM AI Coach. Ada yang bisa saya bantu terkait jadwal latihan, teknik gerakan, atau tips kebugaran umum?",
+  },
+];
+
 const FormatGlobalChatMessage = ({ text }) => {
   const lines = String(text).split("\n");
 
@@ -710,15 +717,37 @@ export default function App() {
 
   // ==================== STATE AI CHATBOT MELAYANG ====================
   const [isChatOpen, setIsChatOpen] = useState(false);
-  const [chatMessages, setChatMessages] = useState([
-    {
-      sender: "ai",
-      text: "Halo! Saya GYM AI Coach. Ada yang bisa saya bantu terkait jadwal latihan, teknik gerakan, atau tips kebugaran umum?",
-    },
-  ]);
+  const [chatMessages, setChatMessages] = useState(
+    DEFAULT_GLOBAL_CHAT_MESSAGES,
+  );
   const [chatInput, setChatInput] = useState("");
   const [isChatLoading, setIsChatLoading] = useState(false);
   const globalChatEndRef = useRef(null);
+
+  const persistGlobalChatMessages = useCallback(
+    async (messages) => {
+      if (!user.id) return;
+
+      const { error } = await supabase
+        .from("user_home_states")
+        .upsert(
+          {
+            user_id: user.id,
+            chat_messages: messages,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: "user_id" },
+        );
+
+      if (error) {
+        console.error(
+          "Gagal menyimpan riwayat chatbot ke Supabase:",
+          error.message,
+        );
+      }
+    },
+    [user.id],
+  );
 
   useEffect(() => {
     if (isChatOpen) {
@@ -739,9 +768,16 @@ export default function App() {
     }
     if (!chatInput.trim() || isChatLoading) return;
 
+    const activeUserId = user.id;
+    if (!activeUserId) return;
+
     const userText = chatInput.trim();
     setChatInput("");
-    setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
+    setChatMessages((prev) => {
+      const next = [...prev, { sender: "user", text: userText }];
+      persistGlobalChatMessages(next);
+      return next;
+    });
     setIsChatLoading(true);
 
     try {
@@ -750,7 +786,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chatInput: `[KONTEKS: CHATBOT_GYM] ${userText}`,
-          sessionId: `gym_chat_${accountKey}`,
+          sessionId: `gym_chat_${activeUserId}`,
         }),
       });
 
@@ -764,13 +800,24 @@ export default function App() {
         .replace(/<!--NUTRITION_JSON:[\s\S]*?-->/g, "")
         .trim();
 
-      setChatMessages((prev) => [...prev, { sender: "ai", text: aiReply }]);
+      setChatMessages((prev) => {
+        const next = [...prev, { sender: "ai", text: aiReply }];
+        persistGlobalChatMessages(next);
+        return next;
+      });
     } catch (error) {
       console.error("Global Chatbot Error:", error);
-      setChatMessages((prev) => [
-        ...prev,
-        { sender: "ai", text: "Maaf, terjadi kendala koneksi ke server AI." },
-      ]);
+      setChatMessages((prev) => {
+        const next = [
+          ...prev,
+          {
+            sender: "ai",
+            text: "Maaf, terjadi kendala koneksi ke server AI.",
+          },
+        ];
+        persistGlobalChatMessages(next);
+        return next;
+      });
     } finally {
       setIsChatLoading(false);
     }
@@ -1166,6 +1213,13 @@ export default function App() {
 
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
+
+            if (
+              Array.isArray(h.chat_messages) &&
+              h.chat_messages.length > 0
+            ) {
+              setChatMessages(h.chat_messages);
+            }
 
             if (typeof h.water_intake === "number") {
               localStorage.setItem(
