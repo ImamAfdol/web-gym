@@ -700,7 +700,7 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          chatInput: userText,
+          chatInput: `[KONTEKS: CHATBOT_GYM] ${userText}`,
           sessionId: `gym_chat_${accountKey}`,
         }),
       });

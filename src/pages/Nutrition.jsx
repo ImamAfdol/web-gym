@@ -2,7 +2,16 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const stripHiddenNutritionTag = (text = "") =>
-  text.replace(/<!--NUTRITION_JSON:[\s\S]*?-->/g, "").trim();
+  text
+    .replace(
+      /(?:```(?:json)?\s*)?(?:\x60)?\s*\[NUTRITION_DATA\](?:\x60)?[\s\S]*?(?:\x60)?\[\/NUTRITION_DATA\](?:\x60)?(?:\s*```)?/gi,
+      "",
+    )
+    .replace(
+      /(?:```(?:json)?\s*)?(?:\x60)?\s*<!--NUTRITION_JSON:(?:\x60)?[\s\S]*?(?:\x60)?-->(?:\x60)?(?:\s*```)?/gi,
+      "",
+    )
+    .trim();
 
 const FormatChatMessage = ({ text }) => {
   const cleanText = stripHiddenNutritionTag(text);
@@ -31,62 +40,60 @@ const FormatChatMessage = ({ text }) => {
   );
 };
 
-// Mengekstrak data nutrisi (Nama, Kalori, Protein, Karbo, Lemak) dari balasan AI
+// Mengekstrak data nutrisi hanya dari tag JSON tersembunyi balasan AI
 const extractNutritionItemsFromAiReply = (rawText = "") => {
-  const tagMatch = rawText.match(/<!--NUTRITION_JSON:([\s\S]*?)-->/);
-  if (tagMatch && tagMatch[1]) {
-    try {
-      const parsed = JSON.parse(tagMatch[1].trim());
-      if (Array.isArray(parsed.items) && parsed.items.length > 0) {
-        return parsed.items.map((it, idx) => ({
-          tempId: `${Date.now()}-${idx}`,
-          selected: true,
-          name: String(it.name || `Menu AI ${idx + 1}`).trim(),
-          type: it.type === "minuman" ? "minuman" : "makanan",
-          cal: String(Math.round(Number(it.cal) || 0)),
-          protein: String(Math.round((Number(it.protein) || 0) * 10) / 10),
-          carbs: String(Math.round((Number(it.carbs) || 0) * 10) / 10),
-          fat: String(Math.round((Number(it.fat) || 0) * 10) / 10),
-        }));
+  const tagMatch =
+    rawText.match(/\[NUTRITION_DATA\]([\s\S]*?)\[\/NUTRITION_DATA\]/i) ||
+    rawText.match(/<!--NUTRITION_JSON:([\s\S]*?)-->/i);
+  if (!tagMatch?.[1]) return [];
+
+  try {
+    const parsed = JSON.parse(tagMatch[1].trim());
+    const rawItems = Array.isArray(parsed.items)
+      ? parsed.items
+      : parsed && typeof parsed === "object"
+        ? [parsed]
+        : [];
+    if (rawItems.length === 0) return [];
+    const items = rawItems.map((item, idx) => {
+      const name = String(item.name || "").trim();
+      const isNumberValue = (value) =>
+        String(value).trim() !== "" &&
+        value !== null &&
+        value !== undefined &&
+        Number.isFinite(Number(value));
+      const cal = Number(item.cal);
+      const protein = Number(item.protein);
+      const carbs = Number(item.carbs);
+      const fat = Number(item.fat);
+
+      if (
+        !name ||
+        /^(kalori|nutrisi)$/i.test(name) ||
+        !isNumberValue(item.cal) ||
+        !isNumberValue(item.protein) ||
+        !isNumberValue(item.carbs) ||
+        !isNumberValue(item.fat)
+      ) {
+        return null;
       }
-    } catch {
-      // Lanjut ke ekstraksi teks biasa jika JSON tidak valid
-    }
+
+      return {
+        tempId: `${Date.now()}-${idx}`,
+        selected: true,
+        name,
+        type: item.type === "minuman" ? "minuman" : "makanan",
+        cal: String(Math.round(cal)),
+        protein: String(Math.round(protein * 10) / 10),
+        carbs: String(Math.round(carbs * 10) / 10),
+        fat: String(Math.round(fat * 10) / 10),
+      };
+    });
+
+    return items.every(Boolean) ? items : [];
+  } catch {
+    return [];
   }
-
-  const cleanText = stripHiddenNutritionTag(rawText);
-  const calMatch = cleanText.match(
-    /(?:kalori|energi)\s*[:=-]?\s*~?\s*(\d+(?:[.,]\d+)?)\s*(?:kkal|kcal|kal)?/i,
-  );
-  const proMatch = cleanText.match(
-    /protein\s*[:=-]?\s*~?\s*(\d+(?:[.,]\d+)?)\s*g?/i,
-  );
-  const carbMatch = cleanText.match(
-    /(?:karbohidrat|karbo)\s*[:=-]?\s*~?\s*(\d+(?:[.,]\d+)?)\s*g?/i,
-  );
-  const fatMatch = cleanText.match(
-    /lemak\s*[:=-]?\s*~?\s*(\d+(?:[.,]\d+)?)\s*g?/i,
-  );
-
-  const boldTitleMatch = cleanText.match(/\*\*([^*]{2,60})\*\*/);
-  const guessedName = boldTitleMatch
-    ? boldTitleMatch[1].replace(/[:\-]+$/, "").trim()
-    : "";
-
-  const toNumStr = (m) => (m ? m[1].replace(",", ".") : "");
-
-  return [
-    {
-      tempId: `${Date.now()}-0`,
-      selected: true,
-      name: guessedName,
-      type: "makanan",
-      cal: toNumStr(calMatch),
-      protein: toNumStr(proMatch),
-      carbs: toNumStr(carbMatch),
-      fat: toNumStr(fatMatch),
-    },
-  ];
 };
 
 const CustomSelect = ({
@@ -678,7 +685,6 @@ export default function Nutrition({
       setActiveRightTab("today");
       setShowRincianModal(false);
       setShowPackModal(false);
-      setShowManualAiForm(false);
       setAiIntakeDraft(null);
     }
   }, [isVip]);
@@ -1148,7 +1154,7 @@ export default function Nutrition({
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
 
-  // ==================== 5. STATE & HANDLER CHATBOT AI + INPUT MANUAL HASIL AI ====================
+  // ==================== 5. STATE & HANDLER CHATBOT AI ====================
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
   const [isChatLoading, setIsChatLoading] = useState(false);
@@ -1157,18 +1163,6 @@ export default function Nutrition({
   const [isSavingAiIntake, setIsSavingAiIntake] = useState(false);
   const [aiIntakeNotice, setAiIntakeNotice] = useState("");
   const chatEndRef = useRef(null);
-
-  // Form Input Manual dari Hasil AI (Wajib Nama, Kalori, Protein, Karbo, Lemak)
-  const [showManualAiForm, setShowManualAiForm] = useState(false);
-  const [manualAiName, setManualAiName] = useState("");
-  const [manualAiType, setManualAiType] = useState("makanan");
-  const [manualAiMealTime, setManualAiMealTime] = useState("Sarapan");
-  const [manualAiCal, setManualAiCal] = useState("");
-  const [manualAiProtein, setManualAiProtein] = useState("");
-  const [manualAiCarbs, setManualAiCarbs] = useState("");
-  const [manualAiFat, setManualAiFat] = useState("");
-  const [manualAiError, setManualAiError] = useState("");
-  const [isSavingManualAi, setIsSavingManualAi] = useState(false);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -1349,7 +1343,9 @@ export default function Nutrition({
     setChatMessages((prev) => [...prev, { sender: "user", text: userText }]);
     setIsChatLoading(true);
 
-    let enrichedInput = userText;
+    const nutritionOutputRule =
+      '[ATURAN OUTPUT: Jika pertanyaan ini menanyakan kalori atau gizi makanan/minuman spesifik yang dikonsumsi, WAJIB akhiri jawaban dengan 1 baris tag: [NUTRITION_DATA]{"name":"Nama Makanan (Porsi)","cal":0,"protein":0,"carbs":0,"fat":0,"mealTime":"Makan Siang","type":"makanan"}[/NUTRITION_DATA] menggunakan angka bulat murni tanpa markdown. Jika hanya meal plan, tips diet, atau di luar nutrisi, JANGAN sertakan tag tersebut.]';
+    let enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}`;
     if (hasCalculated) {
       const remCal = Math.max(0, targetCalories - totalConsumed.cal);
       const remPro = Math.max(
@@ -1364,9 +1360,9 @@ export default function Nutrition({
         0,
         Math.round((targetFatGrams - totalConsumed.fat) * 10) / 10,
       );
-      enrichedInput = `${userText}\n\n[Konteks Nutrisi Pengguna Hari Ini - Target: ${targetCalories} kkal (Protein ${targetProteinGrams}g, Karbo ${targetCarbsGrams}g, Lemak ${targetFatGrams}g) | Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g) | Sisa: ${remCal} kkal (Protein ${remPro}g, Karbo ${remCarb}g, Lemak ${remFat}g)]`;
+      enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}\n\n[Konteks Nutrisi Pengguna Hari Ini - Target: ${targetCalories} kkal (Protein ${targetProteinGrams}g, Karbo ${targetCarbsGrams}g, Lemak ${targetFatGrams}g) | Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g) | Sisa: ${remCal} kkal (Protein ${remPro}g, Karbo ${remCarb}g, Lemak ${remFat}g)]`;
     } else if (foodLogs.length > 0) {
-      enrichedInput = `${userText}\n\n[Konteks Asupan Pengguna Hari Ini - Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g); target harian belum dihitung]`;
+      enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}\n\n[Konteks Asupan Pengguna Hari Ini - Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g); target harian belum dihitung]`;
     }
 
     try {
@@ -1409,6 +1405,7 @@ export default function Nutrition({
     setAiDraftError("");
     setAiIntakeNotice("");
     const extracted = extractNutritionItemsFromAiReply(aiReplyText);
+    if (extracted.length === 0) return;
     setAiIntakeDraft({
       mealTime: "Sarapan",
       items: extracted,
@@ -1514,109 +1511,6 @@ export default function Nutrition({
     setActiveRightTab("today");
     setAiIntakeNotice(
       `${savedItems.length} menu dari AI berhasil masuk ke Asupan makanan & minuman (${aiIntakeDraft.mealTime}).`,
-    );
-  };
-
-  // ==================== INPUT MANUAL DARI HASIL AI (WAJIB KALORI, PROTEIN, KARBO, LEMAK) ====================
-  const handleSaveManualAiIntake = async (e) => {
-    e.preventDefault();
-    if (!isVip || isSavingManualAi) return;
-
-    if (
-      !manualAiName.trim() ||
-      manualAiCal.trim() === "" ||
-      manualAiProtein.trim() === "" ||
-      manualAiCarbs.trim() === "" ||
-      manualAiFat.trim() === "" ||
-      Number.isNaN(Number(manualAiCal)) ||
-      Number.isNaN(Number(manualAiProtein)) ||
-      Number.isNaN(Number(manualAiCarbs)) ||
-      Number.isNaN(Number(manualAiFat))
-    ) {
-      setManualAiError(
-        "Wajib mengisi Nama Makanan/Minuman serta angka Kalori, Protein, Karbohidrat, dan Lemak yang didapat dari AI.",
-      );
-      return;
-    }
-
-    setManualAiError("");
-    setIsSavingManualAi(true);
-
-    const currentDate = getTodayDateString();
-    const timeString = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-
-    const parsedCal = Math.round(Number(manualAiCal) || 0);
-    const parsedProtein = parseFloat(manualAiProtein) || 0;
-    const parsedCarbs = parseFloat(manualAiCarbs) || 0;
-    const parsedFat = parseFloat(manualAiFat) || 0;
-
-    let savedLog = {
-      id: Date.now(),
-      logDate: currentDate,
-      name: manualAiName.trim(),
-      mealTime: manualAiMealTime,
-      type: manualAiType,
-      cal: parsedCal,
-      protein: parsedProtein,
-      carbs: parsedCarbs,
-      fat: parsedFat,
-      time: timeString,
-    };
-
-    if (effectiveUserId) {
-      try {
-        const { data: insertedRow, error } = await supabase
-          .from("user_food_logs")
-          .insert([
-            {
-              user_id: effectiveUserId,
-              log_date: currentDate,
-              name: savedLog.name,
-              meal_time: savedLog.mealTime,
-              type: savedLog.type,
-              cal: parsedCal,
-              protein: parsedProtein,
-              carbs: parsedCarbs,
-              fat: parsedFat,
-              logged_time: timeString,
-            },
-          ])
-          .select()
-          .single();
-
-        if (!error && insertedRow) {
-          savedLog = {
-            ...savedLog,
-            id: insertedRow.id,
-          };
-        }
-      } catch (err) {
-        console.error("Gagal menyimpan input manual AI ke Supabase:", err);
-      }
-    }
-
-    setAllHistoricalLogs((prev) => [savedLog, ...prev]);
-    if (setNutritionData) {
-      setNutritionData((prev) => ({
-        ...prev,
-        foodLogs: [savedLog, ...(prev?.foodLogs || [])],
-      }));
-    }
-
-    window.dispatchEvent(new Event("gym_home_sync"));
-    setIsSavingManualAi(false);
-    setManualAiName("");
-    setManualAiCal("");
-    setManualAiProtein("");
-    setManualAiCarbs("");
-    setManualAiFat("");
-    setShowManualAiForm(false);
-    setActiveRightTab("today");
-    setAiIntakeNotice(
-      `"${savedLog.name}" berhasil ditambahkan ke Asupan makanan & minuman (${savedLog.mealTime}).`,
     );
   };
 
@@ -2759,7 +2653,7 @@ export default function Nutrition({
             )}
           </div>
 
-          {/* ==================== KONSULTASI AI (CHATBOT + MASUKKAN KE ASUPAN + INPUT MANUAL HASIL AI) ==================== */}
+          {/* ==================== KONSULTASI AI (CHATBOT + MASUKKAN KE ASUPAN) ==================== */}
           <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-xs space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center space-x-3">
@@ -2776,27 +2670,10 @@ export default function Nutrition({
                 </div>
               </div>
 
-              {!isVip ? (
+              {!isVip && (
                 <span className="bg-[#D4AF37] text-stone-950 text-[10px] font-extrabold px-3 py-1 rounded-full uppercase">
                   Khusus VIP
                 </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManualAiError("");
-                    setShowManualAiForm((prev) => !prev);
-                  }}
-                  className={`px-3.5 py-2 rounded-full text-xs font-bold transition-all cursor-pointer shrink-0 ${
-                    showManualAiForm
-                      ? "bg-stone-200 text-stone-700"
-                      : "bg-[#E3F1EA] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white"
-                  }`}
-                >
-                  {showManualAiForm
-                    ? "Tutup Input Manual"
-                    : "+ Input Manual Hasil AI"}
-                </button>
               )}
             </div>
 
@@ -2831,154 +2708,6 @@ export default function Nutrition({
                   </div>
                 )}
 
-                {/* FORM INPUT MANUAL DARI HASIL AI (WAJIB NAMA, KALORI, PROTEIN, KARBO, LEMAK) */}
-                {showManualAiForm && (
-                  <form
-                    onSubmit={handleSaveManualAiIntake}
-                    className="bg-[#F4F2EC] border border-emerald-200/80 rounded-2xl p-4 space-y-3"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider">
-                        CATAT MANUAL DARI HASIL AI KE ASUPAN HARIAN
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block mb-1">
-                          NAMA MAKANAN / MINUMAN *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="Contoh: Nasi Padang Ayam Pop"
-                          value={manualAiName}
-                          onChange={(e) => setManualAiName(e.target.value)}
-                          className="w-full bg-white border border-stone-200/80 focus:border-[#0e4d35] rounded-xl px-3.5 py-2 text-xs font-bold text-stone-900 focus:outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] font-bold text-stone-500 uppercase tracking-wider block mb-1">
-                          WAKTU MAKAN *
-                        </label>
-                        <CustomSelect
-                          value={manualAiMealTime}
-                          onChange={setManualAiMealTime}
-                          options={MEAL_TIME_OPTIONS}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 bg-white p-1 rounded-xl border border-stone-200/60">
-                      <button
-                        type="button"
-                        onClick={() => setManualAiType("makanan")}
-                        className={`py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                          manualAiType === "makanan"
-                            ? "bg-[#0e4d35] text-white"
-                            : "text-stone-600"
-                        }`}
-                      >
-                        Makanan
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setManualAiType("minuman")}
-                        className={`py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                          manualAiType === "minuman"
-                            ? "bg-[#0e4d35] text-white"
-                            : "text-stone-600"
-                        }`}
-                      >
-                        Minuman
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <div className="bg-white p-2.5 rounded-xl border border-stone-200/70">
-                        <label className="text-[9px] font-bold text-stone-500 uppercase block mb-1">
-                          KALORI (KKAL) *
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          required
-                          placeholder="0"
-                          value={manualAiCal}
-                          onChange={(e) => setManualAiCal(e.target.value)}
-                          className="w-full text-xs font-bold text-[#0e4d35] bg-transparent focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="bg-white p-2.5 rounded-xl border border-stone-200/70">
-                        <label className="text-[9px] font-bold text-stone-500 uppercase block mb-1">
-                          PROTEIN (G) *
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          required
-                          placeholder="0"
-                          value={manualAiProtein}
-                          onChange={(e) => setManualAiProtein(e.target.value)}
-                          className="w-full text-xs font-bold text-stone-900 bg-transparent focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="bg-white p-2.5 rounded-xl border border-stone-200/70">
-                        <label className="text-[9px] font-bold text-stone-500 uppercase block mb-1">
-                          KARBO (G) *
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          required
-                          placeholder="0"
-                          value={manualAiCarbs}
-                          onChange={(e) => setManualAiCarbs(e.target.value)}
-                          className="w-full text-xs font-bold text-stone-900 bg-transparent focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="bg-white p-2.5 rounded-xl border border-stone-200/70">
-                        <label className="text-[9px] font-bold text-stone-500 uppercase block mb-1">
-                          LEMAK (G) *
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          required
-                          placeholder="0"
-                          value={manualAiFat}
-                          onChange={(e) => setManualAiFat(e.target.value)}
-                          className="w-full text-xs font-bold text-stone-900 bg-transparent focus:outline-none"
-                        />
-                      </div>
-                    </div>
-
-                    {manualAiError && (
-                      <p className="text-[11px] text-amber-800 font-medium">
-                        {manualAiError}
-                      </p>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={isSavingManualAi}
-                      className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-2.5 rounded-xl transition-all cursor-pointer disabled:opacity-50"
-                    >
-                      {isSavingManualAi
-                        ? "Menyimpan..."
-                        : `Masukkan ke Asupan Harian (${manualAiMealTime})`}
-                    </button>
-                  </form>
-                )}
-
                 {/* AREA PERCAKAPAN AI */}
                 {(chatMessages.length > 0 ||
                   isChatLoading ||
@@ -3005,7 +2734,9 @@ export default function Nutrition({
                               <FormatChatMessage text={msg.text} />
 
                               {msg.sender === "ai" &&
-                                !msg.text.startsWith("Maaf,") && (
+                                !msg.text.startsWith("Maaf,") &&
+                                extractNutritionItemsFromAiReply(msg.text).length >
+                                  0 && (
                                   <div className="pt-2 border-t border-stone-100 flex items-center justify-end">
                                     <button
                                       type="button"
@@ -3111,7 +2842,7 @@ export default function Nutrition({
                               <div className="grid grid-cols-4 gap-1.5 text-center">
                                 <div className="bg-white p-1.5 rounded-lg border border-stone-200/70">
                                   <span className="text-[8px] font-bold text-stone-500 block">
-                                    KKAL *
+                                    KALORI (KKAL) *
                                   </span>
                                   <input
                                     type="number"
@@ -3160,7 +2891,7 @@ export default function Nutrition({
                                 </div>
                                 <div className="bg-white p-1.5 rounded-lg border border-stone-200/70">
                                   <span className="text-[8px] font-bold text-stone-500 block">
-                                    KARBO (G) *
+                                    KARBOHIDRAT (G) *
                                   </span>
                                   <input
                                     type="number"
@@ -3765,11 +3496,9 @@ export default function Nutrition({
                               tidak ditemukan di dataset.
                             </p>
                             <p className="text-[10px] text-stone-500">
-                              Menu di luar dataset dapat dicatat melalui fitur{" "}
-                              <strong className="text-[#0e4d35]">
-                                + Input Manual Hasil AI
-                              </strong>
-                              .
+                              Menu di luar dataset dapat dicatat melalui pencarian
+                              atau ditambahkan dari hasil AI yang memiliki data
+                              nutrisi valid.
                             </p>
                           </div>
                         )
