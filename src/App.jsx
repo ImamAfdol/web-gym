@@ -38,6 +38,55 @@ const EMPTY_WEEK_STREAK = {
   Sab: false,
 };
 
+const FormatGlobalChatMessage = ({ text }) => {
+  const lines = String(text).split("\n");
+
+  const formatInlineMarkdown = (line) =>
+    line
+      .split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g)
+      .map((part, partIndex) => {
+        if (part.startsWith("**") && part.endsWith("**")) {
+          return <strong key={partIndex}>{part.slice(2, -2)}</strong>;
+        }
+        if (part.startsWith("*") && part.endsWith("*")) {
+          return <em key={partIndex}>{part.slice(1, -1)}</em>;
+        }
+        return part.replace(/\*/g, "");
+      });
+
+  return (
+    <div className="break-words leading-relaxed space-y-1.5">
+      {lines.map((line, lineIndex) => {
+        const trimmedLine = line.trim();
+        const bulletMatch = trimmedLine.match(/^[*-]\s+(.+)$/);
+        const isDayTitle = /^Hari\s+\d+/i.test(trimmedLine);
+
+        if (!trimmedLine) {
+          return <div key={lineIndex} className="h-1" />;
+        }
+
+        if (bulletMatch) {
+          return (
+            <div key={lineIndex} className="flex items-start gap-2">
+              <span className="shrink-0 mt-0.5">•</span>
+              <span>{formatInlineMarkdown(bulletMatch[1])}</span>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={lineIndex}
+            className={isDayTitle ? "font-bold mt-3" : "min-h-[1em]"}
+          >
+            {formatInlineMarkdown(trimmedLine)}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 const EMPTY_SCHEDULE_MAP = {
   Senin: [],
   Selasa: [],
@@ -2267,38 +2316,40 @@ export default function App() {
               }
               setIsChatOpen(true);
             }}
-            className="w-14 h-14 rounded-full bg-white hover:bg-emerald-50 border-2 border-[#047857] shadow-xl flex items-center justify-center p-2 overflow-hidden transition-all duration-300 hover:scale-105 cursor-pointer"
+            className="w-14 h-14 rounded-full bg-white hover:bg-emerald-50 border border-emerald-900/10 shadow-lg flex items-center justify-center p-2 overflow-hidden transition-all duration-300 hover:scale-105 cursor-pointer"
             title={
               isFreeUser
                 ? "GYM AI Coach (Khusus Member VIP)"
                 : "Tanya GYM AI Coach"
             }
           >
-            <img
-              src="/logo-gym.jpg"
-              alt="GYM AI Coach"
-              onError={(e) => {
-                e.currentTarget.style.display = "none";
-                if (e.currentTarget.nextElementSibling) {
-                  e.currentTarget.nextElementSibling.style.display = "flex";
-                }
-              }}
-              className="w-full h-full object-contain mix-blend-multiply contrast-110"
-            />
-            <span
-              style={{ display: "none" }}
-              className="font-black text-xs tracking-tight text-stone-900 items-center justify-center"
-            >
-              GYM<span className="text-emerald-500">.</span>
-            </span>
+            <div className="w-10 h-10 bg-white rounded-full p-1 shadow-sm flex items-center justify-center">
+              <img
+                src="/logo-gym.jpg"
+                alt="GYM AI Coach"
+                onError={(e) => {
+                  e.currentTarget.style.display = "none";
+                  if (e.currentTarget.nextElementSibling) {
+                    e.currentTarget.nextElementSibling.style.display = "flex";
+                  }
+                }}
+                className="w-full h-full object-contain opacity-100"
+              />
+              <span
+                style={{ display: "none" }}
+                className="font-black text-xs tracking-tight text-stone-900 items-center justify-center"
+              >
+                GYM<span className="text-emerald-500">.</span>
+              </span>
+            </div>
           </button>
         )}
 
         {isChatOpen && !isFreeUser && (
-          <div className="w-80 sm:w-96 bg-white rounded-3xl shadow-2xl border border-stone-200 overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
-            <div className="bg-[#047857] text-white p-4 flex items-center justify-between">
+          <div className="w-80 sm:w-96 bg-white/55 backdrop-blur-xl border border-white/80 shadow-[0_20px_50px_rgba(16,42,32,0.18)] rounded-3xl overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
+            <div className="bg-[#3A6353] border-b border-white/25 text-white p-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
-                <div className="w-9 h-9 rounded-full bg-white flex items-center justify-center p-1 overflow-hidden shadow-2xs shrink-0">
+                <div className="w-10 h-10 bg-white rounded-full p-1 shadow-sm flex items-center justify-center">
                   <img
                     src="/logo-gym.jpg"
                     alt="Logo GYM"
@@ -2309,7 +2360,7 @@ export default function App() {
                           "flex";
                       }
                     }}
-                    className="w-full h-full object-contain mix-blend-multiply contrast-110"
+                    className="w-full h-full object-contain opacity-100"
                   />
                   <span
                     style={{ display: "none" }}
@@ -2319,10 +2370,10 @@ export default function App() {
                   </span>
                 </div>
                 <div>
-                  <h4 className="text-xs font-black tracking-wide">
+                  <h4 className="text-xs text-white font-bold tracking-wide">
                     GYM AI COACH
                   </h4>
-                  <p className="text-[10px] text-emerald-100 font-medium">
+                  <p className="text-[10px] text-emerald-50 font-medium opacity-100">
                     Online • Siap membantu
                   </p>
                 </div>
@@ -2335,7 +2386,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#F9F8F3] text-xs">
+            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-transparent text-xs">
               {chatMessages.map((msg, index) => (
                 <div
                   key={index}
@@ -2344,13 +2395,13 @@ export default function App() {
                   }`}
                 >
                   <div
-                    className={`max-w-[85%] p-3 rounded-2xl ${
+                    className={`max-w-[85%] p-3 rounded-2xl break-words ${
                       msg.sender === "user"
-                        ? "bg-[#047857] text-white rounded-br-none font-medium"
-                        : "bg-white border border-stone-200 text-stone-800 rounded-bl-none shadow-2xs font-medium"
+                        ? "bg-[#3A6353] text-white font-medium shadow-sm rounded-br-none"
+                        : "bg-white/95 border border-stone-200/80 shadow-sm text-slate-900 rounded-bl-none font-medium"
                     }`}
                   >
-                    {msg.text}
+                    <FormatGlobalChatMessage text={msg.text} />
                   </div>
                 </div>
               ))}
@@ -2367,19 +2418,19 @@ export default function App() {
 
             <form
               onSubmit={handleSendGlobalChatMessage}
-              className="p-3 bg-white border-t border-stone-100 flex gap-2"
+              className="p-3 bg-white/95 border-t border-stone-200/70 flex gap-2"
             >
               <input
                 type="text"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 placeholder="Tanyakan jadwal gym, gerakan..."
-                className="flex-1 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-xs text-stone-800 focus:outline-none focus:border-emerald-500 font-medium"
+                className="flex-1 bg-white/80 backdrop-blur-sm border border-white/80 rounded-xl px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#4E7A69]/50 font-medium"
               />
               <button
                 type="submit"
                 disabled={isChatLoading || !chatInput.trim()}
-                className="bg-[#047857] hover:bg-[#065f46] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
+                className="bg-[#3A6353] hover:bg-[#2E5043] text-white font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all disabled:opacity-50 cursor-pointer"
               >
                 ➔
               </button>
