@@ -1,8 +1,16 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import jsQR from "jsqr";
 import { supabase } from "../lib/supabaseClient";
 
 const INACTIVITY_LIMIT_MS = 2 * 60 * 60 * 1000; // 2 jam tanpa aktivitas -> auto check-out
+const GYM_OPEN_HOUR = 7; // Buka pukul 07.00
+const GYM_CLOSE_HOUR = 23; // Tutup pukul 23.00
 
 const getLocalDateKey = (dateObj = new Date()) => {
   const year = dateObj.getFullYear();
@@ -66,6 +74,13 @@ const formatMethodDisplayLabel = (rawMethod) => {
   if (m === "daily_code" || m === "code" || m.includes("kode harian")) {
     return "Kode Harian + GPS";
   }
+  if (
+    m === "home_workout" ||
+    m.includes("home workout") ||
+    m.includes("mandiri")
+  ) {
+    return "Home Workout (Minggu)";
+  }
   if (m === "manual_admin") {
     return "Manual Admin";
   }
@@ -93,6 +108,58 @@ const generateConsistentMemberId = (seedStr) => {
   }
   const num = 1000 + (Math.abs(hash) % 9000);
   return `GYM-${num}`;
+};
+
+// Menghasilkan Kode Absensi Unik Khusus Hari Minggu per Akun (tanpa perlu pengaturan admin)
+const generateSundayMemberCode = (seedStr, dateKey) => {
+  const cleanSeed = `${String(seedStr || "guest")
+    .trim()
+    .toLowerCase()}|${dateKey}|SUNDAY-HOMEWORKOUT`;
+  let hash = 2166136261;
+  for (let i = 0; i < cleanSeed.length; i += 1) {
+    hash ^= cleanSeed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const token = Math.abs(hash)
+    .toString(36)
+    .toUpperCase()
+    .padStart(6, "0")
+    .slice(0, 6);
+  return `HW-${token}`;
+};
+
+// Menentukan status operasional absensi berdasarkan hari & jam
+const getGymOperationalStatus = (now = new Date()) => {
+  const day = now.getDay(); // 0 = Minggu, 1 = Senin, ..., 6 = Sabtu
+  const hour = now.getHours();
+
+  // Khusus Hari Minggu -> Mode Home Workout (terbuka sepanjang hari Minggu)
+  if (day === 0) {
+    return {
+      mode: "sunday_home",
+      isSunday: true,
+      isClosedHours: false,
+      isAvailable: true,
+    };
+  }
+
+  // Senin - Sabtu di luar jam 07.00 - 23.00 -> Tutup
+  if (hour < GYM_OPEN_HOUR || hour >= GYM_CLOSE_HOUR) {
+    return {
+      mode: "closed_hours",
+      isSunday: false,
+      isClosedHours: true,
+      isAvailable: false,
+    };
+  }
+
+  // Senin - Sabtu pukul 07.00 - 23.00 -> Absensi Reguler Gym
+  return {
+    mode: "regular_gym",
+    isSunday: false,
+    isClosedHours: false,
+    isAvailable: true,
+  };
 };
 
 // Hitung jarak Haversine dalam meter antara 2 titik koordinat GPS
@@ -163,10 +230,16 @@ export default function Attendance({
   const [authUser, setAuthUser] = useState(null);
   const prevUidRef = useRef(null);
   const [activeMode, setActiveMode] = useState("qr"); // "qr" | "code"
-  const [codeDigits, setCodeDigits] = useState("");
+  const [codeDigits, setCodeDigits] = useState("GYM-");
+  const [sundayCodeInput, setSundayCodeInput] = useState("HW-");
   const [attendanceLogs, setAttendanceLogs] = useState([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Status jam & hari operasional gym (diperbarui real-time setiap 15 detik)
+  const [operationalStatus, setOperationalStatus] = useState(() =>
+    getGymOperationalStatus(),
+  );
 
   // Pesan status & pemberitahuan redirect dari Training.jsx
   const [feedbackError, setFeedbackError] = useState("");
@@ -207,6 +280,16 @@ export default function Attendance({
     resolvedDisplayName ||
     "guest"
   ).toLowerCase();
+
+  const todayStr = getLocalDateKey();
+
+  // Kode unik khusus hari Minggu milik member ini
+  const personalSundayCode = useMemo(() => {
+    return generateSundayMemberCode(
+      resolvedUid || resolvedDisplayName || storageKey,
+      todayStr,
+    );
+  }, [resolvedUid, resolvedDisplayName, storageKey, todayStr]);
 
   const getKeyVariants = useCallback(() => {
     return Array.from(
@@ -312,12 +395,33 @@ export default function Attendance({
     };
   }, [stopQrCamera]);
 
-  // Matikan kamera jika status VIP berubah menjadi non-VIP atau akun dibekukan
+  // Pantau perubahan jam operasional & hari secara real-time
   useEffect(() => {
-    if ((!isVip || isSuspended) && isCameraActive) {
+    const interval = setInterval(() => {
+      setOperationalStatus(getGymOperationalStatus());
+    }, 15000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Matikan kamera jika status VIP dicabut, akun dibekukan, di luar jam buka, atau hari Minggu
+  useEffect(() => {
+    if (
+      (!isVip ||
+        isSuspended ||
+        operationalStatus.isClosedHours ||
+        operationalStatus.isSunday) &&
+      isCameraActive
+    ) {
       stopQrCamera();
     }
-  }, [isVip, isSuspended, isCameraActive, stopQrCamera]);
+  }, [
+    isVip,
+    isSuspended,
+    operationalStatus.isClosedHours,
+    operationalStatus.isSunday,
+    isCameraActive,
+    stopQrCamera,
+  ]);
 
   // Cek real-time apakah akun member dibekukan oleh admin di Supabase
   const verifyAccountNotSuspended = useCallback(
@@ -435,7 +539,7 @@ export default function Attendance({
         }
       }
 
-      const todayStr = getLocalDateKey();
+      const currentTodayStr = getLocalDateKey();
 
       // Muat cache lokal terlebih dahulu agar tampilan instan
       let cached = [];
@@ -477,7 +581,7 @@ export default function Attendance({
 
           // Cek auto check-out jika diam selama 2 jam tanpa aktivitas
           const todayActive = normalized.find(
-            (item) => item.date === todayStr && item.status === "inside",
+            (item) => item.date === currentTodayStr && item.status === "inside",
           );
           if (todayActive) {
             const lastActRaw =
@@ -507,9 +611,11 @@ export default function Attendance({
           }
 
           // Pertahankan data absen hari ini dari cache jika policy SELECT Supabase belum aktif
-          const cachedToday = cached.find((item) => item.date === todayStr);
+          const cachedToday = cached.find(
+            (item) => item.date === currentTodayStr,
+          );
           const serverHasToday = normalized.some(
-            (item) => item.date === todayStr,
+            (item) => item.date === currentTodayStr,
           );
           const finalLogs =
             !serverHasToday && cachedToday
@@ -555,8 +661,13 @@ export default function Attendance({
     };
   }, [loadAttendanceData]);
 
-  // Periksa status GPS perangkat saat halaman dibuka
+  // Periksa status GPS perangkat saat halaman dibuka (hanya pada Senin-Sabtu)
   useEffect(() => {
+    if (operationalStatus.isSunday) {
+      setGpsStatus("not_required");
+      return undefined;
+    }
+
     let isMounted = true;
     fetchCurrentPositionWithFallback()
       .then((coords) => {
@@ -574,14 +685,16 @@ export default function Attendance({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [operationalStatus.isSunday]);
 
-  const todayStr = getLocalDateKey();
   const todayAttendance = attendanceLogs.find(
     (item) => normalizeDateKey(item.date) === todayStr,
   );
   const hasCheckedInToday = Boolean(todayAttendance);
   const isInsideGymToday = todayAttendance?.status === "inside";
+  const isTodayHomeWorkout = Boolean(
+    todayAttendance?.method?.toLowerCase().includes("home workout"),
+  );
 
   // Pengecekan berkala tiap 1 menit untuk auto check-out bila diam 2 jam
   useEffect(() => {
@@ -671,7 +784,7 @@ export default function Attendance({
     ),
   ).length;
 
-  // Validasi radius lokasi gedung gym
+  // Validasi radius lokasi gedung gym (hanya dipanggil saat Senin-Sabtu)
   const validateGymLocation = async () => {
     try {
       let gymLat = null;
@@ -890,10 +1003,10 @@ export default function Attendance({
   };
 
   // Proses utama Check-In (1x per hari per akun VIP)
-  // methodCode standar untuk database: "qr_scan" atau "daily_code"
+  // methodCode standar untuk database: "qr_scan", "daily_code", atau "home_workout"
   const processCheckIn = async (
     methodCode,
-    options = { qrValue: "", dailyCode: "" },
+    options = { qrValue: "", dailyCode: "", sundayCode: "" },
   ) => {
     if (!isVip) {
       handleGoToMembership();
@@ -914,25 +1027,65 @@ export default function Attendance({
         return;
       }
 
-      const geoCheck = await validateGymLocation();
-      if (!geoCheck.ok) {
-        setFeedbackError(geoCheck.message);
-        return;
-      }
+      const liveOperational = getGymOperationalStatus();
+      setOperationalStatus(liveOperational);
 
-      if (options.qrValue) {
-        const qrCheck = await validateQrPayload(options.qrValue);
-        if (!qrCheck.ok) {
-          setFeedbackError(qrCheck.message);
+      if (methodCode === "home_workout") {
+        // Validasi khusus absensi mandiri Hari Minggu (tanpa lokasi GPS)
+        if (!liveOperational.isSunday) {
+          setFeedbackError(
+            "Kode Home Workout hanya berlaku pada hari Minggu saat gym tutup.",
+          );
           return;
         }
-      }
 
-      if (options.dailyCode) {
-        const codeCheck = await validateDailyCodeWithAdmin(options.dailyCode);
-        if (!codeCheck.ok) {
-          setFeedbackError(codeCheck.message);
+        const cleanSundayInput = String(options.sundayCode || "")
+          .trim()
+          .toUpperCase();
+        if (cleanSundayInput !== personalSundayCode) {
+          setFeedbackError(
+            `Kode tidak sesuai. Masukkan kode unik akunmu (${personalSundayCode}) yang tertera di halaman ini.`,
+          );
           return;
+        }
+      } else {
+        // Validasi jam & hari operasional untuk absensi reguler gym (Senin-Sabtu 07.00 - 23.00)
+        if (liveOperational.isSunday) {
+          stopQrCamera();
+          setFeedbackError(
+            "Gym tutup pada hari Minggu. Gunakan Kode Absensi Home Workout pribadi Anda di halaman ini.",
+          );
+          return;
+        }
+
+        if (liveOperational.isClosedHours) {
+          stopQrCamera();
+          setFeedbackError(
+            "Absensi gym sedang tutup. Presensi hanya dapat dilakukan pada Senin–Sabtu pukul 07.00 – 23.00 WIB.",
+          );
+          return;
+        }
+
+        const geoCheck = await validateGymLocation();
+        if (!geoCheck.ok) {
+          setFeedbackError(geoCheck.message);
+          return;
+        }
+
+        if (options.qrValue) {
+          const qrCheck = await validateQrPayload(options.qrValue);
+          if (!qrCheck.ok) {
+            setFeedbackError(qrCheck.message);
+            return;
+          }
+        }
+
+        if (options.dailyCode) {
+          const codeCheck = await validateDailyCodeWithAdmin(options.dailyCode);
+          if (!codeCheck.ok) {
+            setFeedbackError(codeCheck.message);
+            return;
+          }
         }
       }
 
@@ -942,7 +1095,10 @@ export default function Attendance({
       const safeMemberName =
         String(resolvedDisplayName || "Member").trim() || "Member";
       const tokenUsed =
-        options.dailyCode || options.qrValue || "GYM-OFFICIAL-CHECKIN-QR";
+        options.sundayCode ||
+        options.dailyCode ||
+        options.qrValue ||
+        "GYM-OFFICIAL-CHECKIN-QR";
 
       const newEntry = {
         id: Date.now(),
@@ -1020,9 +1176,14 @@ export default function Attendance({
       });
 
       stopQrCamera();
-      setCodeDigits("");
+      setCodeDigits("GYM-");
+      setSundayCodeInput("HW-");
       setRedirectNotice("");
-      setFeedbackSuccess("Check-in berhasil! Selamat berlatih di area gym.");
+      setFeedbackSuccess(
+        methodCode === "home_workout"
+          ? "Absensi Home Workout Minggu berhasil! Menu Latihan sekarang terbuka."
+          : "Check-in berhasil! Selamat berlatih di area gym.",
+      );
       window.dispatchEvent(new Event("storage"));
       window.dispatchEvent(new Event("gym_attendance_updated"));
       window.dispatchEvent(new Event("gym_home_sync"));
@@ -1034,16 +1195,24 @@ export default function Attendance({
     }
   };
 
-  // Submit Kode Harian (awalan GYM- tetap + angka dari user)
+  // Submit Kode Harian Senin-Sabtu (awalan GYM- tetap + angka dari user)
   const handleDailyCodeSubmit = async (e) => {
     e.preventDefault();
     if (!isVip) {
       handleGoToMembership();
       return;
     }
-    if (isSuspended || hasCheckedInToday || isSubmitting) return;
+    if (
+      isSuspended ||
+      hasCheckedInToday ||
+      isSubmitting ||
+      operationalStatus.isClosedHours ||
+      operationalStatus.isSunday
+    ) {
+      return;
+    }
 
-    const cleanDigits = codeDigits.replace(/\D/g, "");
+    const cleanDigits = codeDigits.replace(/^GYM-/i, "").replace(/\D/g, "");
     if (!cleanDigits) {
       setFeedbackError("Masukkan angka kode harian terlebih dahulu.");
       return;
@@ -1053,13 +1222,49 @@ export default function Attendance({
     await processCheckIn("daily_code", { dailyCode: fullCode });
   };
 
+  // Submit Kode Absensi Mandiri Khusus Hari Minggu
+  const handleSundayCodeSubmit = async (e) => {
+    e.preventDefault();
+    if (!isVip) {
+      handleGoToMembership();
+      return;
+    }
+    if (
+      isSuspended ||
+      hasCheckedInToday ||
+      isSubmitting ||
+      !operationalStatus.isSunday
+    ) {
+      return;
+    }
+
+    const cleanSuffix = sundayCodeInput
+      .replace(/^HW-/i, "")
+      .replace(/[^A-Z0-9]/gi, "")
+      .toUpperCase();
+    if (!cleanSuffix) {
+      setFeedbackError(
+        "Masukkan kode unik Home Workout yang tertera di atas terlebih dahulu.",
+      );
+      return;
+    }
+
+    await processCheckIn("home_workout", { sundayCode: `HW-${cleanSuffix}` });
+  };
+
   // Mulai Kamera Pemindai QR Otomatis (BarcodeDetector + fallback jsQR)
   const handleStartQrCamera = async () => {
     if (!isVip) {
       handleGoToMembership();
       return;
     }
-    if (hasCheckedInToday) return;
+    if (
+      hasCheckedInToday ||
+      operationalStatus.isClosedHours ||
+      operationalStatus.isSunday
+    ) {
+      return;
+    }
     setCameraError("");
     setFeedbackError("");
     isProcessingScanRef.current = false;
@@ -1208,7 +1413,11 @@ export default function Attendance({
     }
   };
 
-  const isScannerLocked = !isVip || isSuspended || hasCheckedInToday;
+  const isScannerLocked =
+    !isVip ||
+    isSuspended ||
+    hasCheckedInToday ||
+    operationalStatus.isClosedHours;
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
@@ -1251,82 +1460,94 @@ export default function Attendance({
           <span className="italic font-serif text-[#0e4d35]">harian</span> gym.
         </h1>
         <p className="text-xs text-stone-500 max-w-2xl leading-relaxed">
-          Cukup 1 kali pindai kartu QR di meja kasir atau masukkan kode harian
-          saat tiba di gym. Jam keluar tercatat otomatis saat menyelesaikan
-          minimal 3 alat latihan, diam selama 2 jam, atau meninggalkan area gym.
+          {operationalStatus.isSunday
+            ? "Hari Minggu gedung gym libur operasional. Gunakan kode unik pribadi akunmu di bawah untuk mencatat absensi Home Workout agar menu Latihan terbuka."
+            : "Presensi reguler dibuka Senin–Sabtu pukul 07.00 – 23.00 WIB. Pindai kartu QR di meja kasir atau masukkan kode harian saat tiba di gym."}
         </p>
       </div>
 
       {/* GRID KONTEN UTAMA */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* KOLOM KIRI: PEMINDAI QR / KODE HARIAN ATAU KUNCI VIP / STATUS HADIR */}
+        {/* KOLOM KIRI: PEMINDAI QR / KODE HARIAN ATAU MODE MINGGU / KUNCI VIP / STATUS HADIR */}
         <div className="lg:col-span-7 bg-white rounded-3xl p-6 sm:p-7 border border-stone-200/80 shadow-xs space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <span className="text-[10px] font-black text-stone-400 uppercase tracking-widest block">
-                PEMINDAI LOKASI GYM
+                {operationalStatus.isSunday
+                  ? "ABSENSI MANDIRI HARI MINGGU"
+                  : "PEMINDAI LOKASI GYM"}
               </span>
               <h2 className="text-xl font-serif font-bold text-stone-900">
-                Scan QR atau Kode Harian
+                {operationalStatus.isSunday
+                  ? "Kode Unik Home Workout"
+                  : "Scan QR atau Kode Harian"}
               </h2>
             </div>
 
-            {/* TOMBOL TAB KAMERA QR & KODE HARIAN */}
-            <div
-              title={
-                isSuspended
-                  ? "Akun dibekukan oleh admin. Fitur absensi dinonaktifkan."
-                  : !isVip
-                    ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
-                    : hasCheckedInToday
-                      ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
-                      : "Pilih metode absen"
-              }
-              className={`inline-flex items-center p-1 rounded-2xl border transition-all self-start sm:self-auto ${
-                isScannerLocked
-                  ? "bg-stone-200/80 border-stone-300/80 opacity-45 cursor-not-allowed select-none"
-                  : "bg-stone-100 border-stone-200/80"
-              }`}
-            >
-              <button
-                type="button"
-                disabled={isScannerLocked}
-                onClick={() => {
-                  if (isScannerLocked) return;
-                  setActiveMode("qr");
-                  setFeedbackError("");
-                }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
+            {operationalStatus.isSunday ? (
+              <span className="inline-flex items-center px-3.5 py-1.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-extrabold self-start sm:self-auto">
+                GYM TUTUP · KHUSUS MINGGU
+              </span>
+            ) : (
+              /* TOMBOL TAB KAMERA QR & KODE HARIAN (SENIN - SABTU) */
+              <div
+                title={
+                  isSuspended
+                    ? "Akun dibekukan oleh admin. Fitur absensi dinonaktifkan."
+                    : !isVip
+                      ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
+                      : operationalStatus.isClosedHours
+                        ? "Di luar jam operasional (buka Senin–Sabtu pukul 07.00 – 23.00 WIB)."
+                        : hasCheckedInToday
+                          ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
+                          : "Pilih metode absen"
+                }
+                className={`inline-flex items-center p-1 rounded-2xl border transition-all self-start sm:self-auto ${
                   isScannerLocked
-                    ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
-                    : activeMode === "qr"
-                      ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
-                      : "text-stone-500 hover:text-stone-800 cursor-pointer"
+                    ? "bg-stone-200/80 border-stone-300/80 opacity-45 cursor-not-allowed select-none"
+                    : "bg-stone-100 border-stone-200/80"
                 }`}
               >
-                Kamera QR
-              </button>
+                <button
+                  type="button"
+                  disabled={isScannerLocked}
+                  onClick={() => {
+                    if (isScannerLocked) return;
+                    setActiveMode("qr");
+                    setFeedbackError("");
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                    isScannerLocked
+                      ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
+                      : activeMode === "qr"
+                        ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
+                        : "text-stone-500 hover:text-stone-800 cursor-pointer"
+                  }`}
+                >
+                  Kamera QR
+                </button>
 
-              <button
-                type="button"
-                disabled={isScannerLocked}
-                onClick={() => {
-                  if (isScannerLocked) return;
-                  stopQrCamera();
-                  setActiveMode("code");
-                  setFeedbackError("");
-                }}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  isScannerLocked
-                    ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
-                    : activeMode === "code"
-                      ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
-                      : "text-stone-500 hover:text-stone-800 cursor-pointer"
-                }`}
-              >
-                Kode Harian
-              </button>
-            </div>
+                <button
+                  type="button"
+                  disabled={isScannerLocked}
+                  onClick={() => {
+                    if (isScannerLocked) return;
+                    stopQrCamera();
+                    setActiveMode("code");
+                    setFeedbackError("");
+                  }}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                    isScannerLocked
+                      ? "text-stone-500 bg-transparent cursor-not-allowed pointer-events-none"
+                      : activeMode === "code"
+                        ? "bg-white text-stone-900 shadow-2xs cursor-pointer"
+                        : "text-stone-500 hover:text-stone-800 cursor-pointer"
+                  }`}
+                >
+                  Kode Harian
+                </button>
+              </div>
+            )}
           </div>
 
           {/* PESAN ERROR / SUKSES */}
@@ -1342,7 +1563,7 @@ export default function Attendance({
             </div>
           )}
 
-          {/* KONTEN AREA UTAMA: KUNCI VIP VS SUDAH ABSEN VS PEMINDAI */}
+          {/* KONTEN AREA UTAMA */}
           {!isVip ? (
             /* MODE TERKUNCI UNTUK AKUN GRATIS */
             <div className="bg-[#F7F5EE] border border-amber-200/80 rounded-3xl p-6 sm:p-8 text-center space-y-4">
@@ -1396,11 +1617,15 @@ export default function Attendance({
               <div className="space-y-1">
                 <span className="text-[10px] font-black text-[#0e4d35] uppercase tracking-widest block">
                   {isInsideGymToday
-                    ? "SUDAH HADIR ✓ · BERADA DI AREA GYM"
+                    ? isTodayHomeWorkout
+                      ? "SUDAH HADIR ✓ · SESI HOME WORKOUT AKTIF"
+                      : "SUDAH HADIR ✓ · BERADA DI AREA GYM"
                     : "SUDAH HADIR ✓ · SESI HARI INI SELESAI"}
                 </span>
                 <h3 className="text-2xl sm:text-3xl font-serif font-bold text-stone-900">
-                  Selamat berlatih, {resolvedDisplayName}!
+                  {isTodayHomeWorkout
+                    ? `Selamat berlatih mandiri, ${resolvedDisplayName}!`
+                    : `Selamat berlatih, ${resolvedDisplayName}!`}
                 </h3>
                 <p className="text-xs text-stone-600 font-medium">
                   {formatLongDateID(nowDate)} · Masuk pukul{" "}
@@ -1427,7 +1652,11 @@ export default function Attendance({
                     onClick={handleManualCheckOut}
                     className="bg-white hover:bg-stone-50 text-stone-800 border border-stone-200 text-xs font-bold px-5 py-3 rounded-2xl transition-all cursor-pointer disabled:opacity-50"
                   >
-                    {isSubmitting ? "Memproses..." : "Keluar Gym (Check-Out)"}
+                    {isSubmitting
+                      ? "Memproses..."
+                      : isTodayHomeWorkout
+                        ? "Selesai Latihan (Check-Out)"
+                        : "Keluar Gym (Check-Out)"}
                   </button>
                 ) : (
                   <span className="bg-white/90 text-[#0e4d35] border border-emerald-200 text-xs font-bold px-4 py-3 rounded-2xl">
@@ -1442,8 +1671,127 @@ export default function Attendance({
                 dst.) atau setelah diam 2 jam tanpa aktivitas.
               </p>
             </div>
+          ) : operationalStatus.isClosedHours ? (
+            /* SENIN - SABTU DI LUAR JAM OPERASIONAL (23.00 - 07.00 WIB) */
+            <div className="bg-stone-50 border border-stone-200/90 rounded-3xl p-6 sm:p-8 text-center space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-stone-200/80 text-stone-700 flex items-center justify-center mx-auto">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="w-7 h-7"
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+              </div>
+
+              <div className="space-y-1.5 max-w-md mx-auto">
+                <span className="text-[10px] font-black text-stone-500 uppercase tracking-widest block">
+                  DI LUAR JAM OPERASIONAL
+                </span>
+                <h3 className="text-xl sm:text-2xl font-serif font-bold text-stone-900">
+                  Absensi Gym Sedang Tutup
+                </h3>
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Layanan presensi QR dan kode harian hanya dibuka pada hari{" "}
+                  <strong>Senin – Sabtu pukul 07.00 – 23.00 WIB</strong>.
+                  Silakan lakukan check-in kembali saat gym dibuka pukul 07.00
+                  WIB.
+                </p>
+              </div>
+            </div>
+          ) : operationalStatus.isSunday ? (
+            /* KHUSUS HARI MINGGU: KODE UNIK PRIBADI HOME WORKOUT (TANPA GPS) */
+            <form
+              onSubmit={handleSundayCodeSubmit}
+              className="bg-[#F7F5EE] border border-amber-200/90 rounded-3xl p-6 space-y-4"
+            >
+              <div className="space-y-1">
+                <span className="text-[10px] font-black text-amber-800 uppercase tracking-widest block">
+                  GYM TUTUP (HARI MINGGU) · TANPA LOKASI GPS
+                </span>
+                <h3 className="text-lg font-serif font-bold text-stone-900">
+                  Absensi Mandiri &amp; Home Workout
+                </h3>
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Gedung gym libur setiap hari Minggu. Masukkan{" "}
+                  <strong>Kode Unik Pribadi</strong> akunmu di bawah ini untuk
+                  mencatat absensi mandiri dan membuka akses menu{" "}
+                  <strong>Latihan</strong> di rumah atau tempat latihan lain.
+                </p>
+              </div>
+
+              {/* KARTU KODE UNIK MILIK AKUN MEMBER */}
+              <div className="bg-white border-2 border-dashed border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider block">
+                    KODE UNIK AKUN ANDA HARI INI ({resolvedDisplayName})
+                  </span>
+                  <span className="text-xl font-extrabold tracking-widest text-[#0e4d35] mt-0.5 block">
+                    {personalSundayCode}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isSuspended}
+                  onClick={() => {
+                    setSundayCodeInput(personalSundayCode);
+                    setFeedbackError("");
+                  }}
+                  className="bg-[#EEF4F0] hover:bg-[#dcebe2] text-[#0e4d35] text-xs font-bold px-3.5 py-2 rounded-xl transition-all cursor-pointer self-start sm:self-auto"
+                >
+                  Gunakan Kode Ini
+                </button>
+              </div>
+
+              {/* INPUT KONFIRMASI KODE MINGGU (AWALAN HW- OTOMATIS TERGABUNG) */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <input
+                  type="text"
+                  maxLength={9}
+                  disabled={isSuspended}
+                  value={sundayCodeInput}
+                  onFocus={(e) => {
+                    const len = e.target.value.length;
+                    e.target.setSelectionRange(len, len);
+                  }}
+                  onClick={(e) => {
+                    if (e.target.selectionStart < 3) {
+                      e.target.setSelectionRange(3, 3);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const suffix = e.target.value
+                      .toUpperCase()
+                      .replace(/^HW-?/i, "")
+                      .replace(/[^A-Z0-9]/g, "")
+                      .slice(0, 6);
+                    setSundayCodeInput(`HW-${suffix}`);
+                  }}
+                  className="flex-1 bg-white border-2 border-stone-200 focus:border-[#0e4d35] rounded-2xl px-4 py-3 text-sm font-extrabold text-stone-900 focus:outline-none tracking-widest uppercase disabled:opacity-50"
+                />
+
+                <button
+                  type="submit"
+                  disabled={
+                    isSuspended ||
+                    isSubmitting ||
+                    !sundayCodeInput.replace(/^HW-/i, "").trim()
+                  }
+                  className="bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold px-6 py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer shrink-0"
+                >
+                  {isSubmitting ? "Memproses..." : "Absen & Buka Latihan ✓"}
+                </button>
+              </div>
+            </form>
           ) : activeMode === "qr" ? (
-            /* MODE 1: PEMINDAI KAMERA QR OTOMATIS (VIP) */
+            /* MODE 1: PEMINDAI KAMERA QR OTOMATIS (VIP SENIN-SABTU) */
             <div className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 text-center space-y-4">
               {isCameraActive ? (
                 <div className="space-y-3">
@@ -1526,7 +1874,7 @@ export default function Attendance({
               )}
             </div>
           ) : (
-            /* MODE 2: INPUT KODE HARIAN DENGAN AWALAN TETAP GYM- (VIP) */
+            /* MODE 2: INPUT KODE HARIAN DENGAN AWALAN TETAP GYM- (VIP SENIN-SABTU) */
             <form
               onSubmit={handleDailyCodeSubmit}
               className="bg-stone-50 border border-stone-200/80 rounded-3xl p-6 space-y-4"
@@ -1545,29 +1893,39 @@ export default function Attendance({
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                <div className="flex-1 flex items-center bg-white border-2 border-stone-200 focus-within:border-[#0e4d35] rounded-2xl overflow-hidden transition-all">
-                  <span className="px-4 py-3 bg-[#EEF4F0] text-[#0e4d35] font-extrabold text-sm tracking-wider border-r border-stone-200 select-none">
-                    GYM-
-                  </span>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    maxLength={6}
-                    disabled={isSuspended}
-                    value={codeDigits}
-                    onChange={(e) => {
-                      const onlyDigits = e.target.value.replace(/\D/g, "");
-                      setCodeDigits(onlyDigits);
-                    }}
-                    placeholder="Contoh: 123"
-                    className="w-full px-3.5 py-3 text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none tracking-widest disabled:opacity-50"
-                  />
-                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={10}
+                  disabled={isSuspended}
+                  value={codeDigits}
+                  onFocus={(e) => {
+                    const len = e.target.value.length;
+                    e.target.setSelectionRange(len, len);
+                  }}
+                  onClick={(e) => {
+                    if (e.target.selectionStart < 4) {
+                      e.target.setSelectionRange(4, 4);
+                    }
+                  }}
+                  onChange={(e) => {
+                    const onlyDigits = e.target.value
+                      .toUpperCase()
+                      .replace(/^GYM-?/i, "")
+                      .replace(/\D/g, "")
+                      .slice(0, 6);
+                    setCodeDigits(`GYM-${onlyDigits}`);
+                  }}
+                  className="flex-1 bg-white border-2 border-stone-200 focus:border-[#0e4d35] rounded-2xl px-4 py-3 text-sm font-extrabold text-stone-900 focus:outline-none tracking-widest uppercase disabled:opacity-50"
+                />
 
                 <button
                   type="submit"
-                  disabled={isSuspended || isSubmitting || !codeDigits.trim()}
+                  disabled={
+                    isSuspended ||
+                    isSubmitting ||
+                    !codeDigits.replace(/^GYM-/i, "").replace(/\D/g, "")
+                  }
                   className="bg-[#0e4d35] hover:bg-[#093624] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-bold px-6 py-3.5 rounded-2xl shadow-xs transition-all cursor-pointer shrink-0"
                 >
                   {isSubmitting ? "Memeriksa..." : "Konfirmasi Hadir ✓"}
@@ -1587,7 +1945,7 @@ export default function Attendance({
                 : "bg-white border-stone-200/80 shadow-xs"
             }`}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-black text-stone-500 uppercase tracking-widest">
                 STATUS HARI INI
               </span>
@@ -1641,12 +1999,16 @@ export default function Attendance({
                     </strong>
                   </>
                 ) : !isVip ? (
-                  "Upgrade ke Membership VIP untuk mulai check-in di area gym."
+                  "Upgrade ke Membership VIP untuk mulai check-in."
+                ) : operationalStatus.isSunday ? (
+                  "Masukkan kode unik Home Workout di samping untuk membuka menu Latihan."
+                ) : operationalStatus.isClosedHours ? (
+                  "Absensi ditutup (23.00–07.00 WIB). Dibuka kembali pukul 07.00 WIB."
                 ) : (
-                  "Silakan scan QR atau masukkan kode harian saat tiba."
+                  "Buka pukul 07.00–23.00 WIB. Scan QR atau masukkan kode harian."
                 )}
               </span>
-              {gpsStatus === "denied" && (
+              {!operationalStatus.isSunday && gpsStatus === "denied" && (
                 <span className="text-[10px] font-bold text-amber-700 shrink-0">
                   GPS Diblokir
                 </span>
@@ -1661,47 +2023,95 @@ export default function Attendance({
                 CARA ABSEN
               </span>
               <h3 className="text-lg font-serif font-bold text-stone-900">
-                Tiga langkah cepat
+                {operationalStatus.isSunday
+                  ? "Tiga langkah Home Workout"
+                  : "Tiga langkah cepat"}
               </h3>
             </div>
 
-            <ol className="space-y-3 text-xs text-stone-600 leading-relaxed">
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-                  1
-                </span>
-                <span>
-                  Pastikan status{" "}
-                  <strong className="text-stone-800">Membership VIP</strong>{" "}
-                  aktif dan kamu berada di{" "}
-                  <strong className="text-stone-800">lokasi gedung gym</strong>{" "}
-                  dengan layanan GPS aktif.
-                </span>
-              </li>
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-                  2
-                </span>
-                <span>
-                  Pindai <strong className="text-stone-800">Kartu QR</strong> di
-                  meja resepsionis atau ketik kode harian{" "}
-                  <strong className="text-stone-800">GYM-***</strong> satu kali
-                  saat datang.
-                </span>
-              </li>
-              <li className="flex items-start space-x-3">
-                <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
-                  3
-                </span>
-                <span>
-                  Status berubah menjadi{" "}
-                  <strong className="text-stone-800">Sudah Hadir ✓</strong>.
-                  Lanjutkan ke halaman{" "}
-                  <strong className="text-stone-800">Latihan</strong> untuk
-                  memulai alat dan mencatat progres.
-                </span>
-              </li>
-            </ol>
+            {operationalStatus.isSunday ? (
+              <ol className="space-y-3 text-xs text-stone-600 leading-relaxed">
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <span>
+                    Setiap hari Minggu gedung gym tutup, sehingga{" "}
+                    <strong className="text-stone-800">
+                      pengecekan lokasi GPS dinonaktifkan
+                    </strong>
+                    .
+                  </span>
+                </li>
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <span>
+                    Masukkan{" "}
+                    <strong className="text-stone-800">
+                      Kode Unik Akun ({personalSundayCode})
+                    </strong>{" "}
+                    yang tertera di kotak sebelah kiri lalu konfirmasi hadir.
+                  </span>
+                </li>
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    3
+                  </span>
+                  <span>
+                    Status berubah menjadi{" "}
+                    <strong className="text-stone-800">Sudah Hadir ✓</strong>{" "}
+                    dan menu <strong className="text-stone-800">Latihan</strong>{" "}
+                    langsung terbuka untuk sesi latihan mandiri.
+                  </span>
+                </li>
+              </ol>
+            ) : (
+              <ol className="space-y-3 text-xs text-stone-600 leading-relaxed">
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <span>
+                    Pastikan status{" "}
+                    <strong className="text-stone-800">Membership VIP</strong>{" "}
+                    aktif dan kamu berada di{" "}
+                    <strong className="text-stone-800">
+                      lokasi gedung gym
+                    </strong>{" "}
+                    pada jam operasional (
+                    <strong className="text-stone-800">
+                      07.00 – 23.00 WIB
+                    </strong>
+                    ).
+                  </span>
+                </li>
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <span>
+                    Pindai <strong className="text-stone-800">Kartu QR</strong>{" "}
+                    di meja resepsionis atau ketik kode harian{" "}
+                    <strong className="text-stone-800">GYM-***</strong> satu
+                    kali saat datang.
+                  </span>
+                </li>
+                <li className="flex items-start space-x-3">
+                  <span className="w-6 h-6 rounded-full bg-[#E6F0EC] text-[#0e4d35] font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">
+                    3
+                  </span>
+                  <span>
+                    Status berubah menjadi{" "}
+                    <strong className="text-stone-800">Sudah Hadir ✓</strong>.
+                    Lanjutkan ke halaman{" "}
+                    <strong className="text-stone-800">Latihan</strong> untuk
+                    memulai alat dan mencatat progres.
+                  </span>
+                </li>
+              </ol>
+            )}
           </div>
 
           {/* KARTU 3: KEHADIRAN BULAN INI -> LANGSUNG KE HALAMAN RIWAYAT HADIR */}

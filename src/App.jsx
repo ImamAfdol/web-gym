@@ -1,8 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import {
-  setSessionExpiredHandler,
-  supabase,
-} from "./lib/supabaseClient";
+import { setSessionExpiredHandler, supabase } from "./lib/supabaseClient";
 import LandingPage from "./pages/LandingPage";
 import Login from "./pages/Login";
 import Home from "./pages/Home";
@@ -49,17 +46,15 @@ const FormatGlobalChatMessage = ({ text }) => {
   const lines = String(text).split("\n");
 
   const formatInlineMarkdown = (line) =>
-    line
-      .split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g)
-      .map((part, partIndex) => {
-        if (part.startsWith("**") && part.endsWith("**")) {
-          return <strong key={partIndex}>{part.slice(2, -2)}</strong>;
-        }
-        if (part.startsWith("*") && part.endsWith("*")) {
-          return <em key={partIndex}>{part.slice(1, -1)}</em>;
-        }
-        return part.replace(/\*/g, "");
-      });
+    line.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, partIndex) => {
+      if (part.startsWith("**") && part.endsWith("**")) {
+        return <strong key={partIndex}>{part.slice(2, -2)}</strong>;
+      }
+      if (part.startsWith("*") && part.endsWith("*")) {
+        return <em key={partIndex}>{part.slice(1, -1)}</em>;
+      }
+      return part.replace(/\*/g, "");
+    });
 
   return (
     <div className="break-words leading-relaxed space-y-1.5">
@@ -101,6 +96,7 @@ const EMPTY_SCHEDULE_MAP = {
   Kamis: [],
   Jumat: [],
   Sabtu: [],
+  Minggu: [],
 };
 
 const getTodayDateString = () => {
@@ -374,7 +370,9 @@ export default function App() {
     }
     sessionStorage.setItem("gym_current_view", "login");
     window.history.replaceState(null, "", "/login");
-    setSessionExpiredMessage("Sesi Anda telah berakhir, silakan masuk kembali.");
+    setSessionExpiredMessage(
+      "Sesi Anda telah berakhir, silakan masuk kembali.",
+    );
     setCurrentView("login");
     setUser({ id: "", email: "", fullName: "User" });
     setIsAdmin(false);
@@ -728,16 +726,14 @@ export default function App() {
     async (messages) => {
       if (!user.id) return;
 
-      const { error } = await supabase
-        .from("user_home_states")
-        .upsert(
-          {
-            user_id: user.id,
-            chat_messages: messages,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id" },
-        );
+      const { error } = await supabase.from("user_home_states").upsert(
+        {
+          user_id: user.id,
+          chat_messages: messages,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "user_id" },
+      );
 
       if (error) {
         console.error(
@@ -868,6 +864,7 @@ export default function App() {
             Kamis: Array.isArray(rawSchedule.Kamis) ? rawSchedule.Kamis : [],
             Jumat: Array.isArray(rawSchedule.Jumat) ? rawSchedule.Jumat : [],
             Sabtu: Array.isArray(rawSchedule.Sabtu) ? rawSchedule.Sabtu : [],
+            Minggu: Array.isArray(rawSchedule.Minggu) ? rawSchedule.Minggu : [],
           }
         : EMPTY_SCHEDULE_MAP;
 
@@ -1214,10 +1211,7 @@ export default function App() {
           if (!homeRes.error && homeRes.data) {
             const h = homeRes.data;
 
-            if (
-              Array.isArray(h.chat_messages) &&
-              h.chat_messages.length > 0
-            ) {
+            if (Array.isArray(h.chat_messages) && h.chat_messages.length > 0) {
               setChatMessages(h.chat_messages);
             }
 

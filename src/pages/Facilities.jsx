@@ -372,7 +372,6 @@ export default function Facilities() {
               >
                 Lihat profil &amp; jadwal pelatih →
               </button>
-
             </div>
           </div>
         </div>
@@ -461,16 +460,22 @@ export default function Facilities() {
             </h4>
             <div className="space-y-2.5 text-[11px] leading-relaxed">
               <p>
-                <strong className="text-white">Sesi Pagi (08.00 – 12.00)</strong>
-                {" "}— Didampingi Coach Muhammad Shodiq (Jumat s/d 11.00)
+                <strong className="text-white">
+                  Sesi Pagi (08.00 – 12.00)
+                </strong>{" "}
+                — Didampingi Coach Muhammad Shodiq (Jumat s/d 11.00)
               </p>
               <p>
-                <strong className="text-white">Istirahat Siang (12.00 – 16.00)</strong>
-                {" "}— Gym tutup sementara
+                <strong className="text-white">
+                  Istirahat Siang (12.00 – 16.00)
+                </strong>{" "}
+                — Gym tutup sementara
               </p>
               <p>
-                <strong className="text-white">Sesi Sore &amp; Malam (16.00 – 22.00)</strong>
-                {" "}— Didampingi Coach Muhammad Shodiq (Sabtu s/d 18.00)
+                <strong className="text-white">
+                  Sesi Sore &amp; Malam (16.00 – 22.00)
+                </strong>{" "}
+                — Didampingi Coach Muhammad Shodiq (Sabtu s/d 18.00)
               </p>
             </div>
           </div>

@@ -18,6 +18,7 @@ const FULL_SCHEDULE_DAYS = [
   "Kamis",
   "Jumat",
   "Sabtu",
+  "Minggu",
 ];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
 const MAX_MISSED_EDITABLE_DAYS = 1;
@@ -111,6 +112,7 @@ const createEmptyScheduleMap = () => ({
   Kamis: [],
   Jumat: [],
   Sabtu: [],
+  Minggu: [],
 });
 
 const safeParseJson = (raw, fallback) => {
@@ -291,6 +293,7 @@ export default function Home({
   const todayIndex = todayDateObj.getDay();
   const todayKey = daysMap[todayIndex];
   const todayFullName = fullDaysMap[todayIndex];
+  const isSunday = todayIndex === 0;
   const isWorkoutDayOfWeek = STREAK_DAYS.includes(todayKey);
 
   const getGreeting = () => {
@@ -1451,6 +1454,10 @@ export default function Home({
   );
 
   const todayDateStr = toLocalDateStr(todayDateObj);
+  const isSundayCompleted =
+    isSunday &&
+    workoutDates.includes(todayDateStr) &&
+    !manualUncheckedDatesRef.current.has(todayDateStr);
 
   // Pengumuman aktif saat ini
   const safeAnnIndex =
@@ -1511,8 +1518,10 @@ export default function Home({
             }}
             className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3.5 rounded-2xl shadow-sm transition-all flex items-center space-x-2 cursor-pointer"
           >
-            <span className="text-sm">📷</span>
-            <span>Scan QR absensi gym</span>
+            <span className="text-sm">{isSunday ? "🏠" : "📷"}</span>
+            <span>
+              {isSunday ? "Kode absensi Home Workout" : "Scan QR absensi gym"}
+            </span>
           </button>
         </div>
       </div>
@@ -1676,11 +1685,19 @@ export default function Home({
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#112217] via-[#112217]/70 to-transparent" />
 
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="bg-emerald-800/60 backdrop-blur-md text-emerald-200 border border-emerald-600/30 text-[10px] font-bold uppercase tracking-widest px-3.5 py-1.5 rounded-full">
-              PROGRAM HARI INI · {todayFullName.toUpperCase()}
-            </span>
-            {isWorkoutDayOfWeek && weekStreak[todayKey] === true && (
+          <div className="relative z-10 flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center flex-wrap gap-2">
+              <span className="bg-emerald-800/60 backdrop-blur-md text-emerald-200 border border-emerald-600/30 text-[10px] font-bold uppercase tracking-widest px-3.5 py-1.5 rounded-full">
+                PROGRAM HARI INI · {todayFullName.toUpperCase()}
+              </span>
+              {isSunday && (
+                <span className="bg-amber-500/20 backdrop-blur-md text-amber-200 border border-amber-400/40 text-[10px] font-bold uppercase tracking-widest px-3 py-1.5 rounded-full">
+                  HOME WORKOUT (RUMAH / GYM LAIN)
+                </span>
+              )}
+            </div>
+            {((isWorkoutDayOfWeek && weekStreak[todayKey] === true) ||
+              isSundayCompleted) && (
               <span className="bg-emerald-400 text-stone-950 text-xs font-black px-3 py-1 rounded-full">
                 ✓ SELESAI
               </span>
@@ -1719,13 +1736,13 @@ export default function Home({
           ) : (
             <div className="relative z-10 space-y-3 my-6">
               <h2 className="text-3xl sm:text-5xl font-serif font-bold tracking-tight text-white leading-tight">
-                {isWorkoutDayOfWeek
-                  ? "Hari ini tidak ada program latihan."
-                  : "Hari Minggu tutup."}
+                {isSunday
+                  ? "Gedung gym tutup · Mode Home Workout."
+                  : "Hari ini tidak ada program latihan."}
               </h2>
               <p className="text-xs sm:text-sm text-stone-300 max-w-md leading-relaxed">
-                {!isWorkoutDayOfWeek
-                  ? "Gunakan hari Minggu untuk pemulihan otot (rest day). Jadwal latihan aktif kembali mulai hari Senin."
+                {isSunday
+                  ? "Gedung gym tutup pada hari Minggu, namun kamu tetap bisa berolahraga di rumah atau gym lain menggunakan kode unik Home Workout maupun menambah jadwal hari Minggu di halaman Latihan."
                   : allScheduledEntries.length > 0
                     ? `Tidak ada jadwal latihan yang dipasang untuk hari ${todayFullName}. Kamu bisa beristirahat atau menambahkan jadwal di halaman Latihan.`
                     : "Buat jadwal latihanmu sendiri di halaman Latihan agar otomatis tampil sebagai program hari ini."}
@@ -1937,6 +1954,7 @@ export default function Home({
             <div>
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                 HARI INI · {todayFullName.toUpperCase()}
+                {isSunday ? " (HOME WORKOUT)" : ""}
               </span>
               <h3 className="text-xl font-serif font-bold text-stone-900">
                 Jadwal latihan
@@ -1977,14 +1995,14 @@ export default function Home({
           ) : (
             <div className="bg-stone-50 rounded-2xl p-5 border border-dashed border-stone-200 text-center space-y-1">
               <p className="text-xs font-bold text-stone-700">
-                {isWorkoutDayOfWeek
-                  ? "Hari ini tidak ada program latihan."
-                  : "Hari Minggu tutup."}
+                {isSunday
+                  ? "Belum ada jadwal Home Workout hari Minggu."
+                  : "Hari ini tidak ada program latihan."}
               </p>
               <p className="text-[11px] text-stone-400">
-                {isWorkoutDayOfWeek
-                  ? `Tidak ada jadwal latihan yang dipasang untuk hari ${todayFullName}.`
-                  : "Jadwal latihan aktif kembali mulai hari Senin."}
+                {isSunday
+                  ? "Gedung gym tutup. Kamu bisa beristirahat atau pasang jadwal latihan mandiri hari Minggu di menu Latihan."
+                  : `Tidak ada jadwal latihan yang dipasang untuk hari ${todayFullName}.`}
               </p>
             </div>
           )}
@@ -2164,11 +2182,12 @@ export default function Home({
             ) : (
               <div className="flex items-center justify-between w-full gap-2">
                 <span className="text-xs text-stone-600 font-medium">
-                  Hari Minggu tutup (libur). Tersedia kompensasi centang 1 hari
-                  sebelumnya (Sabtu) jika lupa menyelesaikan latihan kemarin.
+                  Hari Minggu (Home Workout) tidak dihitung dalam streak
+                  Senin–Sabtu. Tersedia kompensasi centang 1 hari sebelumnya
+                  (Sabtu) jika lupa menyelesaikan latihan kemarin.
                 </span>
-                <span className="bg-stone-200/80 text-stone-700 text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full shrink-0">
-                  Tutup
+                <span className="bg-amber-100 text-amber-800 border border-amber-300/70 text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full shrink-0">
+                  Home Workout
                 </span>
               </div>
             )}

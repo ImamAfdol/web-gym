@@ -112,6 +112,7 @@ export default function Progress({
   const [isLoading, setIsLoading] = useState(true);
   const [deletingId, setDeletingId] = useState(null);
   const [logToDelete, setLogToDelete] = useState(null);
+  const [toastMessage, setToastMessage] = useState("");
 
   const [selectedCategory, setSelectedCategory] = useState("Semua Kategori");
   const [isCategoryDropdownOpen, setIsCategoryDropdownOpen] = useState(false);
@@ -123,6 +124,12 @@ export default function Progress({
   const [isToggleAnimating, setIsToggleAnimating] = useState(false);
 
   const categoryDropdownRef = useRef(null);
+  const hasAutoSelectedMetricRef = useRef(false);
+
+  const showToast = useCallback((msg) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(""), 3000);
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -259,6 +266,18 @@ export default function Progress({
     }
   }, [userId, authUserId, readLocalLogs, persistLocalLogs]);
 
+  // Otomatis tampilkan metrik durasi jika seluruh catatan member adalah non-beban / kardio
+  useEffect(() => {
+    if (hasAutoSelectedMetricRef.current || logs.length === 0) return;
+    hasAutoSelectedMetricRef.current = true;
+    const hasAnyWeightData = logs.some(
+      (l) => Number(l.weight) > 0 || Number(l.totalVolume) > 0,
+    );
+    if (!hasAnyWeightData) {
+      setChartMetric("duration");
+    }
+  }, [logs]);
+
   useEffect(() => {
     if (!isVip) return undefined;
     syncProgressLogs();
@@ -337,19 +356,26 @@ export default function Progress({
     try {
       const activeUid = authUserId || userId;
       if (activeUid) {
-        await supabase
+        const { error } = await supabase
           .from("workout_progress_logs")
           .delete()
           .eq("id", logId)
           .eq("user_id", activeUid);
+
+        if (error) {
+          showToast(`Gagal menghapus catatan: ${error.message}`);
+          return;
+        }
       }
 
       const updated = logs.filter((item) => item.id !== logId);
       setLogs(updated);
       persistLocalLogs(updated);
       setLogToDelete(null);
+      showToast("Catatan latihan berhasil dihapus.");
     } catch (err) {
       console.error("Gagal menghapus log progres:", err);
+      showToast("Terjadi kendala saat menghapus catatan.");
     } finally {
       setDeletingId(null);
     }
@@ -556,10 +582,10 @@ export default function Progress({
 
   const chartGeometry = useMemo(() => {
     const width = 680;
-    const height = 220;
+    const height = 224;
     const padLeft = 44;
-    const padRight = 22;
-    const padTop = 22;
+    const padRight = 24;
+    const padTop = 26;
     const padBottom = 34;
     const innerW = width - padLeft - padRight;
     const innerH = height - padTop - padBottom;
@@ -708,6 +734,11 @@ export default function Progress({
           ? `${Math.abs(weeklyDiff)} mnt lebih singkat dari minggu lalu`
           : "Sama seperti minggu lalu (Sen–Min)"
       : "Akumulasi minggu ini (Senin – Minggu)";
+
+  const labelStep =
+    chartGeometry.coords.length > 9
+      ? Math.ceil(chartGeometry.coords.length / 7)
+      : 1;
 
   const renderDesktopLogRow = (item, animDelayMs = 0, animateEntry = false) => {
     const isDailySummary = item.exercise === "Sesi Latihan Harian Selesai";
@@ -858,6 +889,12 @@ export default function Progress({
           animation: progressRowReveal 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
         }
       `}</style>
+
+      {toastMessage && (
+        <div className="fixed bottom-5 right-5 z-50 bg-[#0e382b] text-white text-xs font-bold px-4 py-3 rounded-2xl shadow-xl border border-emerald-700/60">
+          ✓ {toastMessage}
+        </div>
+      )}
 
       {/* HEADER HALAMAN */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -1150,6 +1187,12 @@ export default function Progress({
                   hoveredPointIdx !== null
                     ? hoveredPointIdx === idx
                     : idx === chartGeometry.coords.length - 1;
+                const showDateLabel =
+                  idx === 0 ||
+                  idx === chartGeometry.coords.length - 1 ||
+                  isSelected ||
+                  idx % labelStep === 0;
+
                 return (
                   <g
                     key={pt.date}
@@ -1175,14 +1218,16 @@ export default function Progress({
                     >
                       {pt.value}
                     </text>
-                    <text
-                      x={pt.x}
-                      y={chartGeometry.height - 10}
-                      textAnchor="middle"
-                      className="fill-stone-500 text-[10px] font-semibold"
-                    >
-                      {formatShortIndoDate(pt.date)}
-                    </text>
+                    {showDateLabel && (
+                      <text
+                        x={pt.x}
+                        y={chartGeometry.height - 10}
+                        textAnchor="middle"
+                        className="fill-stone-500 text-[10px] font-semibold"
+                      >
+                        {formatShortIndoDate(pt.date)}
+                      </text>
+                    )}
                   </g>
                 );
               })}

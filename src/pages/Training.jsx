@@ -1,7 +1,15 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "../lib/supabaseClient";
 
-const DAYS_OF_WEEK = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"];
+const DAYS_OF_WEEK = [
+  "Senin",
+  "Selasa",
+  "Rabu",
+  "Kamis",
+  "Jumat",
+  "Sabtu",
+  "Minggu",
+];
 const SHORT_DAYS_MAP = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const STREAK_SHORT_DAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
@@ -418,6 +426,7 @@ const createEmptySchedule = () => ({
   Kamis: [],
   Jumat: [],
   Sabtu: [],
+  Minggu: [],
 });
 
 const normalizeSchedule = (raw) => {
@@ -437,10 +446,7 @@ const normalizeSchedule = (raw) => {
 
 const getDefaultDay = () => {
   const dayIndex = new Date().getDay();
-  if (dayIndex >= 1 && dayIndex <= 6) {
-    return DAYS_OF_WEEK[dayIndex - 1];
-  }
-  return "Senin";
+  return dayIndex === 0 ? "Minggu" : DAYS_OF_WEEK[dayIndex - 1];
 };
 
 const safeParseJson = (raw, fallback) => {
@@ -461,6 +467,7 @@ const DEFAULT_SETS_TEMPLATE = () => [
 
 export default function Training({
   isVip,
+  isSuspended = false,
   userId = "",
   accountKey = "guest",
   onRestrictedClick,
@@ -469,14 +476,8 @@ export default function Training({
   const dayIdxNow = new Date().getDay();
   const todayShortKey = SHORT_DAYS_MAP[dayIdxNow];
   const todayIndonesianDay =
-    dayIdxNow >= 1 && dayIndexCheck(dayIdxNow)
-      ? DAYS_OF_WEEK[dayIdxNow - 1]
-      : null;
-  const isRestDay = todayShortKey === "Min";
-
-  function dayIndexCheck(idx) {
-    return idx >= 1 && idx <= 6;
-  }
+    dayIdxNow === 0 ? "Minggu" : DAYS_OF_WEEK[dayIdxNow - 1];
+  const isSunday = todayShortKey === "Min";
 
   const [authUserId, setAuthUserId] = useState(userId || null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
@@ -549,7 +550,6 @@ export default function Training({
 
   // Status Selesaikan Latihan Hari Ini (terkunci per tanggal YYYY-MM-DD, terhubung ke Home & Attendance)
   const [isTodayCompleted, setIsTodayCompleted] = useState(() => {
-    if (isRestDay) return false;
     const todayStr = getLocalDateKey();
     const initialKey = (userId || accountKey || "guest").toLowerCase();
     const dates = safeParseJson(
@@ -577,6 +577,7 @@ export default function Training({
   const [showCompleteTodayModal, setShowCompleteTodayModal] = useState(false);
   const [autoCompleteBanner, setAutoCompleteBanner] = useState("");
   const manualUncompletedDateRef = useRef("");
+  const completeWorkflowLockRef = useRef({ key: "", ts: 0 });
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
   const [customWorkouts, setCustomWorkouts] = useState([]);
@@ -1159,6 +1160,19 @@ export default function Training({
       const now = new Date();
       const todayStr = getLocalDateKey(now);
       const currentWeekId = getMondayWeekId(now);
+      const nowMs = now.getTime();
+
+      if (shouldComplete) {
+        if (
+          completeWorkflowLockRef.current.key === todayStr &&
+          nowMs - completeWorkflowLockRef.current.ts < 5000
+        ) {
+          return;
+        }
+        completeWorkflowLockRef.current = { key: todayStr, ts: nowMs };
+      } else {
+        completeWorkflowLockRef.current = { key: "", ts: 0 };
+      }
 
       let activeUid = authUserId || userId;
       if (!activeUid) {
@@ -1212,7 +1226,7 @@ export default function Training({
         localStorage.setItem(`gym_week_streak_id_${k}`, currentWeekId);
       });
 
-      setIsTodayCompleted(isRestDay ? false : shouldComplete);
+      setIsTodayCompleted(shouldComplete);
 
       if (activeUid) {
         const uidKey = activeUid.toLowerCase();
@@ -1368,7 +1382,6 @@ export default function Training({
       authUserId,
       userId,
       accountKey,
-      isRestDay,
       isVip,
       userSchedule,
       writeSharedLocalJson,
@@ -1424,12 +1437,10 @@ export default function Training({
         : 0;
 
       const isLockedDoneToday =
-        !isRestDay &&
-        ((Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
-          (Array.isArray(completedDates) &&
-            completedDates.includes(todayStr)) ||
-          todayCountInHistory >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
-          Boolean(streak[todayShortKey]));
+        (Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
+        (Array.isArray(completedDates) && completedDates.includes(todayStr)) ||
+        todayCountInHistory >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
+        Boolean(streak[todayShortKey]);
 
       setFavorites(fav && typeof fav === "object" ? fav : {});
       setCustomWorkouts(Array.isArray(custom) ? custom : []);
@@ -1440,7 +1451,7 @@ export default function Training({
 
       return { fav, custom, schedule, history, streak };
     },
-    [isRestDay, todayShortKey],
+    [todayShortKey],
   );
 
   const resetTransientUiState = useCallback(() => {
@@ -1464,7 +1475,6 @@ export default function Training({
 
   const latestLoadHelpersRef = useRef({
     todayShortKey,
-    isRestDay,
     checkLocalAttendanceToday,
     applyLocalTrainingCache,
     restoreActiveSessionForKey,
@@ -1476,7 +1486,6 @@ export default function Training({
   useEffect(() => {
     latestLoadHelpersRef.current = {
       todayShortKey,
-      isRestDay,
       checkLocalAttendanceToday,
       applyLocalTrainingCache,
       restoreActiveSessionForKey,
@@ -1498,7 +1507,6 @@ export default function Training({
 
       const {
         todayShortKey: curTodayShortKey,
-        isRestDay: curIsRestDay,
         checkLocalAttendanceToday: curCheckLocalAtt,
         applyLocalTrainingCache: curApplyCache,
         restoreActiveSessionForKey: curRestoreSession,
@@ -1545,7 +1553,7 @@ export default function Training({
               .eq("workout_date", todayStr),
             supabase
               .from("gym_attendance_logs")
-                .select("id")
+              .select("id")
               .eq("user_id", uid)
               .eq("check_in_date", todayStr)
               .limit(1)
@@ -1602,14 +1610,13 @@ export default function Training({
           ).length;
 
           const isDoneToday =
-            !curIsRestDay &&
-            (cloudWorkoutDates.includes(todayStr) ||
-              localCompletedDates.includes(todayStr) ||
-              localWorkoutDates.includes(todayStr) ||
-              hasManualSummaryLogToday ||
-              hasSameDayTrainingStreak ||
-              cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
-              historyTodayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD);
+            cloudWorkoutDates.includes(todayStr) ||
+            localCompletedDates.includes(todayStr) ||
+            localWorkoutDates.includes(todayStr) ||
+            hasManualSummaryLogToday ||
+            hasSameDayTrainingStreak ||
+            cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
+            historyTodayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD;
 
           const mergedDates = isDoneToday
             ? Array.from(
@@ -1653,12 +1660,11 @@ export default function Training({
           }
         } else {
           const isDoneToday =
-            !curIsRestDay &&
-            (cloudWorkoutDates.includes(todayStr) ||
-              localCompletedDates.includes(todayStr) ||
-              localWorkoutDates.includes(todayStr) ||
-              hasManualSummaryLogToday ||
-              cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD);
+            cloudWorkoutDates.includes(todayStr) ||
+            localCompletedDates.includes(todayStr) ||
+            localWorkoutDates.includes(todayStr) ||
+            hasManualSummaryLogToday ||
+            cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD;
           setIsTodayCompleted(isDoneToday);
 
           await supabase.from("user_training_data").upsert(
@@ -1740,10 +1746,6 @@ export default function Training({
         });
       }
 
-      if (isRestDay) {
-        setIsTodayCompleted(false);
-        return;
-      }
       const todayStr = getLocalDateKey();
       const keys = getKeyVariants();
       const isDone = keys.some((k) => {
@@ -1790,14 +1792,11 @@ export default function Training({
   }, [
     getKeyVariants,
     todayShortKey,
-    isRestDay,
     checkLocalAttendanceToday,
     verifyCheckedInToday,
   ]);
 
   useEffect(() => {
-    if (isRestDay) return;
-
     const todayStr = getLocalDateKey();
     if (manualUncompletedDateRef.current === todayStr) return;
 
@@ -1812,19 +1811,14 @@ export default function Training({
         `🎉 ${todayCount} latihan hari ini selesai! Status latihan otomatis ditandai selesai di Beranda & jam keluar absensi gym tercatat.`,
       );
     }
-  }, [
-    workoutHistory,
-    isRestDay,
-    isTodayCompleted,
-    completeTodayWorkoutWorkflow,
-  ]);
+  }, [workoutHistory, isTodayCompleted, completeTodayWorkoutWorkflow]);
 
   const handleConfirmToggleCompleteToday = async () => {
     if (!isVip) {
       if (onRestrictedClick) onRestrictedClick();
       return;
     }
-    if (isRestDay || !hasCheckedInToday || isUpdatingTodayStatus) return;
+    if (!hasCheckedInToday || isUpdatingTodayStatus) return;
     setIsUpdatingTodayStatus(true);
     try {
       const nextStatus = !isTodayCompleted;
@@ -2024,6 +2018,10 @@ export default function Training({
     options = {},
   ) => {
     if (!workout) return;
+    if (isSuspended) {
+      if (setActiveMenu) setActiveMenu("Attendance");
+      return;
+    }
     if (!isVip) {
       if (onRestrictedClick) onRestrictedClick();
       return;
@@ -2040,7 +2038,9 @@ export default function Training({
         if (!hasCheckedIn) {
           sessionStorage.setItem(
             "gym_checkin_required_notice",
-            "Kamu wajib melakukan Check-In QR atau Kode Harian di lokasi gym terlebih dahulu sebelum memulai latihan.",
+            isSunday
+              ? "Hari Minggu gedung gym tutup (khusus latihan mandiri di rumah atau gym lain). Masukkan Kode Unik Home Workout milik akunmu di halaman Absensi terlebih dahulu untuk membuka menu Latihan."
+              : "Kamu wajib melakukan Check-In QR atau Kode Harian di lokasi gym terlebih dahulu sebelum memulai latihan.",
           );
           if (setActiveMenu) {
             setActiveMenu("Attendance");
@@ -2582,7 +2582,7 @@ export default function Training({
 
   // INTI PENYIMPANAN SESI ALAT + AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI KE-4, KE-5, KE-6
   const persistCurrentSession = async () => {
-    if (!selectedWorkout) return;
+    if (!selectedWorkout || isSuspended) return;
 
     const mode = getWorkoutMode(selectedWorkout);
     const now = new Date();
@@ -2832,7 +2832,7 @@ export default function Training({
       cloudTodayWorkoutCount,
     );
 
-    if (!isRestDay && totalTodayWorkouts >= AUTO_COMPLETE_WORKOUT_THRESHOLD) {
+    if (totalTodayWorkouts >= AUTO_COMPLETE_WORKOUT_THRESHOLD) {
       setIsTodayCompleted(true);
 
       const existingWorkoutDates = safeParseJson(
@@ -4776,6 +4776,61 @@ export default function Training({
         </div>
       )}
 
+      {isSunday && (
+        <div
+          className={`rounded-2xl px-4 py-3.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 border shadow-2xs ${
+            hasCheckedInToday
+              ? "bg-[#EEF4F0] border-emerald-900/15 text-stone-800"
+              : "bg-amber-50 border-amber-300/80 text-amber-950"
+          }`}
+        >
+          <div className="space-y-0.5">
+            <span
+              className={`text-[10px] font-black uppercase tracking-widest block ${
+                hasCheckedInToday ? "text-[#0e4d35]" : "text-amber-700"
+              }`}
+            >
+              {hasCheckedInToday
+                ? "INFO HARI MINGGU · MODE RUMAH / GYM LAIN AKTIF"
+                : "INFO HARI MINGGU · GEDUNG GYM TUTUP"}
+            </span>
+            <p className="leading-relaxed font-medium">
+              {hasCheckedInToday ? (
+                <>
+                  Gedung gym tutup hari ini. Absensi Home Workout sudah aktif —
+                  selamat menjalani latihan mandiri di{" "}
+                  <strong className="text-stone-900">
+                    rumah atau gym lain
+                  </strong>
+                  !
+                </>
+              ) : (
+                <>
+                  Hari Minggu gedung gym libur/tutup. Sesi hari ini khusus untuk{" "}
+                  <strong className="text-stone-900">
+                    latihan mandiri di rumah atau gym lain
+                  </strong>
+                  .{" "}
+                  {isVip
+                    ? "Masukkan Kode Unik Home Workout di halaman Absensi terlebih dahulu untuk membuka pencatat latihan."
+                    : "Upgrade VIP dan masukkan Kode Unik Home Workout di halaman Absensi untuk mencatat sesi."}
+                </>
+              )}
+            </p>
+          </div>
+
+          {isVip && !hasCheckedInToday && setActiveMenu && (
+            <button
+              type="button"
+              onClick={() => setActiveMenu("Attendance")}
+              className="bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold px-3.5 py-2 rounded-xl transition-all shrink-0 self-start sm:self-center cursor-pointer shadow-2xs"
+            >
+              Ke Halaman Absensi ➔
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center flex-wrap gap-2">
@@ -4811,32 +4866,29 @@ export default function Training({
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            disabled={
-              isVip &&
-              (isRestDay || !hasCheckedInToday || isUpdatingTodayStatus)
-            }
+            disabled={isVip && (!hasCheckedInToday || isUpdatingTodayStatus)}
             onClick={() => {
               if (!isVip) {
                 if (onRestrictedClick) onRestrictedClick();
                 return;
               }
-              if (!isRestDay && hasCheckedInToday) {
+              if (hasCheckedInToday) {
                 setShowCompleteTodayModal(true);
               }
             }}
             title={
               !isVip
                 ? "Fitur khusus Member VIP"
-                : isRestDay
-                  ? "Hari Minggu adalah hari istirahat"
-                  : !hasCheckedInToday
-                    ? "Lakukan absensi terlebih dahulu untuk mengaktifkan tombol ini"
-                    : ""
+                : !hasCheckedInToday
+                  ? isSunday
+                    ? "Masukkan Kode Unik Home Workout di halaman Absensi terlebih dahulu"
+                    : "Lakukan absensi terlebih dahulu untuk mengaktifkan tombol ini"
+                  : ""
             }
             className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center space-x-2 border ${
               !isVip
                 ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300/80 cursor-pointer shadow-2xs"
-                : isRestDay || !hasCheckedInToday
+                : !hasCheckedInToday
                   ? "bg-stone-100 text-stone-400 border-stone-200 cursor-not-allowed opacity-75"
                   : isTodayCompleted
                     ? "bg-emerald-50 text-[#0e4d35] border-emerald-300 hover:bg-emerald-100 cursor-pointer shadow-2xs"
@@ -4846,13 +4898,13 @@ export default function Training({
             <span>
               {!isVip
                 ? "Selesaikan Latihan Hari Ini (VIP)"
-                : isRestDay
-                  ? "Hari Istirahat (Minggu)"
-                  : !hasCheckedInToday
-                    ? "Selesaikan Latihan Hari Ini"
-                    : isTodayCompleted
-                      ? "✓ Latihan Hari Ini Selesai"
-                      : "Selesaikan Latihan Hari Ini"}
+                : !hasCheckedInToday
+                  ? isSunday
+                    ? "Absen Minggu Dulu (Home Workout)"
+                    : "Selesaikan Latihan Hari Ini"
+                  : isTodayCompleted
+                    ? "✓ Latihan Hari Ini Selesai"
+                    : "Selesaikan Latihan Hari Ini"}
             </span>
           </button>
 
@@ -5083,7 +5135,7 @@ export default function Training({
                 <button
                   type="button"
                   onClick={() => setScheduleTargetWorkout(item)}
-                  title="Atur Jadwal Latihan Senin - Sabtu"
+                  title="Atur Jadwal Latihan Senin - Minggu"
                   className={`px-3 py-3 rounded-2xl text-xs font-bold transition-all cursor-pointer border shrink-0 ${
                     isScheduledAnyDay
                       ? "bg-emerald-50 text-[#0e4d35] border-emerald-200 hover:bg-emerald-100"
@@ -5116,7 +5168,7 @@ export default function Training({
       </div>
 
       {/* MODAL KONFIRMASI SELESAIKAN LATIHAN HARI INI */}
-      {isVip && showCompleteTodayModal && hasCheckedInToday && !isRestDay && (
+      {isVip && showCompleteTodayModal && hasCheckedInToday && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-stone-200 shadow-2xl space-y-5 animate-in zoom-in-95 duration-150">
             <div className="flex items-start justify-between gap-3">
@@ -5554,7 +5606,7 @@ export default function Training({
                   {scheduleTargetWorkout.title}
                 </h3>
                 <p className="text-xs text-stone-500">
-                  Pilih hari latihan (Senin – Sabtu):
+                  Pilih hari latihan (Senin – Minggu):
                 </p>
               </div>
               <button
@@ -5572,6 +5624,7 @@ export default function Training({
                   (item) =>
                     String(item.id) === String(scheduleTargetWorkout.id),
                 );
+                const isSundayOption = day === "Minggu";
                 return (
                   <button
                     key={day}
@@ -5581,6 +5634,8 @@ export default function Training({
                       setSelectedScheduleDay(day);
                     }}
                     className={`p-3 rounded-2xl border text-left flex items-center justify-between transition-all cursor-pointer ${
+                      isSundayOption ? "col-span-2" : ""
+                    } ${
                       isAdded
                         ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-xs"
                         : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
@@ -5589,12 +5644,22 @@ export default function Training({
                     <div>
                       <span className="text-xs font-bold block">{day}</span>
                       <span
-                        className={`text-[10px] ${
+                        className={`text-[10px] block ${
                           isAdded ? "text-emerald-200" : "text-stone-400"
                         }`}
                       >
                         {(userSchedule[day] || []).length} alat terjadwal
                       </span>
+                      {isSundayOption && (
+                        <span
+                          className={`text-[10px] font-semibold block mt-0.5 ${
+                            isAdded ? "text-amber-200" : "text-amber-700"
+                          }`}
+                        >
+                          Gedung gym tutup · Latihan mandiri di rumah atau gym
+                          lain
+                        </span>
+                      )}
                     </div>
                     <span className="text-sm font-bold">
                       {isAdded ? "✓" : "+"}
@@ -5635,7 +5700,7 @@ export default function Training({
                   )}
                 </div>
                 <p className="text-xs text-stone-500 mt-0.5">
-                  Pilih hari Senin – Sabtu untuk melihat &amp; mengatur urutan
+                  Pilih hari Senin – Minggu untuk melihat &amp; mengatur urutan
                   alat
                 </p>
               </div>
@@ -5648,16 +5713,17 @@ export default function Training({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+            <div className="grid grid-cols-3 sm:grid-cols-7 gap-1.5">
               {DAYS_OF_WEEK.map((day) => {
                 const count = (userSchedule[day] || []).length;
                 const isSelected = selectedScheduleDay === day;
+                const isSundayTab = day === "Minggu";
                 return (
                   <button
                     key={day}
                     type="button"
                     onClick={() => setSelectedScheduleDay(day)}
-                    className={`py-2 px-2 rounded-xl text-center transition-all cursor-pointer border ${
+                    className={`py-2 px-2 rounded-xl text-center transition-all cursor-pointer border flex flex-col justify-center ${
                       isSelected
                         ? "bg-[#0e4d35] text-white border-[#0e4d35] shadow-2xs"
                         : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
@@ -5665,16 +5731,33 @@ export default function Training({
                   >
                     <span className="text-[11px] font-bold block">{day}</span>
                     <span
-                      className={`text-[10px] font-extrabold ${
+                      className={`text-[10px] font-extrabold block ${
                         isSelected ? "text-emerald-200" : "text-stone-400"
                       }`}
                     >
                       {count} alat
                     </span>
+                    {isSundayTab && (
+                      <span
+                        className={`text-[9px] font-bold block leading-tight mt-0.5 ${
+                          isSelected ? "text-amber-200" : "text-amber-700"
+                        }`}
+                      >
+                        Rumah / gym lain
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
+
+            {selectedScheduleDay === "Minggu" && (
+              <div className="bg-amber-50/90 border border-amber-200/80 rounded-2xl px-3.5 py-2.5 text-[11px] text-amber-900 font-medium leading-relaxed">
+                <strong>Jadwal Hari Minggu:</strong> Gedung gym tutup. Sesi ini
+                ditujukan untuk latihan mandiri di{" "}
+                <strong>rumah atau gym lain</strong>.
+              </div>
+            )}
 
             {selectedDayItems.length === 0 ? (
               <div className="text-center py-8 space-y-2 bg-stone-50 rounded-2xl border border-stone-200/70 px-4">

@@ -80,21 +80,33 @@ const formatCompactIndoDate = (dateStr) => {
 };
 
 const normalizeMethodLabel = (method) => {
-  if (method === "qr_scan") return "Scan QR Meja Gym";
-  if (method === "daily_code") return "Kode Harian Gym";
+  const m = String(method || "")
+    .toLowerCase()
+    .trim();
+  if (m === "qr_scan" || m.includes("scan qr")) return "Scan QR Meja Gym";
+  if (m === "daily_code" || m.includes("kode harian")) return "Kode Harian Gym";
+  if (m === "home_workout" || m.includes("home workout")) {
+    return "Home Workout (Minggu)";
+  }
+  if (m === "manual_admin" || m.includes("manual admin")) return "Manual Admin";
   return method || "Scan QR Meja Gym";
 };
+
+const isHomeWorkoutMethod = (methodLabel) =>
+  String(methodLabel || "")
+    .toLowerCase()
+    .includes("home workout");
 
 const mapAnyRecordToLog = (row) => {
   const date = normalizeDateKey(row.check_in_date || row.date);
   const checkedInAt =
-    row.check_in_time ||
     row.checked_in_at ||
     row.checkedInAt ||
     row.created_at ||
+    row.check_in_time ||
     null;
   const checkedOutAt =
-    row.check_out_time || row.checked_out_at || row.checkedOutAt || null;
+    row.checked_out_at || row.checkedOutAt || row.check_out_time || null;
 
   const startClock =
     extractClockHHMM(checkedInAt) || extractClockHHMM(row.time) || "--:--";
@@ -530,12 +542,16 @@ export default function AttendanceHistory({
     calendarCells.push({ dayNum, dateKey });
   }
 
-  const attendanceMap = new Map(
-    attendanceLogs.map((entry) => [entry.date, entry]),
-  );
+  // Pertahankan catatan terbaru di urutan atas agar tidak tertimpa entri lama pada tanggal yang sama
+  const attendanceMap = new Map();
+  attendanceLogs.forEach((entry) => {
+    if (entry?.date && !attendanceMap.has(entry.date)) {
+      attendanceMap.set(entry.date, entry);
+    }
+  });
 
   const activeMonthPrefix = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}`;
-  const monthlyLogs = attendanceLogs.filter((entry) =>
+  const monthlyLogs = Array.from(attendanceMap.values()).filter((entry) =>
     entry.date.startsWith(activeMonthPrefix),
   );
 
@@ -555,8 +571,8 @@ export default function AttendanceHistory({
             <span className="italic font-serif text-[#0e4d35]">Hadir.</span>
           </h1>
           <p className="text-xs sm:text-sm text-stone-500">
-            Pantau tanggal kehadiranmu di gym berdasarkan hari, bulan, dan
-            tahun.
+            Pantau tanggal kehadiranmu di gym maupun sesi latihan mandiri
+            berdasarkan hari, bulan, dan tahun.
           </p>
         </div>
 
@@ -678,7 +694,7 @@ export default function AttendanceHistory({
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex items-center space-x-2">
                 <span className="w-3.5 h-3.5 rounded-md bg-[#E6F0EC] border border-emerald-300 inline-block" />
-                <span>Hadir di Gym</span>
+                <span>Tercatat Hadir</span>
               </div>
               <div className="flex items-center space-x-2">
                 <span className="w-3.5 h-3.5 rounded-md bg-[#0e4d35] inline-block" />
@@ -708,11 +724,14 @@ export default function AttendanceHistory({
               <div className="space-y-2.5">
                 {recentVisits.map((visit, idx) => {
                   const startTime = visit.time;
+                  const isStillInsideToday =
+                    visit.date === todayKey && visit.status === "inside";
                   const endTime = visit.checkOutTime
                     ? visit.checkOutTime
-                    : visit.date === todayKey
+                    : isStillInsideToday
                       ? "Aktif"
                       : null;
+                  const isHomeWorkout = isHomeWorkoutMethod(visit.method);
 
                   return (
                     <div
@@ -732,8 +751,10 @@ export default function AttendanceHistory({
                       <span className="text-xs font-extrabold text-[#0e4d35] shrink-0">
                         {visit.durationMinutes
                           ? `${visit.durationMinutes} mnt`
-                          : visit.date === todayKey
-                            ? "Sedang di gym"
+                          : isStillInsideToday
+                            ? isHomeWorkout
+                              ? "Home Workout"
+                              : "Sedang di gym"
                             : "Hadir"}
                       </span>
                     </div>
@@ -772,7 +793,10 @@ export default function AttendanceHistory({
               <div className="bg-[#E6F0EC] border border-emerald-300 rounded-2xl p-3.5 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-black text-[#0e4d35]">
-                    ✓ Hadir di Gym
+                    ✓{" "}
+                    {isHomeWorkoutMethod(selectedRecord.method)
+                      ? "Home Workout (Minggu)"
+                      : "Hadir di Gym"}
                   </span>
                   <span className="text-[11px] font-bold bg-white text-[#0e4d35] px-2.5 py-0.5 rounded-full">
                     {selectedRecord.time}

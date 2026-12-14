@@ -151,10 +151,55 @@ const formatCheckInTimeOnly = (log) => {
   return str;
 };
 
-const formatAttendanceMethodLabel = (method) => {
+const isSundayDateString = (dateStr) => {
+  if (!dateStr) return false;
+  const cleanDate = String(dateStr).slice(0, 10);
+  const d = new Date(`${cleanDate}T00:00:00`);
+  return !Number.isNaN(d.getTime()) && d.getDay() === 0;
+};
+
+const isSundayWeeklyAttendance = (log) => {
+  if (!log) return false;
+  const m = String(log.method || "")
+    .toLowerCase()
+    .trim();
+  if (
+    m === "sunday_code" ||
+    m === "weekly_code" ||
+    m === "sunday_weekly_code" ||
+    m === "personal_code" ||
+    m === "member_code" ||
+    m.includes("minggu") ||
+    m.includes("sunday") ||
+    m.includes("weekly")
+  ) {
+    return true;
+  }
+  return (
+    isSundayDateString(log.check_in_date) &&
+    m !== "manual_admin" &&
+    m !== "qr_scan" &&
+    m !== "daily_code"
+  );
+};
+
+const formatAttendanceMethodLabel = (method, log = null) => {
   const m = String(method || "")
     .toLowerCase()
     .trim();
+  if (
+    m === "sunday_code" ||
+    m === "weekly_code" ||
+    m === "sunday_weekly_code" ||
+    m === "personal_code" ||
+    m === "member_code" ||
+    m.includes("minggu") ||
+    m.includes("sunday") ||
+    m.includes("weekly") ||
+    (log && isSundayWeeklyAttendance(log))
+  ) {
+    return "Kode Mingguan Akun (Hari Minggu)";
+  }
   if (m === "qr_scan" || m === "qr" || m.includes("kamera qr")) {
     return "Scan QR + GPS";
   }
@@ -162,7 +207,9 @@ const formatAttendanceMethodLabel = (method) => {
     return "Kode Harian + GPS";
   }
   if (m === "manual_admin") {
-    return "Manual Admin";
+    return log && isSundayDateString(log.check_in_date)
+      ? "Manual Admin (Hari Minggu)"
+      : "Manual Admin";
   }
   return "Absensi Member (QR / Kode)";
 };
@@ -859,10 +906,26 @@ export default function AdminDashboard({
 
   useEffect(() => {
     fetchAllAdminData(false);
+
+    const attendanceChannel = supabase
+      .channel("admin-gym-attendance-sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_attendance_logs" },
+        () => {
+          fetchAllAdminData(true);
+        },
+      )
+      .subscribe();
+
     const interval = setInterval(() => {
       fetchAllAdminData(true);
     }, 20000);
-    return () => clearInterval(interval);
+
+    return () => {
+      clearInterval(interval);
+      supabase.removeChannel(attendanceChannel);
+    };
   }, [fetchAllAdminData]);
 
   if (!isAdmin) {
@@ -897,6 +960,7 @@ export default function AdminDashboard({
   const nowMs = Date.now();
   const todayStr = getTodayDateString();
   const currentMonthPrefix = todayStr.slice(0, 7);
+  const isSundayToday = isSundayDateString(todayStr);
 
   const autoTimeoutMs =
     (Number(gymSettings.auto_checkout_minutes) || 120) * 60 * 1000;
@@ -992,8 +1056,10 @@ export default function AdminDashboard({
   const dailyChartData = dayLabels.map((label, idx) => {
     const targetDow = idx === 6 ? 0 : idx + 1;
     const count = filteredChartLogs.filter((l) => {
-      const d = new Date(`${l.check_in_date}T00:00:00`);
-      return d.getDay() === targetDow;
+      const cleanDate = String(l.check_in_date || "").slice(0, 10);
+      if (!cleanDate) return false;
+      const d = new Date(`${cleanDate}T00:00:00`);
+      return !Number.isNaN(d.getTime()) && d.getDay() === targetDow;
     }).length;
     const isToday = currentDow === targetDow;
     return { label, count, isToday };
@@ -1125,8 +1191,18 @@ export default function AdminDashboard({
               ? `<tr><td colspan="6">Belum ada kehadiran pada periode ini</td></tr>`
               : reportLogs
                   .map(
-                    (l) =>
-                      `<tr><td>${formatHariTanggalBulan(l.check_in_date)}</td><td>${l.member_name}</td><td>${l.member_email || "-"}</td><td>${l.is_vip ? "VIP" : "Gratis"}</td><td>${formatCheckInTimeOnly(l)}</td><td>${formatAttendanceMethodLabel(l.method)}</td></tr>`,
+                    (l) => `<tr>
+                      <td>${formatHariTanggalBulan(l.check_in_date)}</td>
+                      <td>${l.member_name}</td>
+                      <td>${l.member_email || "-"}</td>
+                      <td>${l.is_vip ? "VIP" : "Gratis"}</td>
+                      <td>${formatCheckInTimeOnly(l)}</td>
+                      <td>${formatAttendanceMethodLabel(l.method, l)}${
+                        isSundayWeeklyAttendance(l) && l.qr_token_used
+                          ? ` (${l.qr_token_used})`
+                          : ""
+                      }</td>
+                    </tr>`,
                   )
                   .join("")
           }
@@ -1272,8 +1348,8 @@ export default function AdminDashboard({
           check_in_time: timeString,
           checked_in_at: new Date().toISOString(),
           status: "inside",
-          method: "manual_admin",
-          qr_token_used: activeDailyCode,
+          method: isSundayToday ? "sunday_weekly_code" : "manual_admin",
+          qr_token_used: isSundayToday ? "MINGGU-ADMIN" : activeDailyCode,
         },
       ])
       .select()
@@ -2196,7 +2272,9 @@ export default function AdminDashboard({
                   onClick={() => setActiveNav("qr")}
                   className="bg-white hover:bg-[#E3F1EA] border border-stone-200/90 text-[#0e4d35] font-bold text-xs px-4 py-2.5 rounded-full transition-all hover:-translate-y-0.5 cursor-pointer"
                 >
-                  QR &amp; Kode Harian ({activeDailyCode})
+                  {isSundayToday
+                    ? "Absensi Minggu (Kode Mingguan Akun)"
+                    : `QR & Kode Harian (${activeDailyCode})`}
                 </button>
 
                 <button
@@ -2420,33 +2498,45 @@ export default function AdminDashboard({
                   </div>
                 ) : (
                   <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
-                    {todayLogs.slice(0, 6).map((log) => (
-                      <div
-                        key={log.id}
-                        className="px-4 py-3 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-2 transition-colors hover:bg-[#ede9de]"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-stone-900 truncate">
-                            {log.member_name}
-                          </p>
-                          <p className="text-[10px] text-stone-500">
-                            Masuk {formatCheckInTimeOnly(log)} ·{" "}
-                            {log.status === "checked_out"
-                              ? "Sudah keluar"
-                              : "Di dalam gym"}
-                          </p>
-                        </div>
-                        <span
-                          className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${
-                            log.is_vip
-                              ? "bg-[#0e382b] text-[#D4AF37]"
-                              : "bg-white text-stone-600"
-                          }`}
+                    {todayLogs.slice(0, 6).map((log) => {
+                      const isSundayLog = isSundayWeeklyAttendance(log);
+                      return (
+                        <div
+                          key={log.id}
+                          className="px-4 py-3 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-2 transition-colors hover:bg-[#ede9de]"
                         >
-                          {log.is_vip ? "VIP" : "Gratis"}
-                        </span>
-                      </div>
-                    ))}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <p className="text-xs font-bold text-stone-900 truncate">
+                                {log.member_name}
+                              </p>
+                              {isSundayLog && (
+                                <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 shrink-0">
+                                  Minggu
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-stone-500 truncate">
+                              Masuk {formatCheckInTimeOnly(log)} ·{" "}
+                              {isSundayLog && log.qr_token_used
+                                ? `Kode Akun (${log.qr_token_used})`
+                                : log.status === "checked_out"
+                                  ? "Sudah keluar"
+                                  : "Di dalam gym"}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${
+                              log.is_vip
+                                ? "bg-[#0e382b] text-[#D4AF37]"
+                                : "bg-white text-stone-600"
+                            }`}
+                          >
+                            {log.is_vip ? "VIP" : "Gratis"}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2730,6 +2820,26 @@ export default function AdminDashboard({
                   </p>
                 </div>
 
+                <div
+                  className={`rounded-2xl p-3.5 border text-left space-y-1 ${
+                    isSundayToday
+                      ? "bg-amber-50 border-amber-300"
+                      : "bg-white/80 border-stone-200/80"
+                  }`}
+                >
+                  <span className="text-[10px] font-extrabold text-amber-800 uppercase tracking-wider block">
+                    {isSundayToday
+                      ? "● AKTIF HARI INI: ABSENSI & LATIHAN MINGGU"
+                      : "KHUSUS HARI MINGGU"}
+                  </span>
+                  <p className="text-[11px] text-stone-600 leading-relaxed">
+                    Setiap hari Minggu, member absen &amp; mencatat latihan
+                    menggunakan <strong>Kode Mingguan Khusus</strong> yang
+                    tertera di akun masing-masing (otomatis berganti tiap
+                    minggu).
+                  </p>
+                </div>
+
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -2914,7 +3024,11 @@ export default function AdminDashboard({
                             </div>
                             <p className="text-[11px] text-stone-500 mt-0.5">
                               Masuk {formatCheckInTimeOnly(log)} ·{" "}
-                              {formatAttendanceMethodLabel(log.method)}
+                              {formatAttendanceMethodLabel(log.method, log)}
+                              {isSundayWeeklyAttendance(log) &&
+                              log.qr_token_used
+                                ? ` · Kode: ${log.qr_token_used}`
+                                : ""}
                             </p>
                           </div>
 
@@ -3538,7 +3652,15 @@ export default function AdminDashboard({
                               </span>
                             </td>
                             <td className="py-3.5 px-3 text-stone-600">
-                              {formatAttendanceMethodLabel(l.method)}
+                              <span>
+                                {formatAttendanceMethodLabel(l.method, l)}
+                              </span>
+                              {isSundayWeeklyAttendance(l) &&
+                                l.qr_token_used && (
+                                  <span className="ml-1.5 font-mono text-[10px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-md">
+                                    {l.qr_token_used}
+                                  </span>
+                                )}
                             </td>
                           </tr>
                         ))
@@ -3909,7 +4031,10 @@ export default function AdminDashboard({
                         <p className="text-[11px] text-stone-500 mt-1">
                           Masuk pukul{" "}
                           <strong>{formatCheckInTimeOnly(log)}</strong> ·{" "}
-                          {formatAttendanceMethodLabel(log.method)}
+                          {formatAttendanceMethodLabel(log.method, log)}
+                          {isSundayWeeklyAttendance(log) && log.qr_token_used
+                            ? ` · Kode: ${log.qr_token_used}`
+                            : ""}
                         </p>
                       </div>
 

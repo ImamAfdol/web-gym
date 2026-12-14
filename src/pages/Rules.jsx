@@ -6,7 +6,7 @@ const FIRST_DAY_STEPS = [
     step: 1,
     title: "Aktivasi paket & absen QR di pintu masuk.",
     detail:
-      "Pastikan paket aktif (tunjukkan Struk Digital ke kasir jika bayar tunai), lalu pindai QR di menu Absensi & QR Gym saat tiba.",
+      "Pastikan paket aktif (tunjukkan Struk Digital ke kasir jika bayar tunai), lalu pindai QR atau masukkan Kode Harian di menu Absensi & QR Gym (khusus hari Minggu gunakan Kode Mingguan di akunmu).",
   },
   {
     step: 2,
@@ -94,18 +94,26 @@ const EXTENDED_POLICY_GROUPS = [
   {
     heading: "Keanggotaan, Kesehatan & Sanksi",
     items: [
-      "Akun keanggotaan, struk digital, dan kode QR bersifat pribadi serta tidak dapat dipinjamkan kepada orang lain.",
+      "Akun keanggotaan, struk digital, kode QR, dan Kode Mingguan bersifat pribadi serta tidak dapat dipinjamkan kepada orang lain.",
       "Pembayaran tunai (Cash) wajib menunjukkan Kode Invoice / Struk Digital kepada kasir sebelum aktivasi VIP.",
       "Perpanjangan tarif Member Lama berlaku maksimal 30 hari setelah masa aktif berakhir (lewat masa tenggang kembali ke tarif Member Baru).",
       "Informasikan riwayat cedera atau kondisi medis khusus kepada pelatih sebelum memulai program beban.",
-      "Pelanggaran ringan (lupa handuk, tidak re-rack beban) dikenai teguran lisan persuasif, sedangkan perusakan alat disengaja berakibat pencabutan membership.",
+      "Pelanggaran ringan (lupa handuk, tidak re-rack beban) dikenai teguran lisan persuasif, sedangkan pelanggaran berulang atau perusakan alat berakibat pembekuan akun hingga pencabutan akses membership.",
     ],
   },
 ];
 
-export default function Rules({ setActiveMenu }) {
+export default function Rules({ setActiveMenu, onNavigate }) {
   const [expandedRuleNum, setExpandedRuleNum] = useState(null);
   const [showExtendedRules, setShowExtendedRules] = useState(false);
+
+  const handleGoToTraining = () => {
+    if (typeof setActiveMenu === "function") {
+      setActiveMenu("Training");
+    } else if (typeof onNavigate === "function") {
+      onNavigate("Training");
+    }
+  };
 
   return (
     <div className="max-w-6xl mx-auto font-sans text-stone-900 pb-14 space-y-8">
@@ -295,7 +303,7 @@ export default function Rules({ setActiveMenu }) {
 
         <button
           type="button"
-          onClick={() => setActiveMenu && setActiveMenu("Training")}
+          onClick={handleGoToTraining}
           className="bg-[#D4AF37] hover:bg-[#c39f2f] text-stone-950 px-6 py-3.5 rounded-2xl text-xs font-bold transition-all shadow-sm shrink-0 cursor-pointer inline-flex items-center justify-center space-x-2"
         >
           <span>Latihan Sekarang</span>
