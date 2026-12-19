@@ -325,13 +325,17 @@ const hasRecoveryParamsInUrl = () =>
   window.location.hash.includes("type=recovery") ||
   window.location.search.includes("type=recovery");
 
+const isPasswordRecoveryActive = () =>
+  hasRecoveryParamsInUrl() ||
+  sessionStorage.getItem("password_recovery_mode") === "true";
+
 export default function App() {
   // ==================== 📍 LETAK WEBHOOK URL N8N CHATBOT (GLOBAL) ====================
   const N8N_WEBHOOK_URL =
     "https://webgym-n8n.onrender.com/webhook/dd739d25-420f-4f13-9d31-6f3cd31ccf98/chat";
 
   const [currentView, setCurrentView] = useState(() => {
-    if (hasRecoveryParamsInUrl()) {
+    if (isPasswordRecoveryActive()) {
       return "login";
     }
     if (window.location.pathname === "/login") {
@@ -1386,9 +1390,12 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
-      const isRecoveryMode = hasRecoveryParamsInUrl();
+      const isRecoveryMode = isPasswordRecoveryActive();
 
       if (isRecoveryMode) {
+        if (!session && !hasRecoveryParamsInUrl()) {
+          sessionStorage.removeItem("password_recovery_mode");
+        }
         setCurrentView("login");
       } else if (session?.user && !isJustRegistered) {
         const extracted = extractUserFromSession(session.user);
@@ -1417,7 +1424,13 @@ export default function App() {
     } = supabase.auth.onAuthStateChange((event, session) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
 
-      if (event === "PASSWORD_RECOVERY" || hasRecoveryParamsInUrl()) {
+      if (
+        event === "PASSWORD_RECOVERY" ||
+        (session?.user && isPasswordRecoveryActive())
+      ) {
+        if (event === "PASSWORD_RECOVERY") {
+          sessionStorage.setItem("password_recovery_mode", "true");
+        }
         setCurrentView("login");
         setLoading(false);
         return;
@@ -1435,6 +1448,9 @@ export default function App() {
         }
         setCurrentView("app");
       } else if (!session) {
+        if (!hasRecoveryParamsInUrl()) {
+          sessionStorage.removeItem("password_recovery_mode");
+        }
         setUser({ id: "", email: "", fullName: "User" });
         setIsAdmin(false);
         setIsVip(false);

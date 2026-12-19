@@ -1,6 +1,57 @@
 import { useEffect, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+// Helper untuk menerjemahkan pesan error Supabase Auth ke bahasa Indonesia yang ramah
+function translateAuthError(err) {
+  const raw = `${err?.message || ""} ${err?.code || ""}`.toLowerCase();
+
+  if (
+    raw.includes("user already registered") ||
+    raw.includes("already registered") ||
+    raw.includes("user_already_exists")
+  ) {
+    return "Email ini sudah terdaftar. Silakan langsung masuk atau klik Lupa Kata Sandi.";
+  }
+  if (raw.includes("invalid login credentials")) {
+    return "Email atau kata sandi salah. Silakan periksa kembali.";
+  }
+  if (raw.includes("email not confirmed")) {
+    return "Email belum terverifikasi. Silakan periksa kotak masuk email Anda.";
+  }
+  if (raw.includes("token has expired") || raw.includes("otp_expired")) {
+    return "Kode OTP sudah kedaluwarsa. Silakan tekan Kirim Ulang OTP.";
+  }
+  if (
+    raw.includes("invalid token") ||
+    raw.includes("token is invalid") ||
+    raw.includes("otp_disabled")
+  ) {
+    return "Kode OTP tidak valid. Pastikan 6 digit angka yang dimasukkan sudah benar.";
+  }
+  if (
+    raw.includes("rate limit") ||
+    raw.includes("too many requests") ||
+    raw.includes("for security purposes") ||
+    raw.includes("over_email_send_rate_limit")
+  ) {
+    return "Terlalu banyak permintaan dalam waktu singkat. Tunggu beberapa saat sebelum mencoba lagi.";
+  }
+  if (
+    raw.includes("new password should be different") ||
+    raw.includes("same_password")
+  ) {
+    return "Kata sandi baru tidak boleh sama dengan kata sandi sebelumnya.";
+  }
+  if (raw.includes("password should be at least")) {
+    return "Kata sandi wajib memiliki minimal 8 karakter.";
+  }
+  if (raw.includes("failed to fetch") || raw.includes("network")) {
+    return "Koneksi bermasalah. Pastikan internet Anda aktif lalu coba lagi.";
+  }
+
+  return err?.message || "Terjadi kesalahan saat memproses permintaan.";
+}
+
 // Komponen helper untuk menghapus background putih pada logo-gym.jpg secara otomatis
 function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
   const [cleanSrc, setCleanSrc] = useState("./logo-gym.jpg");
@@ -152,43 +203,65 @@ export default function Login({
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState(initialErrorMessage);
 
-  // State Modal Sukses
+  // State Modal Sukses (muncul di tengah layar)
   const [successModal, setSuccessModal] = useState({
     open: false,
     title: "",
     message: "",
   });
 
-  // State Modal Lupa Kata Sandi
+  // State Modal Lupa Kata Sandi 3 Tahap: "email" | "otp" | "new_password"
   const [showForgotModal, setShowForgotModal] = useState(false);
+  const [forgotStep, setForgotStep] = useState("email");
   const [forgotEmail, setForgotEmail] = useState("");
+  const [otpCode, setOtpCode] = useState("");
   const [forgotLoading, setForgotLoading] = useState(false);
+  const [resendLoading, setResendLoading] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [forgotError, setForgotError] = useState("");
 
-  // State Modal Buat Kata Sandi Baru (saat tautan recovery dari email diklik)
-  const [showResetPasswordModal, setShowResetPasswordModal] = useState(false);
+  // State Kata Sandi Baru (Tahap 3 OTP & fallback link recovery)
   const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
-  const [resetError, setResetError] = useState("");
 
   useEffect(() => {
     setIsRegister(Boolean(initialRegister));
   }, [initialRegister]);
 
+  // Hitung mundur tombol kirim ulang OTP
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
+
   // ==================== VALIDASI REAL-TIME KATA SANDI ====================
   const isFirstCharCapital = password.length > 0 && /^[A-Z]/.test(password);
   const isMin8Chars = password.length >= 8;
-  const isPasswordValid = isRegister ? isFirstCharCapital && isMin8Chars : true;
+  const isConfirmPasswordMatch =
+    confirmPassword.length > 0 && password === confirmPassword;
+  const isRegisterPasswordValid =
+    isFirstCharCapital && isMin8Chars && isConfirmPasswordMatch;
+  const isPasswordValid = isRegister ? isRegisterPasswordValid : true;
 
   const isNewPassCapital = newPassword.length > 0 && /^[A-Z]/.test(newPassword);
   const isNewPassMin8 = newPassword.length >= 8;
-  const isNewPasswordValid = isNewPassCapital && isNewPassMin8;
+  const isConfirmNewPasswordMatch =
+    confirmNewPassword.length > 0 && newPassword === confirmNewPassword;
+  const isNewPasswordValid =
+    isNewPassCapital && isNewPassMin8 && isConfirmNewPasswordMatch;
 
   // Kembali ke Beranda (paling atas) Landing Page
   const handleBackToLanding = () => {
@@ -203,18 +276,31 @@ export default function Login({
     }
   };
 
-  // Deteksi event PASSWORD_RECOVERY dari tautan email Supabase
+  // Switch antara tab Masuk & Daftar
+  const handleToggleAuthMode = () => {
+    setIsRegister((prev) => !prev);
+    setErrorMessage("");
+    setConfirmPassword("");
+    setShowConfirmPassword(false);
+  };
+
+  // Deteksi event PASSWORD_RECOVERY (fallback jika tautan recovery lama masih dipakai)
   useEffect(() => {
     if (
       window.location.hash.includes("type=recovery") ||
-      window.location.search.includes("type=recovery")
+      window.location.search.includes("type=recovery") ||
+      sessionStorage.getItem("password_recovery_mode") === "true"
     ) {
-      setShowResetPasswordModal(true);
+      sessionStorage.setItem("password_recovery_mode", "true");
+      setForgotStep("new_password");
+      setShowForgotModal(true);
     }
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
       if (event === "PASSWORD_RECOVERY") {
-        setShowResetPasswordModal(true);
+        sessionStorage.setItem("password_recovery_mode", "true");
+        setForgotStep("new_password");
+        setShowForgotModal(true);
       }
     });
 
@@ -222,6 +308,48 @@ export default function Login({
       authListener?.subscription?.unsubscribe();
     };
   }, []);
+
+  // Buka Modal Lupa Kata Sandi dengan auto-fill email dari form Login
+  const handleOpenForgotModal = () => {
+    const trimmed = email.trim().toLowerCase();
+    setForgotEmail(trimmed.includes("@") ? trimmed : "");
+    setOtpCode("");
+    setNewPassword("");
+    setConfirmNewPassword("");
+    setShowNewPassword(false);
+    setShowConfirmNewPassword(false);
+    setForgotError("");
+    setForgotStep("email");
+    setShowForgotModal(true);
+  };
+
+  // Tutup Modal Lupa Kata Sandi & bersihkan sesi recovery sementara jika dibatalkan
+  const handleCloseForgotModal = async () => {
+    const wasRecoveryStep = forgotStep === "new_password";
+
+    setShowForgotModal(false);
+    setForgotError("");
+    setOtpCode("");
+    setNewPassword("");
+    setConfirmNewPassword("");
+    setShowNewPassword(false);
+    setShowConfirmNewPassword(false);
+    setForgotStep("email");
+
+    if (wasRecoveryStep) {
+      sessionStorage.removeItem("password_recovery_mode");
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + window.location.search,
+      );
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Abaikan jika sesi sudah tidak aktif
+      }
+    }
+  };
 
   // Login / Register dengan Email & Password
   const handleSubmit = async (e) => {
@@ -231,6 +359,13 @@ export default function Login({
 
     try {
       if (isRegister) {
+        const cleanFullName = fullName.trim();
+        if (!cleanFullName) {
+          setErrorMessage("Nama lengkap wajib diisi.");
+          setLoading(false);
+          return;
+        }
+
         if (!isFirstCharCapital || !isMin8Chars) {
           setErrorMessage(
             "Kata sandi wajib diawali huruf besar (kapital) dan memiliki minimal 8 karakter.",
@@ -239,7 +374,13 @@ export default function Login({
           return;
         }
 
-        const cleanEmail = email.trim();
+        if (password !== confirmPassword) {
+          setErrorMessage("Konfirmasi kata sandi tidak cocok.");
+          setLoading(false);
+          return;
+        }
+
+        const cleanEmail = email.trim().toLowerCase();
         if (!cleanEmail.includes("@")) {
           setErrorMessage(
             "Pendaftaran akun user wajib menggunakan alamat email lengkap (contoh: nama@gmail.com).",
@@ -257,20 +398,25 @@ export default function Login({
           password: password,
           options: {
             data: {
-              full_name: fullName,
+              full_name: cleanFullName,
             },
           },
         });
         if (error) throw error;
 
         if (data?.user?.id) {
-          await supabase.from("profiles").upsert({
-            id: data.user.id,
-            email: cleanEmail,
-            full_name: fullName,
-            role: "member",
-            is_vip: false,
-          });
+          const { error: profileError } = await supabase
+            .from("profiles")
+            .upsert({
+              id: data.user.id,
+              email: cleanEmail,
+              full_name: cleanFullName,
+              role: "member",
+              is_vip: false,
+            });
+          if (profileError) {
+            console.error("Gagal menyimpan profil:", profileError.message);
+          }
         }
 
         // 3. BATALKAN SESI OTOMATIS
@@ -278,13 +424,17 @@ export default function Login({
 
         // 4. ALIHKAN FORM KE TAB "MASUK"
         setIsRegister(false);
+        setEmail(cleanEmail);
         setPassword("");
+        setConfirmPassword("");
+        setShowPassword(false);
+        setShowConfirmPassword(false);
 
         // 5. TAMPILKAN MODAL SUKSES
         setSuccessModal({
           open: true,
           title: "REGISTRASI BERHASIL",
-          message: `Akun ${cleanEmail} telah berhasil dibuat! Silakan masukkan email dan kata sandi Anda pada kolom Masuk.`,
+          message: `Akun ${cleanEmail} telah berhasil dibuat! Silakan masukkan kata sandi Anda pada kolom Masuk.`,
         });
       } else {
         // PROSES LOGIN MANUAL
@@ -299,7 +449,9 @@ export default function Login({
           return;
         }
 
-        const loginEmail = isAdminShortcut ? "AdminImam@gmail.com" : rawInput;
+        const loginEmail = isAdminShortcut
+          ? "AdminImam@gmail.com"
+          : rawInput.toLowerCase();
 
         const { data, error } = await supabase.auth.signInWithPassword({
           email: loginEmail,
@@ -319,62 +471,137 @@ export default function Login({
         }
       }
     } catch (err) {
-      setErrorMessage(
-        err.message || "Terjadi kesalahan saat memproses permintaan.",
-      );
+      if (isRegister) {
+        sessionStorage.removeItem("just_registered");
+      }
+      setErrorMessage(translateAuthError(err));
     } finally {
       setLoading(false);
     }
   };
 
-  // Handler Lupa Kata Sandi via Supabase
-  const handleForgotPasswordSubmit = async (e) => {
+  // ==================== LUPA KATA SANDI — TAHAP 1: KIRIM KODE OTP ====================
+  const handleForgotEmailSubmit = async (e) => {
     e.preventDefault();
-    const cleanForgotEmail = forgotEmail.trim();
-    if (!cleanForgotEmail) return;
+    const cleanForgotEmail = forgotEmail.trim().toLowerCase();
+    if (!cleanForgotEmail || !cleanForgotEmail.includes("@")) {
+      setForgotError(
+        "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
+      );
+      return;
+    }
 
     setForgotLoading(true);
     setForgotError("");
     setErrorMessage("");
 
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(
-        cleanForgotEmail,
-        {
-          redirectTo: window.location.origin,
-        },
-      );
-
+      const { error } =
+        await supabase.auth.resetPasswordForEmail(cleanForgotEmail);
       if (error) throw error;
 
-      setShowForgotModal(false);
+      setForgotEmail(cleanForgotEmail);
+      setOtpCode("");
+      setResendCooldown(60);
+      setForgotStep("otp");
+
       setSuccessModal({
         open: true,
-        title: "PEMULIHAN KATA SANDI",
-        message: `Tautan untuk mengatur ulang kata sandi telah dikirimkan ke email ${cleanForgotEmail}. Silakan periksa kotak masuk atau folder spam Anda.`,
+        title: "KODE OTP TERKIRIM",
+        message: `Jika email ${cleanForgotEmail} terdaftar, kode OTP 6 digit telah dikirimkan. Silakan periksa kotak masuk atau folder spam Anda.`,
       });
-      setForgotEmail("");
     } catch (err) {
-      setForgotError(
-        err.message || "Gagal mengirimkan email pemulihan kata sandi.",
-      );
+      setForgotError(translateAuthError(err));
     } finally {
       setForgotLoading(false);
     }
   };
 
-  // Handler Simpan Kata Sandi Baru setelah klik tautan dari email
+  // Kirim Ulang Kode OTP (Tahap 2)
+  const handleResendOtp = async () => {
+    if (resendCooldown > 0 || resendLoading) return;
+    const cleanForgotEmail = forgotEmail.trim().toLowerCase();
+    if (!cleanForgotEmail) return;
+
+    setResendLoading(true);
+    setForgotError("");
+
+    try {
+      const { error } =
+        await supabase.auth.resetPasswordForEmail(cleanForgotEmail);
+      if (error) throw error;
+
+      setOtpCode("");
+      setResendCooldown(60);
+      setSuccessModal({
+        open: true,
+        title: "KODE OTP DIKIRIM ULANG",
+        message: `Kode OTP baru telah dikirimkan jika email ${cleanForgotEmail} terdaftar. Silakan periksa kotak masuk atau folder spam Anda.`,
+      });
+    } catch (err) {
+      setForgotError(translateAuthError(err));
+    } finally {
+      setResendLoading(false);
+    }
+  };
+
+  // ==================== LUPA KATA SANDI — TAHAP 2: VERIFIKASI OTP ====================
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+    const cleanToken = otpCode.replace(/\D/g, "").trim();
+    if (cleanToken.length !== 6) {
+      setForgotError("Masukkan 6 digit kode OTP yang diterima di email Anda.");
+      return;
+    }
+
+    setForgotLoading(true);
+    setForgotError("");
+
+    try {
+      // Penanda agar App.jsx tidak otomatis menutup modal saat sesi recovery aktif
+      sessionStorage.setItem("password_recovery_mode", "true");
+
+      const { error } = await supabase.auth.verifyOtp({
+        email: forgotEmail.trim().toLowerCase(),
+        token: cleanToken,
+        type: "recovery",
+      });
+      if (error) throw error;
+
+      setOtpCode("");
+      setForgotStep("new_password");
+
+      setSuccessModal({
+        open: true,
+        title: "VERIFIKASI BERHASIL",
+        message:
+          "Kode OTP valid! Silakan buat kata sandi baru untuk mengamankan akun Anda.",
+      });
+    } catch (err) {
+      sessionStorage.removeItem("password_recovery_mode");
+      setForgotError(translateAuthError(err));
+    } finally {
+      setForgotLoading(false);
+    }
+  };
+
+  // ==================== LUPA KATA SANDI — TAHAP 3: SIMPAN KATA SANDI BARU ====================
   const handleUpdateRecoveredPassword = async (e) => {
     e.preventDefault();
-    if (!isNewPasswordValid) {
-      setResetError(
+    if (!isNewPassCapital || !isNewPassMin8) {
+      setForgotError(
         "Kata sandi baru wajib diawali huruf besar dan minimal 8 karakter.",
       );
       return;
     }
 
+    if (newPassword !== confirmNewPassword) {
+      setForgotError("Konfirmasi kata sandi baru tidak cocok.");
+      return;
+    }
+
     setResetLoading(true);
-    setResetError("");
+    setForgotError("");
 
     try {
       const { error } = await supabase.auth.updateUser({
@@ -383,15 +610,28 @@ export default function Login({
       if (error) throw error;
 
       await supabase.auth.signOut();
+      sessionStorage.removeItem("password_recovery_mode");
       window.history.replaceState(
         null,
         "",
         window.location.pathname + window.location.search,
       );
 
-      setShowResetPasswordModal(false);
+      const savedEmail = forgotEmail.trim().toLowerCase();
+
+      setShowForgotModal(false);
+      setForgotStep("email");
+      setOtpCode("");
       setNewPassword("");
+      setConfirmNewPassword("");
+      setShowNewPassword(false);
+      setShowConfirmNewPassword(false);
       setIsRegister(false);
+      if (savedEmail) {
+        setEmail(savedEmail);
+      }
+      setPassword("");
+
       setSuccessModal({
         open: true,
         title: "KATA SANDI DIPERBARUI",
@@ -399,7 +639,7 @@ export default function Login({
           "Kata sandi Anda berhasil diubah! Silakan masuk kembali menggunakan kata sandi baru Anda.",
       });
     } catch (err) {
-      setResetError(err.message || "Gagal memperbarui kata sandi.");
+      setForgotError(translateAuthError(err));
     } finally {
       setResetLoading(false);
     }
@@ -418,7 +658,7 @@ export default function Login({
       });
       if (error) throw error;
     } catch (err) {
-      setErrorMessage(err.message || "Gagal terhubung dengan akun Google.");
+      setErrorMessage(translateAuthError(err));
       setLoading(false);
     }
   };
@@ -504,7 +744,7 @@ export default function Login({
       <div className="hidden lg:flex lg:w-1/2 bg-[#0A0A0A] text-[#F9F8F3] p-8 lg:p-16 flex-col justify-between border-b lg:border-b-0 lg:border-r border-stone-800/80 relative overflow-hidden min-h-screen font-sans-clean">
         <div className="absolute -top-24 -left-24 w-96 h-96 bg-emerald-500/10 rounded-full blur-[120px] pointer-events-none"></div>
 
-        {/* BAR ATAS PANEL KIRI: TOMBOL KEMBALI DI UJUNG KIRI SEJAJAR DENGAN DAFTAR SEKARANG */}
+        {/* BAR ATAS PANEL KIRI: TOMBOL KEMBALI */}
         <div className="flex items-center z-10 relative -top-2 sm:-top-4 lg:-top-9 -ml-2 lg:-ml-7 animate-login-1">
           <button
             type="button"
@@ -517,7 +757,7 @@ export default function Login({
         </div>
 
         <div className="space-y-6 z-10 my-auto py-8 max-w-lg">
-          {/* LOGO GYM STATIS (TIDAK BISA DIKLIK) SEJAJAR LURUS DENGAN JUDUL */}
+          {/* LOGO GYM STATIS */}
           <div className="animate-login-1 flex items-center space-x-3 select-none pointer-events-none">
             <TransparentGymLogo className="w-10 h-10 object-contain" />
             <span className="text-2xl font-black tracking-widest text-[#F9F8F3]">
@@ -578,10 +818,7 @@ export default function Login({
           </span>
           <button
             type="button"
-            onClick={() => {
-              setIsRegister((prev) => !prev);
-              setErrorMessage("");
-            }}
+            onClick={handleToggleAuthMode}
             className="text-emerald-600 hover:text-emerald-700 font-bold transition-all active:scale-95 cursor-pointer"
           >
             {isRegister ? "Masuk" : "Daftar sekarang"}
@@ -623,6 +860,7 @@ export default function Login({
                 <input
                   type="text"
                   required
+                  autoComplete="name"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Nama lengkap Anda"
@@ -638,6 +876,10 @@ export default function Login({
               <input
                 type={isRegister ? "email" : "text"}
                 required
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete={isRegister ? "email" : "username"}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder={
@@ -647,6 +889,12 @@ export default function Login({
                 }
                 className="w-full bg-white/80 border border-stone-200 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition-all font-medium placeholder-stone-400"
               />
+              {isRegister && (
+                <p className="text-[10px] text-stone-500 font-medium pt-0.5 leading-snug">
+                  Gunakan email aktif agar dapat menerima kode OTP jika lupa
+                  kata sandi.
+                </p>
+              )}
             </div>
 
             {/* FIELD KATA SANDI DENGAN INDIKATOR STATUS REAL-TIME */}
@@ -660,12 +908,15 @@ export default function Login({
                 <input
                   type={showPassword ? "text" : "password"}
                   required
+                  autoComplete={
+                    isRegister ? "new-password" : "current-password"
+                  }
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
                   className={`w-full bg-white/80 border rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none transition-all font-medium placeholder-stone-400 pr-16 ${
                     isRegister && password.length > 0
-                      ? isPasswordValid
+                      ? isFirstCharCapital && isMin8Chars
                         ? "border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
                         : "border-red-400 focus:ring-2 focus:ring-red-400/20"
                       : "border-stone-200 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
@@ -721,6 +972,55 @@ export default function Login({
               )}
             </div>
 
+            {/* FIELD KONFIRMASI KATA SANDI (KHUSUS DAFTAR) */}
+            {isRegister && (
+              <div className="space-y-1 animate-field-expand">
+                <label className="text-[#0A0A0A] text-xs font-bold block">
+                  Konfirmasi Kata Sandi
+                </label>
+                <div className="relative">
+                  <input
+                    type={showConfirmPassword ? "text" : "password"}
+                    required
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Ulangi kata sandi Anda"
+                    className={`w-full bg-white/80 border rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none transition-all font-medium placeholder-stone-400 pr-16 ${
+                      confirmPassword.length > 0
+                        ? isConfirmPasswordMatch
+                          ? "border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                          : "border-red-400 focus:ring-2 focus:ring-red-400/20"
+                        : "border-stone-200 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    className="absolute right-4 top-1/2 -translate-y-1/2 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 uppercase tracking-wider cursor-pointer"
+                  >
+                    {showConfirmPassword ? "Tutup" : "Lihat"}
+                  </button>
+                </div>
+                {confirmPassword.length > 0 && (
+                  <p
+                    className={`text-[10px] font-bold flex items-center space-x-1.5 pt-0.5 ${
+                      isConfirmPasswordMatch
+                        ? "text-emerald-600"
+                        : "text-red-500"
+                    }`}
+                  >
+                    <span>{isConfirmPasswordMatch ? "✓" : "✕"}</span>
+                    <span>
+                      {isConfirmPasswordMatch
+                        ? "Kata sandi cocok"
+                        : "Kata sandi tidak cocok"}
+                    </span>
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center justify-between text-xs pt-1">
               <label className="flex items-center space-x-2 cursor-pointer font-medium text-stone-600">
                 <input
@@ -734,11 +1034,7 @@ export default function Login({
               {!isRegister && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setForgotEmail(email.includes("@") ? email : "");
-                    setForgotError("");
-                    setShowForgotModal(true);
-                  }}
+                  onClick={handleOpenForgotModal}
                   className="font-bold text-emerald-600 hover:text-emerald-700 transition-all active:scale-95 cursor-pointer"
                 >
                   Lupa kata sandi?
@@ -801,13 +1097,368 @@ export default function Login({
         </div>
       </div>
 
-      {/* MODAL 1: SUKSES KONFIRMASI */}
+      {/* MODAL LUPA KATA SANDI 3 TAHAP (INPUT EMAIL -> VERIFIKASI OTP -> SANDI BARU) */}
+      {showForgotModal && (
+        <div
+          onClick={forgotStep === "email" ? handleCloseForgotModal : undefined}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 font-sans-clean animate-backdrop-fade"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="animate-modal-pop bg-[#F9F8F3] border border-stone-200 rounded-3xl p-7 max-w-md w-full shadow-2xl space-y-5"
+          >
+            {/* Header Modal */}
+            <div className="flex justify-between items-center border-b border-stone-200 pb-3">
+              <div>
+                <span className="text-[10px] font-extrabold text-emerald-600 uppercase tracking-widest block">
+                  {forgotStep === "email"
+                    ? "PEMULIHAN AKUN — TAHAP 1/3"
+                    : forgotStep === "otp"
+                      ? "VERIFIKASI KODE — TAHAP 2/3"
+                      : "ATUR ULANG KEAMANAN — TAHAP 3/3"}
+                </span>
+                <h3 className="text-lg font-black text-[#0A0A0A]">
+                  {forgotStep === "email"
+                    ? "Lupa Kata Sandi?"
+                    : forgotStep === "otp"
+                      ? "Masukkan Kode OTP"
+                      : "Buat Kata Sandi Baru"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseForgotModal}
+                className="w-8 h-8 rounded-full bg-stone-200 text-stone-600 hover:bg-stone-300 flex items-center justify-center font-bold text-xs active:scale-90 transition-transform cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Indikator Progres 3 Tahap */}
+            <div className="flex items-center gap-2">
+              {["Email", "OTP", "Sandi Baru"].map((label, idx) => {
+                const stepOrder = ["email", "otp", "new_password"];
+                const currentIdx = stepOrder.indexOf(forgotStep);
+                const isActive = idx === currentIdx;
+                const isDone = idx < currentIdx;
+
+                return (
+                  <div key={label} className="flex-1 space-y-1">
+                    <div
+                      className={`h-1.5 rounded-full transition-all ${
+                        isDone || isActive ? "bg-emerald-500" : "bg-stone-200"
+                      }`}
+                    />
+                    <span
+                      className={`text-[9px] font-extrabold uppercase tracking-wider block text-center ${
+                        isActive
+                          ? "text-emerald-600"
+                          : isDone
+                            ? "text-stone-600"
+                            : "text-stone-400"
+                      }`}
+                    >
+                      {idx + 1}. {label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Pesan Error Inline */}
+            {forgotError && (
+              <div className="animate-field-expand bg-red-50 border border-red-200 text-red-600 text-xs font-bold p-3 rounded-xl flex items-center space-x-2">
+                <span>⚠️</span>
+                <span>{forgotError}</span>
+              </div>
+            )}
+
+            {/* TAHAP 1: INPUT EMAIL */}
+            {forgotStep === "email" && (
+              <form
+                onSubmit={handleForgotEmailSubmit}
+                className="space-y-4 animate-form-switch"
+              >
+                <p className="text-xs text-stone-600 leading-relaxed font-medium">
+                  Masukkan alamat email aktif yang terdaftar. Kami akan
+                  mengirimkan 6 digit kode OTP untuk verifikasi pemulihan akun.
+                </p>
+
+                <div>
+                  <label className="text-xs font-bold text-[#0A0A0A] block mb-1">
+                    Alamat Email Terdaftar
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="email"
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    placeholder="nama@gmail.com"
+                    className="w-full bg-white border border-stone-300 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 font-medium"
+                  />
+                </div>
+
+                <div className="flex items-center space-x-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseForgotModal}
+                    className="flex-1 bg-stone-200 hover:bg-stone-300 text-stone-800 font-bold py-3 rounded-xl text-xs transition-all uppercase tracking-wider active:scale-95 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={forgotLoading}
+                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#0A0A0A] font-extrabold py-3 rounded-xl text-xs transition-all shadow-md uppercase tracking-wider disabled:opacity-50 active:scale-95 cursor-pointer"
+                  >
+                    {forgotLoading ? "Mengirim..." : "Kirim Kode OTP"}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAHAP 2: VERIFIKASI 6 DIGIT OTP */}
+            {forgotStep === "otp" && (
+              <form
+                onSubmit={handleVerifyOtp}
+                className="space-y-4 animate-form-switch"
+              >
+                <p className="text-xs text-stone-600 leading-relaxed font-medium">
+                  Masukkan 6 digit kode OTP yang dikirim ke{" "}
+                  <span className="font-bold text-[#0A0A0A] break-all">
+                    {forgotEmail}
+                  </span>
+                  .
+                </p>
+
+                <div>
+                  <label className="text-xs font-bold text-[#0A0A0A] block mb-1.5">
+                    Kode OTP (6 Digit)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={otpCode}
+                    onChange={(e) =>
+                      setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))
+                    }
+                    placeholder="••••••"
+                    className="w-full bg-white border border-stone-300 rounded-xl px-4 py-3.5 text-center text-xl font-black tracking-[0.55em] text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 placeholder-stone-300"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotError("");
+                      setOtpCode("");
+                      setForgotStep("email");
+                    }}
+                    className="text-stone-500 hover:text-[#0A0A0A] transition-colors cursor-pointer"
+                  >
+                    ← Ganti Email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResendOtp}
+                    disabled={resendCooldown > 0 || resendLoading}
+                    className="text-emerald-600 hover:text-emerald-700 disabled:text-stone-400 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    {resendLoading
+                      ? "Mengirim ulang..."
+                      : resendCooldown > 0
+                        ? `Kirim ulang (${resendCooldown}d)`
+                        : "Kirim ulang OTP"}
+                  </button>
+                </div>
+
+                <div className="flex items-center space-x-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseForgotModal}
+                    className="flex-1 bg-stone-200 hover:bg-stone-300 text-stone-800 font-bold py-3 rounded-xl text-xs transition-all uppercase tracking-wider active:scale-95 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={forgotLoading || otpCode.length !== 6}
+                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#0A0A0A] font-extrabold py-3 rounded-xl text-xs transition-all shadow-md uppercase tracking-wider disabled:opacity-50 active:scale-95 cursor-pointer"
+                  >
+                    {forgotLoading ? "Memverifikasi..." : "Verifikasi OTP"}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAHAP 3: BUAT KATA SANDI BARU + KONFIRMASI */}
+            {forgotStep === "new_password" && (
+              <form
+                onSubmit={handleUpdateRecoveredPassword}
+                className="space-y-4 animate-form-switch"
+              >
+                <p className="text-xs text-stone-600 leading-relaxed font-medium">
+                  Masukkan kata sandi baru untuk akun Anda sesuai ketentuan
+                  keamanan berikut.
+                </p>
+
+                <div>
+                  <label className="text-xs font-bold text-[#0A0A0A] block mb-1">
+                    Kata Sandi Baru
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showNewPassword ? "text" : "password"}
+                      required
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className={`w-full bg-white border rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none font-medium pr-16 transition-all ${
+                        newPassword.length > 0
+                          ? isNewPassCapital && isNewPassMin8
+                            ? "border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                            : "border-red-400 focus:ring-2 focus:ring-red-400/20"
+                          : "border-stone-300 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword(!showNewPassword)}
+                      className="absolute right-4 top-1/2 -translate-y-1/2 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 uppercase tracking-wider cursor-pointer"
+                    >
+                      {showNewPassword ? "Tutup" : "Lihat"}
+                    </button>
+                  </div>
+
+                  <div className="pt-2 mt-2 space-y-1 bg-stone-100/80 p-2.5 rounded-xl border border-stone-200/70">
+                    <p className="text-[10px] font-extrabold text-stone-500 uppercase tracking-wider mb-1">
+                      Syarat Kata Sandi:
+                    </p>
+                    <p
+                      className={`text-[10px] font-bold flex items-center space-x-1.5 ${
+                        newPassword.length === 0
+                          ? "text-stone-400"
+                          : isNewPassCapital
+                            ? "text-emerald-600"
+                            : "text-red-500"
+                      }`}
+                    >
+                      <span>
+                        {newPassword.length === 0
+                          ? "○"
+                          : isNewPassCapital
+                            ? "✓"
+                            : "✕"}
+                      </span>
+                      <span>Diawali dengan huruf besar (kapital)</span>
+                    </p>
+                    <p
+                      className={`text-[10px] font-bold flex items-center space-x-1.5 ${
+                        newPassword.length === 0
+                          ? "text-stone-400"
+                          : isNewPassMin8
+                            ? "text-emerald-600"
+                            : "text-red-500"
+                      }`}
+                    >
+                      <span>
+                        {newPassword.length === 0
+                          ? "○"
+                          : isNewPassMin8
+                            ? "✓"
+                            : "✕"}
+                      </span>
+                      <span>Minimal 8 karakter (huruf/angka)</span>
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-[#0A0A0A] block mb-1">
+                    Konfirmasi Kata Sandi Baru
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showConfirmNewPassword ? "text" : "password"}
+                      required
+                      autoComplete="new-password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      placeholder="Ulangi kata sandi baru"
+                      className={`w-full bg-white border rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none font-medium pr-16 transition-all ${
+                        confirmNewPassword.length > 0
+                          ? isConfirmNewPasswordMatch
+                            ? "border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                            : "border-red-400 focus:ring-2 focus:ring-red-400/20"
+                          : "border-stone-300 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowConfirmNewPassword(!showConfirmNewPassword)
+                      }
+                      className="absolute right-4 top-1/2 -translate-y-1/2 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 uppercase tracking-wider cursor-pointer"
+                    >
+                      {showConfirmNewPassword ? "Tutup" : "Lihat"}
+                    </button>
+                  </div>
+                  {confirmNewPassword.length > 0 && (
+                    <p
+                      className={`text-[10px] font-bold flex items-center space-x-1.5 pt-1 ${
+                        isConfirmNewPasswordMatch
+                          ? "text-emerald-600"
+                          : "text-red-500"
+                      }`}
+                    >
+                      <span>{isConfirmNewPasswordMatch ? "✓" : "✕"}</span>
+                      <span>
+                        {isConfirmNewPasswordMatch
+                          ? "Kata sandi cocok"
+                          : "Kata sandi tidak cocok"}
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center space-x-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCloseForgotModal}
+                    className="flex-1 bg-stone-200 hover:bg-stone-300 text-stone-800 font-bold py-3.5 rounded-xl text-xs transition-all uppercase tracking-wider active:scale-95 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={resetLoading || !isNewPasswordValid}
+                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#0A0A0A] font-extrabold py-3.5 rounded-xl text-xs transition-all shadow-md uppercase tracking-wider disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 cursor-pointer"
+                  >
+                    {resetLoading ? "Menyimpan..." : "Simpan Sandi Baru"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL SUKSES KONFIRMASI (DI ATAS MODAL OTP) */}
       {successModal.open && (
         <div
           onClick={() =>
             setSuccessModal({ open: false, title: "", message: "" })
           }
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-backdrop-fade"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-backdrop-fade"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -825,6 +1476,7 @@ export default function Login({
               </p>
             </div>
             <button
+              type="button"
               onClick={() =>
                 setSuccessModal({ open: false, title: "", message: "" })
               }
@@ -832,184 +1484,6 @@ export default function Login({
             >
               Mengerti
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 2: FORM LUPA KATA SANDI */}
-      {showForgotModal && (
-        <div
-          onClick={() => setShowForgotModal(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 font-sans-clean animate-backdrop-fade"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="animate-modal-pop bg-[#F9F8F3] border border-stone-200 rounded-3xl p-7 max-w-md w-full shadow-2xl space-y-5"
-          >
-            <div className="flex justify-between items-center border-b border-stone-200 pb-3">
-              <div>
-                <span className="text-[10px] font-extrabold text-emerald-600 uppercase tracking-widest block">
-                  PEMULIHAN AKUN
-                </span>
-                <h3 className="text-lg font-black text-[#0A0A0A]">
-                  Lupa Kata Sandi?
-                </h3>
-              </div>
-              <button
-                onClick={() => setShowForgotModal(false)}
-                className="w-8 h-8 rounded-full bg-stone-200 text-stone-600 hover:bg-stone-300 flex items-center justify-center font-bold text-xs active:scale-90 transition-transform cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <p className="text-xs text-stone-600 leading-relaxed font-medium">
-              Masukkan alamat email terdaftar Anda. Kami akan mengirimkan
-              instruksi dan tautan untuk membuat kata sandi baru.
-            </p>
-
-            {forgotError && (
-              <div className="animate-field-expand bg-red-50 border border-red-200 text-red-600 text-xs font-bold p-3 rounded-xl flex items-center space-x-2">
-                <span>⚠️</span>
-                <span>{forgotError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleForgotPasswordSubmit} className="space-y-4">
-              <div>
-                <label className="text-xs font-bold text-[#0A0A0A] block mb-1">
-                  Alamat Email Terdaftar
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={forgotEmail}
-                  onChange={(e) => setForgotEmail(e.target.value)}
-                  placeholder="nama@gmail.com"
-                  className="w-full bg-white border border-stone-300 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 font-medium"
-                />
-              </div>
-
-              <div className="flex items-center space-x-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowForgotModal(false)}
-                  className="flex-1 bg-stone-200 hover:bg-stone-300 text-stone-800 font-bold py-3 rounded-xl text-xs transition-all uppercase tracking-wider active:scale-95 cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={forgotLoading}
-                  className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#0A0A0A] font-extrabold py-3 rounded-xl text-xs transition-all shadow-md uppercase tracking-wider disabled:opacity-50 active:scale-95 cursor-pointer"
-                >
-                  {forgotLoading ? "Mengirim..." : "Kirim Tautan"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 3: BUAT KATA SANDI BARU (SETELAH KLIK TAUTAN EMAIL) */}
-      {showResetPasswordModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 font-sans-clean animate-backdrop-fade">
-          <div className="animate-modal-pop bg-[#F9F8F3] border border-stone-200 rounded-3xl p-7 max-w-md w-full shadow-2xl space-y-5">
-            <div className="border-b border-stone-200 pb-3">
-              <span className="text-[10px] font-extrabold text-emerald-600 uppercase tracking-widest block">
-                ATUR ULANG KEAMANAN
-              </span>
-              <h3 className="text-lg font-black text-[#0A0A0A]">
-                Buat Kata Sandi Baru
-              </h3>
-            </div>
-
-            <p className="text-xs text-stone-600 leading-relaxed font-medium">
-              Masukkan kata sandi baru untuk akun Anda sesuai ketentuan keamanan
-              berikut.
-            </p>
-
-            {resetError && (
-              <div className="animate-field-expand bg-red-50 border border-red-200 text-red-600 text-xs font-bold p-3 rounded-xl flex items-center space-x-2">
-                <span>⚠️</span>
-                <span>{resetError}</span>
-              </div>
-            )}
-
-            <form
-              onSubmit={handleUpdateRecoveredPassword}
-              className="space-y-4"
-            >
-              <div>
-                <label className="text-xs font-bold text-[#0A0A0A] block mb-1">
-                  Kata Sandi Baru
-                </label>
-                <div className="relative">
-                  <input
-                    type={showNewPassword ? "text" : "password"}
-                    required
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full bg-white border border-stone-300 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 font-medium pr-16"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPassword(!showNewPassword)}
-                    className="absolute right-4 top-1/2 -translate-y-1/2 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 uppercase tracking-wider cursor-pointer"
-                  >
-                    {showNewPassword ? "Tutup" : "Lihat"}
-                  </button>
-                </div>
-
-                <div className="pt-2 mt-2 space-y-1 bg-stone-100/80 p-2.5 rounded-xl border border-stone-200/70">
-                  <p
-                    className={`text-[10px] font-bold flex items-center space-x-1.5 ${
-                      newPassword.length === 0
-                        ? "text-stone-400"
-                        : isNewPassCapital
-                          ? "text-emerald-600"
-                          : "text-red-500"
-                    }`}
-                  >
-                    <span>
-                      {newPassword.length === 0
-                        ? "○"
-                        : isNewPassCapital
-                          ? "✓"
-                          : "✕"}
-                    </span>
-                    <span>Diawali dengan huruf besar (kapital)</span>
-                  </p>
-                  <p
-                    className={`text-[10px] font-bold flex items-center space-x-1.5 ${
-                      newPassword.length === 0
-                        ? "text-stone-400"
-                        : isNewPassMin8
-                          ? "text-emerald-600"
-                          : "text-red-500"
-                    }`}
-                  >
-                    <span>
-                      {newPassword.length === 0
-                        ? "○"
-                        : isNewPassMin8
-                          ? "✓"
-                          : "✕"}
-                    </span>
-                    <span>Minimal 8 karakter (huruf/angka)</span>
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={resetLoading || !isNewPasswordValid}
-                className="w-full bg-emerald-500 hover:bg-emerald-400 text-[#0A0A0A] font-extrabold py-3.5 rounded-xl text-xs transition-all shadow-md uppercase tracking-wider disabled:opacity-50 active:scale-95 cursor-pointer"
-              >
-                {resetLoading ? "Menyimpan..." : "Simpan Kata Sandi Baru"}
-              </button>
-            </form>
           </div>
         </div>
       )}
