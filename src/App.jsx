@@ -329,6 +329,17 @@ const isPasswordRecoveryActive = () =>
   hasRecoveryParamsInUrl() ||
   sessionStorage.getItem("password_recovery_mode") === "true";
 
+const blurFocusedDrawerElement = () => {
+  const drawerEl = document.getElementById("mobile-nav-drawer");
+  if (
+    drawerEl &&
+    document.activeElement instanceof HTMLElement &&
+    drawerEl.contains(document.activeElement)
+  ) {
+    document.activeElement.blur();
+  }
+};
+
 export default function App() {
   // ==================== 📍 LETAK WEBHOOK URL N8N CHATBOT (GLOBAL) ====================
   const N8N_WEBHOOK_URL =
@@ -351,7 +362,12 @@ export default function App() {
     }
   }, [currentView]);
 
-  const [user, setUser] = useState({ id: "", email: "", fullName: "User" });
+  const [user, setUser] = useState({
+    id: "",
+    email: "",
+    fullName: "User",
+    avatarUrl: "",
+  });
   const [loading, setLoading] = useState(true);
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState("");
   const sessionExpiredHandledRef = useRef(false);
@@ -378,7 +394,7 @@ export default function App() {
       "Sesi Anda telah berakhir, silakan masuk kembali.",
     );
     setCurrentView("login");
-    setUser({ id: "", email: "", fullName: "User" });
+    setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
     setIsAdmin(false);
     setIsVip(false);
     setVipUntil(null);
@@ -413,8 +429,13 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   const [isMoreDropdownOpen, setIsMoreDropdownOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const moreDropdownRef = useRef(null);
-  const mobileMoreDropdownRef = useRef(null);
+
+  const closeMobileMenu = useCallback(() => {
+    blurFocusedDrawerElement();
+    setIsMobileMenuOpen(false);
+  }, []);
 
   // State Lonceng Notifikasi
   const [isNotifOpen, setIsNotifOpen] = useState(false);
@@ -428,10 +449,7 @@ export default function App() {
       const clickedInsideMoreDropdown =
         moreDropdownRef.current &&
         moreDropdownRef.current.contains(event.target);
-      const clickedInsideMobileMoreDropdown =
-        mobileMoreDropdownRef.current &&
-        mobileMoreDropdownRef.current.contains(event.target);
-      if (!clickedInsideMoreDropdown && !clickedInsideMobileMoreDropdown) {
+      if (!clickedInsideMoreDropdown) {
         setIsMoreDropdownOpen(false);
       }
       if (
@@ -444,6 +462,37 @@ export default function App() {
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
+
+  // Kunci scroll & tutup drawer mobile dengan tombol Escape
+  useEffect(() => {
+    if (!isMobileMenuOpen) return undefined;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        closeMobileMenu();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isMobileMenuOpen, closeMobileMenu]);
+
+  // Tutup drawer mobile otomatis jika layar diperlebar ke desktop
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth >= 768) {
+        closeMobileMenu();
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [closeMobileMenu]);
 
   const accountKey = (
     user.id ||
@@ -1379,14 +1428,37 @@ export default function App() {
 
   // ==================== PENGECEKAN SESSION SUPABASE ====================
   useEffect(() => {
-    const extractUserFromSession = (sessionUser) => ({
-      id: sessionUser.id || "",
-      email: sessionUser.email || "",
-      fullName:
-        sessionUser.user_metadata?.full_name ||
-        sessionUser.email?.split("@")[0] ||
-        "User",
-    });
+    const extractUserFromSession = (sessionUser) => {
+      const meta = sessionUser.user_metadata || {};
+      const hasMetaAvatar = Object.prototype.hasOwnProperty.call(
+        meta,
+        "avatar_url",
+      );
+      return {
+        id: sessionUser.id || "",
+        email: sessionUser.email || "",
+        fullName: meta.full_name || sessionUser.email?.split("@")[0] || "User",
+        avatarUrl: hasMetaAvatar
+          ? meta.avatar_url || ""
+          : localStorage.getItem(`gym_avatar_${sessionUser.id}`) || "",
+      };
+    };
+
+    const syncAvatarCache = (sessionUser) => {
+      if (!sessionUser?.id) return;
+      const meta = sessionUser.user_metadata || {};
+      const hasMetaAvatar = Object.prototype.hasOwnProperty.call(
+        meta,
+        "avatar_url",
+      );
+      if (!hasMetaAvatar) return;
+
+      if (meta.avatar_url) {
+        localStorage.setItem(`gym_avatar_${sessionUser.id}`, meta.avatar_url);
+      } else {
+        localStorage.removeItem(`gym_avatar_${sessionUser.id}`);
+      }
+    };
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       const isJustRegistered = sessionStorage.getItem("just_registered");
@@ -1399,7 +1471,14 @@ export default function App() {
         setCurrentView("login");
       } else if (session?.user && !isJustRegistered) {
         const extracted = extractUserFromSession(session.user);
-        setUser((prev) => (prev.id === extracted.id ? prev : extracted));
+        syncAvatarCache(session.user);
+        setUser((prev) =>
+          prev.id === extracted.id &&
+          prev.fullName === extracted.fullName &&
+          prev.avatarUrl === extracted.avatarUrl
+            ? prev
+            : extracted,
+        );
         if (sessionStorage.getItem(`gym_role_${extracted.id}`) === "admin") {
           setIsAdmin(true);
           setIsVip(true);
@@ -1441,7 +1520,14 @@ export default function App() {
           return;
         }
         const extracted = extractUserFromSession(session.user);
-        setUser((prev) => (prev.id === extracted.id ? prev : extracted));
+        syncAvatarCache(session.user);
+        setUser((prev) =>
+          prev.id === extracted.id &&
+          prev.fullName === extracted.fullName &&
+          prev.avatarUrl === extracted.avatarUrl
+            ? prev
+            : extracted,
+        );
         if (sessionStorage.getItem(`gym_role_${extracted.id}`) === "admin") {
           setIsAdmin(true);
           setIsVip(true);
@@ -1451,7 +1537,7 @@ export default function App() {
         if (!hasRecoveryParamsInUrl()) {
           sessionStorage.removeItem("password_recovery_mode");
         }
-        setUser({ id: "", email: "", fullName: "User" });
+        setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
         setIsAdmin(false);
         setIsVip(false);
         setVipUntil(null);
@@ -1496,6 +1582,7 @@ export default function App() {
     await supabase.auth.signOut();
     sessionStorage.removeItem("gym_active_menu");
     sessionStorage.setItem("gym_current_view", "landing");
+    setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
     setIsAdmin(false);
     setIsSuspended(false);
     setSuspendedReason("");
@@ -1827,8 +1914,17 @@ export default function App() {
     (item) => item.id === effectiveActiveMenu,
   );
 
+  const userAvatarSrc =
+    user.avatarUrl !== undefined
+      ? user.avatarUrl
+      : (user.id && localStorage.getItem(`gym_avatar_${user.id}`)) || "";
+  const userInitials = user.fullName
+    ? user.fullName.substring(0, 2).toUpperCase()
+    : "US";
+
   const handleSelectMenu = (id, targetSection = null) => {
     setIsNotifOpen(false);
+    closeMobileMenu();
     if (isFreeUser && VIP_ONLY_MENUS.includes(id)) {
       setActiveMenu("Membership");
       setMembershipLockBanner(
@@ -1981,14 +2077,49 @@ export default function App() {
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,300..800;1,300..800&display=swap');
         .font-sans-clean { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif; }
+        @keyframes liveBlink {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.3; transform: scale(0.82); }
+        }
+        .live-dot-blink {
+          animation: liveBlink 1.3s ease-in-out infinite;
+        }
+        @keyframes drawerItemIn {
+          0% { opacity: 0; transform: translateX(18px); }
+          100% { opacity: 1; transform: translateX(0); }
+        }
+        .drawer-item-in {
+          animation: drawerItemIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        @keyframes notifPopIn {
+          0% { opacity: 0; transform: translateY(-8px) scale(0.97); }
+          100% { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .notif-pop-in {
+          animation: notifPopIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .glass-scroll::-webkit-scrollbar {
+          width: 4px;
+        }
+        .glass-scroll::-webkit-scrollbar-track {
+          background: transparent;
+        }
+        .glass-scroll::-webkit-scrollbar-thumb {
+          background: rgba(120, 113, 108, 0.28);
+          border-radius: 9999px;
+        }
+        .glass-scroll {
+          scrollbar-width: thin;
+          scrollbar-color: rgba(120, 113, 108, 0.28) transparent;
+        }
       `}</style>
 
       {/* ==================== TOP NAVBAR ATAS ==================== */}
-      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-stone-200/80 px-6 sm:px-8 py-3.5 flex items-center justify-between shadow-xs gap-4 font-sans-clean">
-        <div className="flex items-center space-x-6 lg:space-x-8">
+      <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-md border-b border-stone-200/80 px-3 sm:px-6 lg:px-8 py-3 sm:py-3.5 flex items-center justify-between shadow-xs gap-2 sm:gap-3 font-sans-clean">
+        <div className="flex items-center space-x-6 lg:space-x-8 min-w-0">
           {/* LOGO GYM (.JPG TRANSPARAN DENGAN MIX-BLEND-MULTIPLY) */}
           <div
-            className="flex items-center space-x-2.5 cursor-pointer shrink-0"
+            className="flex items-center space-x-1.5 sm:space-x-2.5 cursor-pointer shrink-0"
             onClick={() => handleSelectMenu("Home")}
           >
             <img
@@ -2000,7 +2131,7 @@ export default function App() {
                   e.currentTarget.nextElementSibling.style.display = "flex";
                 }
               }}
-              className="w-10 h-8 object-contain mix-blend-multiply contrast-110"
+              className="w-8 h-7 sm:w-10 sm:h-8 object-contain mix-blend-multiply contrast-110"
             />
             <div
               style={{ display: "none" }}
@@ -2008,11 +2139,12 @@ export default function App() {
             >
               ⚡
             </div>
-            <span className="text-xl font-black tracking-tight text-stone-900">
+            <span className="text-lg sm:text-xl font-black tracking-tight text-stone-900">
               GYM<span className="text-emerald-500">.</span>
             </span>
           </div>
 
+          {/* NAVIGASI DESKTOP */}
           <nav className="hidden md:flex items-center space-x-1.5">
             {primaryMenuItems.map((item) => {
               const isActive = effectiveActiveMenu === item.id;
@@ -2031,7 +2163,7 @@ export default function App() {
               );
             })}
 
-            {/* DROPDOWN MENU "LAINNYA" */}
+            {/* DROPDOWN MENU "LAINNYA" (DESKTOP) */}
             <div ref={moreDropdownRef} className="relative">
               <button
                 type="button"
@@ -2061,7 +2193,7 @@ export default function App() {
               </button>
 
               {isMoreDropdownOpen && (
-                <div className="absolute left-0 mt-2 w-64 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
+                <div className="notif-pop-in absolute left-0 mt-2 w-64 bg-white border border-stone-200/90 rounded-2xl shadow-xl p-1.5 space-y-1 z-50">
                   {MORE_MENU_ITEMS.map((subItem) => {
                     const isSubActive = effectiveActiveMenu === subItem.id;
                     const isSubLocked = isFreeUser && subItem.vipOnly;
@@ -2095,13 +2227,18 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="flex items-center space-x-3.5 sm:space-x-5">
-          <div className="hidden sm:flex items-center space-x-1.5 text-xs font-bold text-stone-700 bg-emerald-50 border border-emerald-200/60 px-3 py-1.5 rounded-full">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span className="text-[10px] font-black text-emerald-700 uppercase">
+        {/* AKSI KANAN HEADER */}
+        <div className="flex items-center space-x-1.5 sm:space-x-3 lg:space-x-4 shrink-0">
+          {/* INDIKATOR LIVE & JAM (DENGAN ANIMASI BERKEDIP) */}
+          <div className="flex items-center space-x-1.5 text-[11px] sm:text-xs font-bold text-stone-700 bg-emerald-50/90 border border-emerald-200/70 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full shrink-0 whitespace-nowrap">
+            <span className="relative flex h-2 w-2 shrink-0">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+              <span className="live-dot-blink relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+            </span>
+            <span className="text-[9px] sm:text-[10px] font-black text-emerald-700 uppercase tracking-wide">
               LIVE
             </span>
-            <span className="text-stone-800 ml-1">
+            <span className="text-stone-800 tabular-nums">
               {currentTime || "22.00"}
             </span>
           </div>
@@ -2112,19 +2249,21 @@ export default function App() {
               type="button"
               onClick={() => {
                 setIsMoreDropdownOpen(false);
+                closeMobileMenu();
                 setIsNotifOpen((prev) => !prev);
               }}
               title="Notifikasi & Pengingat"
-              className="w-9 h-9 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-center text-stone-600 hover:bg-stone-100 transition-colors relative cursor-pointer"
+              aria-label="Notifikasi dan Pengingat"
+              className="w-9 h-9 sm:w-10 sm:h-10 md:w-9 md:h-9 rounded-2xl bg-stone-50 border border-stone-200/80 flex items-center justify-center text-stone-600 hover:bg-stone-100 active:scale-95 transition-all relative cursor-pointer"
             >
               🔔
               {unreadNotifCount > 0 && (
-                <span className="w-2 h-2 rounded-full bg-red-500 absolute top-2 right-2 border border-white"></span>
+                <span className="w-2 h-2 rounded-full bg-red-500 absolute top-2 right-2 border border-white animate-pulse"></span>
               )}
             </button>
 
             {isNotifOpen && (
-              <div className="fixed inset-x-4 top-16 z-50 w-auto rounded-3xl border border-stone-200/90 bg-white shadow-2xl overflow-hidden sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 md:w-96">
+              <div className="notif-pop-in fixed inset-x-4 top-[4.5rem] z-50 w-auto rounded-3xl border border-stone-200/90 bg-white/95 backdrop-blur-xl shadow-2xl overflow-hidden sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 md:w-96">
                 <div className="px-4 py-3.5 bg-stone-50/80 border-b border-stone-100 flex items-center justify-between">
                   <div className="flex items-center space-x-2">
                     <h4 className="text-xs font-extrabold text-stone-900">
@@ -2151,7 +2290,7 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="max-h-80 overflow-y-auto divide-y divide-stone-100">
+                <div className="max-h-80 overflow-y-auto glass-scroll divide-y divide-stone-100">
                   {notificationsList.length > 0 ? (
                     notificationsList.map((notif) => {
                       const isUnread =
@@ -2239,29 +2378,24 @@ export default function App() {
             )}
           </div>
 
+          {/* KARTU AKUN (DESKTOP SAJA — DI MOBILE MASUK KE DRAWER BURGER) */}
           <div
             onClick={() => setShowSettingsModal(true)}
-            className="flex items-center space-x-2.5 bg-stone-50 hover:bg-stone-100 border border-stone-200/80 rounded-full pl-1.5 pr-3 py-1 cursor-pointer transition-all shadow-2xs group"
+            className="hidden md:flex items-center space-x-2.5 bg-stone-50 hover:bg-stone-100 border border-stone-200/80 rounded-full pl-1.5 pr-3 py-1 cursor-pointer transition-all shadow-2xs group"
             title="Pengaturan Akun & Logout"
           >
             <div className="w-7 h-7 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-xs overflow-hidden">
-              {user.avatarUrl ||
-              (user.id && localStorage.getItem(`gym_avatar_${user.id}`)) ? (
+              {userAvatarSrc ? (
                 <img
-                  src={
-                    user.avatarUrl ||
-                    localStorage.getItem(`gym_avatar_${user.id}`)
-                  }
+                  src={userAvatarSrc}
                   alt="Avatar"
                   className="w-full h-full object-cover"
                 />
-              ) : user.fullName ? (
-                user.fullName.substring(0, 2).toUpperCase()
               ) : (
-                "US"
+                userInitials
               )}
             </div>
-            <div className="text-left hidden sm:block">
+            <div className="text-left">
               <h4 className="text-xs font-bold text-stone-900 group-hover:text-emerald-700 transition-colors leading-tight">
                 {user.fullName}
               </h4>
@@ -2273,86 +2407,273 @@ export default function App() {
               ›
             </span>
           </div>
+
+          {/* TOMBOL BURGER MENU BERANIMASI (MOBILE SAJA) */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsNotifOpen(false);
+              setIsMoreDropdownOpen(false);
+              if (isMobileMenuOpen) {
+                closeMobileMenu();
+              } else {
+                setIsMobileMenuOpen(true);
+              }
+            }}
+            aria-label={
+              isMobileMenuOpen ? "Tutup menu navigasi" : "Buka menu navigasi"
+            }
+            aria-expanded={isMobileMenuOpen}
+            aria-controls="mobile-nav-drawer"
+            className="md:hidden w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-stone-50 hover:bg-stone-100 active:scale-95 border border-stone-200/80 flex items-center justify-center transition-all cursor-pointer"
+          >
+            <div className="w-4 h-3.5 relative flex flex-col justify-between">
+              <span
+                className={`block h-[2px] w-full rounded-full bg-stone-800 transition-all duration-300 ease-out origin-center ${
+                  isMobileMenuOpen ? "translate-y-[6px] rotate-45" : ""
+                }`}
+              />
+              <span
+                className={`block h-[2px] w-full rounded-full bg-stone-800 transition-all duration-200 ease-out ${
+                  isMobileMenuOpen
+                    ? "opacity-0 scale-x-0"
+                    : "opacity-100 scale-x-100"
+                }`}
+              />
+              <span
+                className={`block h-[2px] w-full rounded-full bg-stone-800 transition-all duration-300 ease-out origin-center ${
+                  isMobileMenuOpen ? "-translate-y-[6px] -rotate-45" : ""
+                }`}
+              />
+            </div>
+          </button>
         </div>
       </header>
 
-      {/* MOBILE BOTTOM NAV BAR + POPUP MENU LAINNYA */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-stone-200 py-2.5 px-4 flex items-center justify-around shadow-lg">
-        {primaryMenuItems.map((item) => {
-          const isActive = effectiveActiveMenu === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => handleSelectMenu(item.id)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                isActive
-                  ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
-                  : "text-stone-500 hover:text-stone-900"
-              }`}
-            >
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
+      {/* ==================== MOBILE GLASS SLIDE-OVER DRAWER ==================== */}
+      <div
+        onClick={closeMobileMenu}
+        aria-hidden="true"
+        className={`md:hidden fixed inset-0 z-[60] bg-stone-950/15 transition-opacity duration-300 ease-out ${
+          isMobileMenuOpen
+            ? "opacity-100 pointer-events-auto"
+            : "opacity-0 pointer-events-none"
+        }`}
+      />
 
-        <div ref={mobileMoreDropdownRef} className="relative">
+      <aside
+        id="mobile-nav-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Menu Navigasi"
+        aria-hidden={!isMobileMenuOpen}
+        className={`md:hidden fixed top-0 right-0 bottom-0 z-[70] w-[82vw] max-w-[320px] bg-white/40 backdrop-blur-lg backdrop-saturate-150 border-l border-white/60 shadow-[-12px_0_40px_rgba(15,23,42,0.14)] flex flex-col font-sans-clean transition-[transform,visibility] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isMobileMenuOpen
+            ? "translate-x-0 visible pointer-events-auto"
+            : "translate-x-full invisible pointer-events-none"
+        }`}
+      >
+        {/* Header Drawer */}
+        <div className="px-5 py-3.5 bg-white/20 border-b border-white/50 flex items-center justify-between shrink-0">
+          <div
+            onClick={() => handleSelectMenu("Home")}
+            className="flex items-center space-x-2.5 cursor-pointer"
+          >
+            <img
+              src="/logo-gym.jpg"
+              alt="Logo GYM"
+              onError={(e) => {
+                e.currentTarget.style.display = "none";
+                if (e.currentTarget.nextElementSibling) {
+                  e.currentTarget.nextElementSibling.style.display = "flex";
+                }
+              }}
+              className="w-9 h-7 object-contain mix-blend-multiply contrast-110"
+            />
+            <div
+              style={{ display: "none" }}
+              className="w-7 h-7 rounded-xl bg-[#047857] text-white items-center justify-center font-black text-xs shadow-xs"
+            >
+              ⚡
+            </div>
+            <span className="text-lg font-black tracking-tight text-stone-900">
+              GYM<span className="text-emerald-500">.</span>
+            </span>
+          </div>
+
           <button
             type="button"
-            onClick={() => setIsMoreDropdownOpen((prev) => !prev)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors cursor-pointer ${
-              isMoreMenuActive || isMoreDropdownOpen
-                ? "bg-[#E3F2ED] text-[#047857] font-extrabold"
-                : "text-stone-500 hover:text-stone-900"
-            }`}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              closeMobileMenu();
+            }}
+            aria-label="Tutup menu"
+            className="w-9 h-9 rounded-xl bg-white/50 hover:bg-white/80 border border-white/60 active:scale-95 text-stone-700 flex items-center justify-center transition-all duration-200 cursor-pointer group"
           >
-            <span>Lainnya</span>
             <svg
-              className={`w-3 h-3 transition-transform duration-200 ${
-                isMoreDropdownOpen ? "rotate-180" : ""
-              }`}
+              className="w-4.5 h-4.5 transition-transform duration-300 group-hover:rotate-90"
               fill="none"
               stroke="currentColor"
-              strokeWidth="2.5"
+              strokeWidth="2.3"
               viewBox="0 0 24 24"
             >
               <path
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                d="M19 9l-7 7-7-7"
+                d="M6 18L18 6M6 6l12 12"
               />
             </svg>
           </button>
+        </div>
 
-          {isMoreDropdownOpen && (
-            <div className="md:hidden fixed bottom-16 left-3 right-3 bg-white border border-stone-200 rounded-2xl shadow-2xl p-2 space-y-1 z-50">
-              {MORE_MENU_ITEMS.map((subItem) => {
+        {/* Isi Drawer (Scrollable, tanpa keterangan & tanpa footer Keluar Akun) */}
+        <div className="flex-1 overflow-y-auto glass-scroll px-4 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-5">
+          {/* Kartu Profil & Pengaturan Akun */}
+          <div
+            style={{ animationDelay: "40ms" }}
+            className={`bg-white/40 border border-white/60 rounded-2xl p-3.5 shadow-sm space-y-3 ${
+              isMobileMenuOpen ? "drawer-item-in" : "opacity-0"
+            }`}
+          >
+            <div className="flex items-center space-x-3">
+              <div className="w-11 h-11 rounded-full bg-[#E3F2ED]/90 text-[#047857] font-black flex items-center justify-center text-sm overflow-hidden shrink-0 border border-emerald-200/80 shadow-xs">
+                {userAvatarSrc ? (
+                  <img
+                    src={userAvatarSrc}
+                    alt="Avatar"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  userInitials
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h4 className="text-sm font-extrabold text-stone-900 truncate leading-tight">
+                  {user.fullName}
+                </h4>
+                {user.email && (
+                  <p className="text-[11px] text-stone-700 truncate mt-0.5">
+                    {user.email}
+                  </p>
+                )}
+                <span
+                  className={`inline-flex items-center mt-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    isVip
+                      ? "bg-emerald-50/85 text-[#0e4d35] border-emerald-200/80"
+                      : "bg-white/60 text-stone-700 border-white/70"
+                  }`}
+                >
+                  {isVip ? "Member Aktif" : "Member Gratis"}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                closeMobileMenu();
+                setShowSettingsModal(true);
+              }}
+              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-white/50 hover:bg-[#E3F2ED]/80 active:scale-[0.98] border border-white/60 text-stone-900 hover:text-[#047857] text-xs font-bold transition-all cursor-pointer"
+            >
+              <span>Pengaturan Akun</span>
+              <span className="text-sm leading-none opacity-60">›</span>
+            </button>
+          </div>
+
+          {/* Kelompok Menu Utama */}
+          <div className="space-y-1.5">
+            <p
+              style={{ animationDelay: "90ms" }}
+              className={`text-[10px] font-extrabold text-stone-700/80 uppercase tracking-widest px-2 ${
+                isMobileMenuOpen ? "drawer-item-in" : "opacity-0"
+              }`}
+            >
+              Menu Utama
+            </p>
+            <div className="space-y-1">
+              {primaryMenuItems.map((item, idx) => {
+                const isActive = effectiveActiveMenu === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    style={{ animationDelay: `${115 + idx * 40}ms` }}
+                    onClick={() => handleSelectMenu(item.id)}
+                    className={`w-full px-3.5 py-3 rounded-2xl flex items-center justify-between transition-all duration-200 active:scale-[0.98] cursor-pointer border ${
+                      isMobileMenuOpen ? "drawer-item-in" : "opacity-0"
+                    } ${
+                      isActive
+                        ? "bg-[#E3F2ED]/70 text-[#047857] border-emerald-300/70 shadow-xs"
+                        : "bg-transparent text-stone-900 border-transparent hover:bg-white/45 hover:border-white/60"
+                    }`}
+                  >
+                    <span className="text-[13px] font-bold">{item.label}</span>
+                    {isActive && (
+                      <span className="text-xs font-black text-[#047857]">
+                        ✓
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Kelompok Layanan & Lainnya (Hanya Judul, Tanpa Keterangan) */}
+          <div className="space-y-1.5">
+            <p
+              style={{ animationDelay: "235ms" }}
+              className={`text-[10px] font-extrabold text-stone-700/80 uppercase tracking-widest px-2 ${
+                isMobileMenuOpen ? "drawer-item-in" : "opacity-0"
+              }`}
+            >
+              Layanan &amp; Lainnya
+            </p>
+            <div className="space-y-1">
+              {MORE_MENU_ITEMS.map((subItem, idx) => {
                 const isSubActive = effectiveActiveMenu === subItem.id;
                 const isSubLocked = isFreeUser && subItem.vipOnly;
                 return (
                   <button
                     key={subItem.id}
                     type="button"
+                    style={{ animationDelay: `${260 + idx * 35}ms` }}
                     onClick={() => handleSelectMenu(subItem.id)}
-                    className={`w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between text-xs font-bold transition-colors cursor-pointer ${
+                    className={`w-full px-3.5 py-3 rounded-2xl flex items-center justify-between gap-2 text-left transition-all duration-200 active:scale-[0.98] cursor-pointer border ${
+                      isMobileMenuOpen ? "drawer-item-in" : "opacity-0"
+                    } ${
                       isSubLocked
-                        ? "text-stone-400"
+                        ? "bg-transparent text-stone-500 border-transparent hover:bg-white/30"
                         : isSubActive
-                          ? "bg-[#E3F2ED] text-[#047857]"
-                          : "text-stone-700 hover:bg-[#047857] hover:text-white"
+                          ? "bg-[#E3F2ED]/70 text-[#047857] border-emerald-300/70 shadow-xs"
+                          : "bg-transparent text-stone-900 border-transparent hover:bg-white/45 hover:border-white/60"
                     }`}
                   >
-                    <span>{subItem.label}</span>
-                    {!isSubLocked && isSubActive && <span>✓</span>}
+                    <span className="text-[13px] font-bold truncate">
+                      {subItem.label}
+                    </span>
+
+                    {isSubLocked ? (
+                      <span className="inline-flex items-center text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-50/90 text-amber-700 border border-amber-200/80 shrink-0">
+                        VIP
+                      </span>
+                    ) : isSubActive ? (
+                      <span className="text-xs font-black text-[#047857] shrink-0">
+                        ✓
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
             </div>
-          )}
+          </div>
         </div>
-      </div>
+      </aside>
 
       {/* ==================== KONTEN UTAMA DASHBOARD ==================== */}
-      <main className="flex-1 p-6 sm:p-8 max-w-7xl mx-auto w-full font-sans-clean mb-12 md:mb-0 space-y-5">
+      <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 sm:pb-24 md:pb-8 max-w-7xl mx-auto w-full font-sans-clean space-y-5">
         {membershipLockBanner && isCurrentMenuLocked && (
           <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl px-4 py-3.5 text-xs font-bold flex items-center justify-between gap-3 shadow-2xs">
             <span>{membershipLockBanner}</span>
@@ -2370,7 +2691,7 @@ export default function App() {
       </main>
 
       {/* ==================== WIDGET CHATBOT MELAYANG GLOBAL (N8N - KHUSUS VIP) ==================== */}
-      <div className="fixed bottom-6 right-6 z-50 font-sans-clean">
+      <div className="fixed bottom-5 right-4 sm:bottom-6 sm:right-6 z-50 font-sans-clean">
         {!isChatOpen && (
           <button
             onClick={() => {
@@ -2410,7 +2731,7 @@ export default function App() {
         )}
 
         {isChatOpen && !isFreeUser && (
-          <div className="w-80 sm:w-96 bg-white/55 backdrop-blur-xl border border-white/80 shadow-[0_20px_50px_rgba(16,42,32,0.18)] rounded-3xl overflow-hidden flex flex-col h-[480px] animate-in slide-in-from-bottom-5 duration-200">
+          <div className="w-[calc(100vw-2rem)] sm:w-96 max-w-sm bg-white/55 backdrop-blur-xl border border-white/80 shadow-[0_20px_50px_rgba(16,42,32,0.18)] rounded-3xl overflow-hidden flex flex-col h-[min(480px,calc(100vh-6.5rem))] sm:h-[480px] animate-in slide-in-from-bottom-5 duration-200">
             <div className="bg-[#3A6353] border-b border-white/25 text-white p-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
                 <div className="w-10 h-10 bg-white rounded-full p-1 shadow-sm flex items-center justify-center">
@@ -2450,7 +2771,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-transparent text-xs">
+            <div className="flex-1 p-4 overflow-y-auto glass-scroll space-y-3 bg-transparent text-xs">
               {chatMessages.map((msg, index) => (
                 <div
                   key={index}
