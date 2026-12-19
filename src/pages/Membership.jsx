@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { supabase } from "../lib/supabaseClient";
+import { jsPDF } from "jspdf";
 
 // Pastikan nama file di folder public/ adalah huruf kecil semua: public/logo-gym.jpg
 const GYM_LOGO_JPG = "/logo-gym.jpg";
@@ -689,6 +690,269 @@ export default function Membership({
       currency: "IDR",
       maximumFractionDigits: 0,
     }).format(amount);
+
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+
+  const loadImageData = (src, { opacity = 1, rotateDeg = 0 } = {}) =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        try {
+          const baseSize = Math.max(img.naturalWidth, img.naturalHeight, 240);
+          const canvasSize =
+            rotateDeg !== 0 ? Math.ceil(baseSize * 1.45) : baseSize;
+          const canvas = document.createElement("canvas");
+          canvas.width = canvasSize;
+          canvas.height = canvasSize;
+          const ctx = canvas.getContext("2d");
+          ctx.clearRect(0, 0, canvasSize, canvasSize);
+          ctx.globalAlpha = opacity;
+          ctx.translate(canvasSize / 2, canvasSize / 2);
+          if (rotateDeg !== 0) {
+            ctx.rotate((rotateDeg * Math.PI) / 180);
+          }
+          const scale = Math.min(
+            baseSize / img.naturalWidth,
+            baseSize / img.naturalHeight,
+          );
+          const drawW = img.naturalWidth * scale;
+          const drawH = img.naturalHeight * scale;
+          ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+          resolve(canvas.toDataURL("image/png"));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+
+  const handleDownloadReceiptPdf = async (receipt) => {
+    if (!receipt || isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
+
+    try {
+      const [headerLogo, watermarkLogo] = await Promise.all([
+        loadImageData(GYM_LOGO_JPG, { opacity: 1, rotateDeg: 0 }),
+        loadImageData(GYM_LOGO_JPG, { opacity: 0.18, rotateDeg: -12 }),
+      ]);
+
+      const pageW = 105; // Lebar ukuran A6 (mm)
+      const pageH = 152;
+      const padX = 8;
+      const contentW = pageW - padX * 2;
+      const rightX = pageW - padX;
+
+      const doc = new jsPDF({
+        orientation: "portrait",
+        unit: "mm",
+        format: [pageW, pageH],
+      });
+
+      // Latar putih bersih
+      doc.setFillColor(255, 255, 255);
+      doc.rect(0, 0, pageW, pageH, "F");
+
+      const isPaid = PAID_STATUSES.includes(
+        String(receipt.status || "")
+          .toLowerCase()
+          .trim(),
+      );
+
+      // Siapkan baris rincian & hitung posisi terlebih dulu
+      const detailRows = [
+        {
+          label: "No. Invoice",
+          value: String(receipt.order_id || "-"),
+          font: "courier",
+          size: 7.5,
+          color: [28, 25, 23],
+        },
+        {
+          label: "Waktu Transaksi",
+          value: formatTxDateIndo(receipt.created_at),
+          font: "helvetica",
+          size: 8.5,
+          color: [41, 37, 36],
+        },
+        {
+          label: "Nama Member",
+          value: String(receipt.member_name || memberFullName || "Member Gym"),
+          font: "helvetica",
+          size: 8.5,
+          color: [28, 25, 23],
+        },
+        {
+          label: "Paket Dipilih",
+          value: String(receipt.plan_name || "Membership VIP"),
+          font: "helvetica",
+          size: 8.5,
+          color: [28, 25, 23],
+        },
+        {
+          label: "Metode Bayar",
+          value: String(
+            receipt.payment_method || receipt.payment_type || "Midtrans",
+          ),
+          font: "helvetica",
+          size: 8.5,
+          color: [41, 37, 36],
+        },
+      ];
+
+      if (receipt.vip_until) {
+        detailRows.push({
+          label: "Berlaku Hingga",
+          value: formatExpiryIndo(receipt.vip_until),
+          font: "helvetica",
+          size: 8.5,
+          color: [14, 77, 53],
+        });
+      }
+
+      let cursorY = 53;
+      const measuredRows = detailRows.map((row) => {
+        doc.setFont(row.font, "bold");
+        doc.setFontSize(row.size);
+        const lines = doc.splitTextToSize(row.value, 54);
+        const y = cursorY;
+        cursorY += Math.max(8, lines.length * 4 + 3.5);
+        return { ...row, lines, y };
+      });
+
+      const bottomDividerY = cursorY + 2;
+
+      // Gambar cap/stempel logo transparan terlebih dulu agar teks tetap tajam di atasnya
+      if (watermarkLogo) {
+        doc.addImage(watermarkLogo, "PNG", 57, bottomDividerY - 19, 39, 39);
+      }
+
+      // Header logo + judul
+      if (headerLogo) {
+        doc.addImage(headerLogo, "PNG", padX, 8.5, 14, 14);
+      } else {
+        doc.setFillColor(14, 77, 53);
+        doc.roundedRect(padX, 9.5, 12, 12, 2.5, 2.5, "F");
+        doc.setTextColor(255, 255, 255);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(10);
+        doc.text("G", padX + 6, 17, { align: "center" });
+      }
+
+      doc.setTextColor(28, 25, 23);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(14);
+      doc.text("GYM", padX + 17, 15);
+      const gymWidth = doc.getTextWidth("GYM");
+      doc.setTextColor(5, 150, 105);
+      doc.text(".", padX + 17 + gymWidth, 15);
+
+      doc.setTextColor(120, 113, 108);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(6.8);
+      doc.text("STRUK PEMBAYARAN RESMI", padX + 17, 20);
+
+      // Garis putus-putus atas
+      doc.setDrawColor(214, 211, 209);
+      doc.setLineWidth(0.35);
+      doc.setLineDashPattern([1.5, 1.5], 0);
+      doc.line(padX, 27, rightX, 27);
+      doc.setLineDashPattern([], 0);
+
+      // Badge status pembayaran
+      const badgeY = 33;
+      const badgeH = 10;
+      if (isPaid) {
+        doc.setFillColor(236, 253, 245);
+        doc.setDrawColor(110, 231, 183);
+        doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
+        doc.setTextColor(14, 77, 53);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7.4);
+        const badgeText = "PEMBAYARAN LUNAS (TERVERIFIKASI)";
+        const tw = doc.getTextWidth(badgeText);
+        doc.text(badgeText, pageW / 2 + 2, badgeY + 6, { align: "center" });
+
+        // Ikon centang vektor (aman tanpa bug simbol Unicode)
+        const cx = pageW / 2 + 2 - tw / 2 - 3.6;
+        doc.setDrawColor(14, 77, 53);
+        doc.setLineWidth(0.5);
+        doc.line(cx - 1.1, badgeY + 5.1, cx - 0.2, badgeY + 6.0);
+        doc.line(cx - 0.2, badgeY + 6.0, cx + 1.3, badgeY + 4.1);
+      } else {
+        doc.setFillColor(255, 251, 235);
+        doc.setDrawColor(253, 230, 138);
+        doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
+        doc.setTextColor(120, 53, 15);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7.2);
+        doc.text("MENUNGGU PEMBAYARAN TUNAI DI KASIR", pageW / 2, badgeY + 6, {
+          align: "center",
+        });
+      }
+
+      // Render baris rincian
+      measuredRows.forEach((row) => {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        doc.setTextColor(120, 113, 108);
+        doc.text(row.label, padX, row.y);
+
+        doc.setFont(row.font, "bold");
+        doc.setFontSize(row.size);
+        doc.setTextColor(...row.color);
+        doc.text(row.lines, rightX, row.y, { align: "right" });
+      });
+
+      // Garis putus-putus bawah
+      doc.setDrawColor(214, 211, 209);
+      doc.setLineWidth(0.35);
+      doc.setLineDashPattern([1.5, 1.5], 0);
+      doc.line(padX, bottomDividerY, rightX, bottomDividerY);
+      doc.setLineDashPattern([], 0);
+
+      // Total bayar
+      const totalY = bottomDividerY + 12.5;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.8);
+      doc.setTextColor(87, 83, 78);
+      doc.text("TOTAL BAYAR", padX, totalY - 0.5);
+
+      const formattedTotal = formatRupiah(Number(receipt.amount) || 0).replace(
+        /\u00a0/g,
+        " ",
+      );
+      doc.setFont("times", "bold");
+      doc.setFontSize(17);
+      doc.setTextColor(28, 25, 23);
+      doc.text(formattedTotal, rightX, totalY, { align: "right" });
+
+      // Catatan kaki
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(7);
+      doc.setTextColor(168, 162, 158);
+      doc.text(
+        "Simpan struk digital ini sebagai bukti transaksi resmi keanggotaan GYM.",
+        pageW / 2,
+        totalY + 12,
+        { align: "center", maxWidth: contentW - 4 },
+      );
+
+      const safeOrderId = String(receipt.order_id || "struk").replace(
+        /[^a-zA-Z0-9_-]/g,
+        "_",
+      );
+      doc.save(`Struk-${safeOrderId}.pdf`);
+    } catch (err) {
+      console.error("Gagal mengunduh PDF struk:", err);
+      alert(
+        "Gagal mengunduh PDF otomatis. Kamu tetap bisa memakai tombol Cetak lalu pilih 'Simpan sebagai PDF'.",
+      );
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
 
   const handleOpenCheckout = async (plan) => {
     const canProceed = await verifyNotSuspendedBeforeTransaction();
@@ -1985,20 +2249,29 @@ export default function Membership({
               Simpan struk digital ini sebagai bukti transaksi resmi keanggotaan
               GYM.
             </p>
-
             {/* TOMBOL AKSI STRUK */}
-            <div className="no-print-receipt flex items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer"
-              >
-                Cetak / Simpan PDF
-              </button>
+            <div className="no-print-receipt space-y-2 pt-1">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={isDownloadingPdf}
+                  onClick={() => handleDownloadReceiptPdf(activeReceipt)}
+                  className="bg-stone-900 hover:bg-black text-white font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isDownloadingPdf ? "Menyimpan..." : "Simpan PDF"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer"
+                >
+                  Cetak
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setActiveReceipt(null)}
-                className="flex-1 bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3 rounded-xl transition-colors cursor-pointer"
               >
                 Selesai
               </button>
