@@ -74,6 +74,21 @@ const getMidnightExpiryIso = (daysToAdd = 30) => {
   ).toISOString();
 };
 
+const generateTempPassword = (length = 10) => {
+  const upperChars = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const allChars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const safeLength = Math.max(6, length);
+  const randomBytes = new Uint32Array(safeLength);
+  window.crypto.getRandomValues(randomBytes);
+
+  const firstChar = upperChars[randomBytes[0] % upperChars.length];
+  const restChars = Array.from(
+    randomBytes.slice(1),
+    (n) => allChars[n % allChars.length],
+  ).join("");
+  return firstChar + restChars;
+};
+
 const formatVipUntilIndo = (value, isVipActive = true) => {
   if (!value) return "—";
   const d = new Date(value);
@@ -689,6 +704,12 @@ export default function AdminDashboard({
   const [isUpdatingSuspend, setIsUpdatingSuspend] = useState(false);
   const [deleteMemberModal, setDeleteMemberModal] = useState(null);
   const [isDeletingMember, setIsDeletingMember] = useState(false);
+  const [resetPasswordModal, setResetPasswordModal] = useState(null);
+  const [newPasswordInput, setNewPasswordInput] = useState("");
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState("");
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [resetPasswordError, setResetPasswordError] = useState("");
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
 
   // State Halaman Pengumuman
   const [annTitle, setAnnTitle] = useState("");
@@ -927,34 +948,6 @@ export default function AdminDashboard({
       supabase.removeChannel(attendanceChannel);
     };
   }, [fetchAllAdminData]);
-
-  if (!isAdmin) {
-    return (
-      <div className="min-h-screen bg-[#F7F5EE] flex items-center justify-center p-4 font-sans">
-        <div className="bg-white rounded-3xl p-8 max-w-md w-full text-center border border-stone-200/80 shadow-sm space-y-4">
-          <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center text-xl mx-auto">
-            🔒
-          </div>
-          <h2 className="text-2xl font-serif font-bold text-stone-900">
-            Akses Khusus Owner &amp; Admin
-          </h2>
-          <p className="text-xs text-stone-500 leading-relaxed">
-            Akun ini tidak memiliki hak akses pengelola gym. Silakan login
-            menggunakan akun admin resmi.
-          </p>
-          {onLogout && (
-            <button
-              type="button"
-              onClick={handleAdminLogout}
-              className="bg-[#0e4d35] text-white font-bold text-xs px-6 py-3 rounded-2xl cursor-pointer"
-            >
-              Kembali ke Halaman Login
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
 
   // ==================== KALKULASI KPI & NOTIFIKASI REAL-TIME ====================
   const nowMs = Date.now();
@@ -1524,6 +1517,116 @@ export default function AdminDashboard({
     }
   };
 
+  // ==================== HANDLER RESET PASSWORD MEMBER ====================
+  const openResetPasswordModal = (member) => {
+    setResetPasswordModal(member);
+    setNewPasswordInput("");
+    setConfirmPasswordInput("");
+    setShowNewPassword(false);
+    setResetPasswordError("");
+  };
+
+  const closeResetPasswordModal = () => {
+    if (isResettingPassword) return;
+    setResetPasswordModal(null);
+    setNewPasswordInput("");
+    setConfirmPasswordInput("");
+    setShowNewPassword(false);
+    setResetPasswordError("");
+  };
+
+  const handleGenerateTempPassword = () => {
+    const tempPassword = generateTempPassword(10);
+    setNewPasswordInput(tempPassword);
+    setConfirmPasswordInput(tempPassword);
+    setShowNewPassword(true);
+    setResetPasswordError("");
+  };
+
+  const handleCopyTempPassword = async () => {
+    if (!newPasswordInput) return;
+    try {
+      await navigator.clipboard.writeText(newPasswordInput);
+      showToast("Password sementara disalin ke clipboard.");
+    } catch {
+      showToast("Gagal menyalin otomatis. Silakan salin manual.");
+    }
+  };
+
+  const handleConfirmResetPassword = async (e) => {
+    e.preventDefault();
+    if (!resetPasswordModal || isResettingPassword) return;
+
+    setResetPasswordError("");
+
+    if (!newPasswordInput) {
+      setResetPasswordError("Password baru wajib diisi.");
+      return;
+    }
+    // Sesuaikan angka 6 jika di Login.jsx minimal lebih tinggi (mis. 8 karakter)
+    if (newPasswordInput.length < 6) {
+      setResetPasswordError("Password baru minimal 6 karakter.");
+      return;
+    }
+    if (!/^[A-Z]/.test(newPasswordInput)) {
+      setResetPasswordError("Password baru harus diawali huruf besar (A–Z).");
+      return;
+    }
+    if (newPasswordInput !== confirmPasswordInput) {
+      setResetPasswordError("Konfirmasi password tidak cocok.");
+      return;
+    }
+
+    setIsResettingPassword(true);
+    try {
+      await ensureFreshSession();
+
+      const { data, error } = await supabase.functions.invoke(
+        "admin-reset-password",
+        {
+          body: {
+            targetUserId: resetPasswordModal.id,
+            newPassword: newPasswordInput,
+          },
+        },
+      );
+
+      if (error) {
+        let errMsg = error.message || "Gagal mereset password member.";
+        try {
+          if (error.context && typeof error.context.json === "function") {
+            const errBody = await error.context.json();
+            if (errBody?.error) errMsg = errBody.error;
+          }
+        } catch {
+          // Gunakan pesan error default
+        }
+        setResetPasswordError(errMsg);
+        return;
+      }
+
+      if (data?.error) {
+        setResetPasswordError(data.error);
+        return;
+      }
+
+      showToast(
+        `Password milik ${resetPasswordModal.full_name || resetPasswordModal.email} berhasil direset.`,
+      );
+      setResetPasswordModal(null);
+      setNewPasswordInput("");
+      setConfirmPasswordInput("");
+      setShowNewPassword(false);
+      setResetPasswordError("");
+    } catch (err) {
+      setResetPasswordError(
+        err?.message || "Terjadi kendala koneksi saat mereset password.",
+      );
+    } finally {
+      setIsResettingPassword(false);
+    }
+  };
+
   // ==================== HANDLER VERIFIKASI & TOLAK PEMBAYARAN ====================
   const handleConfirmPaymentAction = async () => {
     if (!paymentConfirmModal || isProcessingPaymentAction) return;
@@ -1893,6 +1996,34 @@ export default function AdminDashboard({
     if (target === "both") return "Landing & Home";
     return "Home Member";
   };
+
+  if (!isAdmin) {
+    return (
+      <div className="min-h-screen bg-[#F7F5EE] flex items-center justify-center p-4 font-sans">
+        <div className="bg-white rounded-3xl p-8 max-w-md w-full text-center border border-stone-200/80 shadow-sm space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center text-xl mx-auto">
+            🔒
+          </div>
+          <h2 className="text-2xl font-serif font-bold text-stone-900">
+            Akses Khusus Owner &amp; Admin
+          </h2>
+          <p className="text-xs text-stone-500 leading-relaxed">
+            Akun ini tidak memiliki hak akses pengelola gym. Silakan login
+            menggunakan akun admin resmi.
+          </p>
+          {onLogout && (
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="bg-[#0e4d35] text-white font-bold text-xs px-6 py-3 rounded-2xl cursor-pointer"
+            >
+              Kembali ke Halaman Login
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F7F5EE] text-stone-900 font-sans flex">
@@ -2694,6 +2825,15 @@ export default function AdminDashboard({
                           </td>
                           <td className="py-3.5 px-3 text-right">
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {!isSuspended && (
+                                <button
+                                  type="button"
+                                  onClick={() => openResetPasswordModal(m)}
+                                  className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-[#E3F1EA] hover:bg-[#d2e8dd] text-[#0e4d35] border border-emerald-200 cursor-pointer transition-colors"
+                                >
+                                  Reset Password
+                                </button>
+                              )}
                               {isSuspended ? (
                                 <button
                                   type="button"
@@ -4263,6 +4403,147 @@ export default function AdminDashboard({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL RESET PASSWORD MEMBER ==================== */}
+      {resetPasswordModal && (
+        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmResetPassword}
+            className="animate-modalPop bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl border border-stone-100"
+          >
+            <div className="space-y-1.5">
+              <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                KEAMANAN &amp; AKSES MEMBER
+              </span>
+              <h3 className="text-xl font-serif font-bold text-stone-900">
+                Reset Password Member
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Atur password baru untuk akun{" "}
+                <strong>
+                  {resetPasswordModal.full_name || resetPasswordModal.email}
+                </strong>
+                {resetPasswordModal.full_name && resetPasswordModal.email
+                  ? ` (${resetPasswordModal.email})`
+                  : ""}
+                . Cocok untuk member yang lupa password atau emailnya tidak
+                aktif.
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase">
+                    PASSWORD BARU
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleGenerateTempPassword}
+                      className="text-[10px] font-bold text-[#0e4d35] hover:underline cursor-pointer"
+                    >
+                      Buat Acak
+                    </button>
+                    {newPasswordInput && (
+                      <button
+                        type="button"
+                        onClick={handleCopyTempPassword}
+                        className="text-[10px] font-bold text-stone-500 hover:text-stone-800 hover:underline cursor-pointer"
+                      >
+                        Salin
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showNewPassword ? "text" : "password"}
+                    value={newPasswordInput}
+                    onChange={(e) => {
+                      setNewPasswordInput(e.target.value);
+                      if (resetPasswordError) setResetPasswordError("");
+                    }}
+                    placeholder="Awali huruf besar, min. 6 karakter"
+                    autoComplete="new-password"
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-3.5 py-2.5 pr-16 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-stone-500 hover:text-stone-800 cursor-pointer"
+                  >
+                    {showNewPassword ? "Tutup" : "Lihat"}
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[10px] font-semibold">
+                  <span
+                    className={
+                      /^[A-Z]/.test(newPasswordInput)
+                        ? "text-[#0e4d35]"
+                        : "text-stone-400"
+                    }
+                  >
+                    {/^[A-Z]/.test(newPasswordInput) ? "✓" : "•"} Diawali huruf
+                    besar
+                  </span>
+                  <span
+                    className={
+                      newPasswordInput.length >= 6
+                        ? "text-[#0e4d35]"
+                        : "text-stone-400"
+                    }
+                  >
+                    {newPasswordInput.length >= 6 ? "✓" : "•"} Minimal 6
+                    karakter
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1">
+                  KONFIRMASI PASSWORD BARU
+                </label>
+                <input
+                  type={showNewPassword ? "text" : "password"}
+                  value={confirmPasswordInput}
+                  onChange={(e) => {
+                    setConfirmPasswordInput(e.target.value);
+                    if (resetPasswordError) setResetPasswordError("");
+                  }}
+                  placeholder="Ulangi password baru"
+                  autoComplete="new-password"
+                  className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                />
+              </div>
+
+              {resetPasswordError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-3 py-2 text-[11px] font-semibold">
+                  {resetPasswordError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isResettingPassword}
+                onClick={closeResetPasswordModal}
+                className="flex-1 bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs py-3 rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isResettingPassword}
+                className="flex-1 bg-[#0e4d35] hover:bg-[#093625] font-bold text-xs py-3 rounded-xl cursor-pointer text-white disabled:opacity-50"
+              >
+                {isResettingPassword ? "Menyimpan..." : "Simpan Password"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
