@@ -58,9 +58,27 @@ Deno.serve(async (req) => {
       .eq("id", caller.id)
       .maybeSingle();
 
-    if (roleErr || callerProfile?.role !== "admin") {
+    if (roleErr) {
+      console.error("Gagal membaca profil pemanggil:", roleErr);
       return jsonResponse(
-        { error: "Akses ditolak. Hanya admin yang dapat mereset password." },
+        { error: `Gagal memeriksa role admin: ${roleErr.message}` },
+        500,
+      );
+    }
+
+    const callerRole = String(callerProfile?.role ?? "")
+      .trim()
+      .toLowerCase();
+    if (callerRole !== "admin") {
+      console.error("Role bukan admin:", {
+        callerId: caller.id,
+        callerEmail: caller.email,
+        role: callerProfile?.role ?? null,
+      });
+      return jsonResponse(
+        {
+          error: `Akses ditolak. Akun login (${caller.email ?? caller.id}) terbaca sebagai role "${callerProfile?.role ?? "kosong"}", bukan "admin".`,
+        },
         403,
       );
     }
@@ -87,16 +105,27 @@ Deno.serve(async (req) => {
     }
 
     // 4. Cegah reset akun admin dari menu member
-    const { data: targetProfile } = await supabaseAdmin
+    const { data: targetProfile, error: targetErr } = await supabaseAdmin
       .from("profiles")
       .select("role")
       .eq("id", targetUserId)
       .maybeSingle();
 
+    if (targetErr) {
+      console.error("Gagal membaca profil target:", targetErr);
+      return jsonResponse(
+        { error: `Gagal memeriksa akun member: ${targetErr.message}` },
+        500,
+      );
+    }
     if (!targetProfile) {
       return jsonResponse({ error: "Akun member tidak ditemukan." }, 404);
     }
-    if (targetProfile.role === "admin") {
+    if (
+      String(targetProfile.role ?? "")
+        .trim()
+        .toLowerCase() === "admin"
+    ) {
       return jsonResponse(
         { error: "Password akun admin tidak dapat direset dari menu member." },
         403,

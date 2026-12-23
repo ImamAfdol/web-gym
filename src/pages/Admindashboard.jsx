@@ -4468,12 +4468,19 @@ export default function AdminDashboard({
                     }}
                     placeholder="Awali huruf besar, min. 6 karakter"
                     autoComplete="new-password"
-                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-3.5 py-2.5 pr-16 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                    className={`w-full bg-[#F4F2EC] border rounded-2xl px-3.5 py-2.5 pr-16 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none ${
+                      newPasswordInput
+                        ? /^[A-Z]/.test(newPasswordInput) &&
+                          newPasswordInput.length >= 6
+                          ? "border-[#0e4d35] focus:border-[#0e4d35]"
+                          : "border-red-400 focus:border-red-500"
+                        : "border-stone-200/80 focus:border-[#0e4d35]"
+                    }`}
                   />
                   <button
                     type="button"
                     onClick={() => setShowNewPassword((prev) => !prev)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-stone-500 hover:text-stone-800 cursor-pointer"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-stone-500 hover:text-stone-800 focus:outline-none focus-visible:underline cursor-pointer"
                   >
                     {showNewPassword ? "Tutup" : "Lihat"}
                   </button>
@@ -4481,23 +4488,35 @@ export default function AdminDashboard({
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[10px] font-semibold">
                   <span
                     className={
-                      /^[A-Z]/.test(newPasswordInput)
-                        ? "text-[#0e4d35]"
-                        : "text-stone-400"
+                      !newPasswordInput
+                        ? "text-stone-400"
+                        : /^[A-Z]/.test(newPasswordInput)
+                          ? "text-[#0e4d35]"
+                          : "text-red-600"
                     }
                   >
-                    {/^[A-Z]/.test(newPasswordInput) ? "✓" : "•"} Diawali huruf
-                    besar
+                    {!newPasswordInput
+                      ? "•"
+                      : /^[A-Z]/.test(newPasswordInput)
+                        ? "✓"
+                        : "✕"}{" "}
+                    Diawali huruf besar
                   </span>
                   <span
                     className={
-                      newPasswordInput.length >= 6
-                        ? "text-[#0e4d35]"
-                        : "text-stone-400"
+                      !newPasswordInput
+                        ? "text-stone-400"
+                        : newPasswordInput.length >= 6
+                          ? "text-[#0e4d35]"
+                          : "text-red-600"
                     }
                   >
-                    {newPasswordInput.length >= 6 ? "✓" : "•"} Minimal 6
-                    karakter
+                    {!newPasswordInput
+                      ? "•"
+                      : newPasswordInput.length >= 6
+                        ? "✓"
+                        : "✕"}{" "}
+                    Minimal 6 karakter
                   </span>
                 </div>
               </div>
@@ -4515,8 +4534,27 @@ export default function AdminDashboard({
                   }}
                   placeholder="Ulangi password baru"
                   autoComplete="new-password"
-                  className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none focus:border-[#0e4d35]"
+                  className={`w-full bg-[#F4F2EC] border rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none ${
+                    confirmPasswordInput
+                      ? newPasswordInput === confirmPasswordInput
+                        ? "border-[#0e4d35] focus:border-[#0e4d35]"
+                        : "border-red-400 focus:border-red-500"
+                      : "border-stone-200/80 focus:border-[#0e4d35]"
+                  }`}
                 />
+                {confirmPasswordInput && (
+                  <p
+                    className={`mt-1.5 text-[10px] font-semibold ${
+                      newPasswordInput === confirmPasswordInput
+                        ? "text-[#0e4d35]"
+                        : "text-red-600"
+                    }`}
+                  >
+                    {newPasswordInput === confirmPasswordInput
+                      ? "✓ Password cocok"
+                      : "✕ Konfirmasi password belum cocok"}
+                  </p>
+                )}
               </div>
 
               {resetPasswordError && (
