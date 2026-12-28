@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from "react";
 import { supabase } from "../lib/supabaseClient";
 import { jsPDF } from "jspdf";
 
@@ -6,6 +12,8 @@ import { jsPDF } from "jspdf";
 const GYM_LOGO_JPG = "/logo-gym.jpg";
 const GRACE_PERIOD_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari masa tenggang
 const GYM_CLOSING_HOUR = 23; // Gym tutup pukul 23.00 WIB
+const MAX_DAILY_STACK_DAYS = 7; // Batas maksimal penumpukan paket harian
+const WIB_TZ = "Asia/Jakarta";
 
 const MEMBERSHIP_PLANS = [
   {
@@ -82,17 +90,160 @@ const PAID_STATUSES = [
   "active",
 ];
 
-// Jika paket harian dibeli pukul 23.00–23.59 WIB (gym sudah tutup), geser masa aktif untuk besok
-const getEffectiveDurationDays = (plan) => {
+const FAILED_STATUSES = ["rejected", "cancel", "deny", "expire", "failure"];
+
+const isDailyPlanName = (planName) =>
+  String(planName || "")
+    .toLowerCase()
+    .includes("harian");
+
+const isMonthlyPlanName = (planName, durationDays = 0) => {
+  const lower = String(planName || "").toLowerCase();
+  return (
+    lower.includes("member baru") ||
+    lower.includes("member lama") ||
+    Number(durationDays) >= 28
+  );
+};
+
+const isCashPayment = (tx) =>
+  String(tx?.payment_type || "").toLowerCase() === "cash" ||
+  String(tx?.payment_method || "")
+    .toLowerCase()
+    .includes("cash");
+
+const formatPaymentMethodLabel = (tx) => {
+  const rawType = String(tx?.payment_type || "").toLowerCase();
+  const rawMethod = String(tx?.payment_method || "");
+  if (isCashPayment(tx)) {
+    return "Tunai (Cash Kasir)";
+  }
+  if (rawType === "credit_card") return "Midtrans · Kartu Kredit/Debit";
+  if (rawType === "bank_transfer" || rawType === "echannel") {
+    return "Midtrans · Transfer Bank (VA)";
+  }
+  if (rawType === "qris" || rawType === "gopay" || rawType === "shopeepay") {
+    return `Midtrans · ${rawType.toUpperCase()}`;
+  }
+  return rawMethod || "Midtrans Online";
+};
+
+const getStatusMeta = (tx) => {
+  const statusLower = String(tx?.status || "")
+    .toLowerCase()
+    .trim();
+  const isCash = isCashPayment(tx);
+
+  if (PAID_STATUSES.includes(statusLower)) {
+    return {
+      kind: "paid",
+      badgeText: "LUNAS",
+      badgeClass: "bg-emerald-100 text-[#0e4d35]",
+      receiptText: "PEMBAYARAN LUNAS (TERVERIFIKASI)",
+      receiptClass: "bg-emerald-50 border-emerald-200 text-[#0e4d35]",
+      expiryLabel: "Berlaku Hingga",
+    };
+  }
+
+  if (FAILED_STATUSES.includes(statusLower)) {
+    const label =
+      statusLower === "expire"
+        ? "KEDALUWARSA"
+        : statusLower === "deny" || statusLower === "failure"
+          ? "GAGAL"
+          : "DIBATALKAN";
+    return {
+      kind: "failed",
+      badgeText: label,
+      badgeClass: "bg-red-100 text-red-700",
+      receiptText: `TRANSAKSI ${label}`,
+      receiptClass: "bg-red-50 border-red-200 text-red-800",
+      expiryLabel: null,
+    };
+  }
+
+  if (isCash) {
+    return {
+      kind: "pending_cash",
+      badgeText: "MENUNGGU BAYAR DI KASIR",
+      badgeClass: "bg-amber-100 text-amber-800",
+      receiptText: "MENUNGGU PEMBAYARAN TUNAI DI KASIR",
+      receiptClass: "bg-amber-50 border-amber-200 text-amber-900",
+      expiryLabel: "Estimasi Berlaku",
+    };
+  }
+
+  return {
+    kind: "pending_online",
+    badgeText: "MENUNGGU BAYAR ONLINE",
+    badgeClass: "bg-sky-100 text-sky-800",
+    receiptText: "MENUNGGU KONFIRMASI PEMBAYARAN ONLINE",
+    receiptClass: "bg-sky-50 border-sky-200 text-sky-900",
+    expiryLabel: "Estimasi Berlaku",
+  };
+};
+
+const getWibDateParts = (dateInput = new Date()) => {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: WIB_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== "literal") map[part.type] = Number(part.value);
+  }
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: map.hour ?? 0,
+    minute: map.minute ?? 0,
+  };
+};
+
+const getWibMidnightUtcMs = (dateInput = new Date(), addDays = 0) => {
+  const wib = getWibDateParts(dateInput);
+  if (!wib) return Date.now();
+  return (
+    Date.UTC(wib.year, wib.month - 1, wib.day + addDays, 0, 0, 0, 0) -
+    7 * 60 * 60 * 1000
+  );
+};
+
+const getWibDaysAhead = (isoString) => {
+  if (!isoString) return 0;
+  const expiryMs = new Date(isoString).getTime();
+  if (Number.isNaN(expiryMs)) return 0;
+  const todayMidnightMs = getWibMidnightUtcMs(new Date(), 0);
+  return Math.max(
+    0,
+    Math.round((expiryMs - todayMidnightMs) / (24 * 60 * 60 * 1000)),
+  );
+};
+
+// Belum aktif & beli >= 23.00 WIB -> 2 hari (habis 00.00 WIB besok malam).
+// Sebelum 23.00 WIB atau sudah aktif/menumpuk -> selalu +1 hari.
+const getEffectiveDurationDays = (plan, currentExpiryIso = null) => {
   if (!plan) return 1;
   if (plan.id === "daily") {
-    const currentHour = new Date().getHours();
-    return currentHour >= GYM_CLOSING_HOUR ? 2 : 1;
+    const isCurrentlyActive =
+      Boolean(currentExpiryIso) &&
+      new Date(currentExpiryIso).getTime() > Date.now();
+    const wib = getWibDateParts(new Date());
+    const currentHour = wib ? wib.hour : new Date().getHours();
+    return !isCurrentlyActive && currentHour >= GYM_CLOSING_HOUR ? 2 : 1;
   }
   return plan.durationDays || 30;
 };
 
-// Hitung batas kedaluwarsa tepat pukul 00:00 WIB (menyambung jika paket sebelumnya masih aktif)
+// Estimasi batas kedaluwarsa pukul 00:00 WIB (hitungan akhir tetap dilakukan trigger DB)
 const getMidnightExpiryIso = (daysToAdd = 1, currentExpiryIso = null) => {
   const now = new Date();
   const baseDate =
@@ -100,16 +251,7 @@ const getMidnightExpiryIso = (daysToAdd = 1, currentExpiryIso = null) => {
       ? new Date(currentExpiryIso)
       : now;
 
-  const expiry = new Date(
-    baseDate.getFullYear(),
-    baseDate.getMonth(),
-    baseDate.getDate() + daysToAdd,
-    0,
-    0,
-    0,
-    0,
-  );
-  return expiry.toISOString();
+  return new Date(getWibMidnightUtcMs(baseDate, daysToAdd)).toISOString();
 };
 
 const formatExpiryIndo = (isoString) => {
@@ -117,6 +259,7 @@ const formatExpiryIndo = (isoString) => {
   const d = new Date(isoString);
   if (Number.isNaN(d.getTime())) return "-";
   const datePart = d.toLocaleDateString("id-ID", {
+    timeZone: WIB_TZ,
     day: "numeric",
     month: "short",
     year: "numeric",
@@ -129,6 +272,7 @@ const formatTxDateIndo = (isoString) => {
   const d = new Date(isoString);
   if (Number.isNaN(d.getTime())) return "-";
   return d.toLocaleString("id-ID", {
+    timeZone: WIB_TZ,
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -137,10 +281,27 @@ const formatTxDateIndo = (isoString) => {
   });
 };
 
-const getRemainingDays = (isoString) => {
+// Untuk paket harian yang dibeli >= 23.00 WIB, hitung hari mulai besok 00:00 WIB
+const getRemainingDays = (isoString, { isDaily = false } = {}) => {
   if (!isoString) return 0;
-  const diffMs = new Date(isoString).getTime() - Date.now();
+  const expiryMs = new Date(isoString).getTime();
+  const now = new Date();
+  const diffMs = expiryMs - now.getTime();
   if (Number.isNaN(diffMs) || diffMs <= 0) return 0;
+
+  if (isDaily) {
+    const wib = getWibDateParts(now);
+    if (wib && wib.hour >= GYM_CLOSING_HOUR) {
+      const tomorrowMidnightMs = getWibMidnightUtcMs(now, 1);
+      if (expiryMs > tomorrowMidnightMs) {
+        return Math.max(
+          1,
+          Math.round((expiryMs - tomorrowMidnightMs) / (24 * 60 * 60 * 1000)),
+        );
+      }
+    }
+  }
+
   return Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
 };
 
@@ -159,20 +320,29 @@ const resolvePaymentExpiryIso = (tx) => {
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
   }
   if (tx.created_at) {
-    const created = new Date(tx.created_at);
     const days = Math.max(1, Number(tx.duration_days) || 30);
-    const computed = new Date(
-      created.getFullYear(),
-      created.getMonth(),
-      created.getDate() + days,
-      0,
-      0,
-      0,
-      0,
-    );
-    if (!Number.isNaN(computed.getTime())) return computed.toISOString();
+    return new Date(getWibMidnightUtcMs(tx.created_at, days)).toISOString();
   }
   return null;
+};
+
+const parseFunctionError = async (invokeError) => {
+  let detailedMessage = invokeError?.message || "Gagal menghubungi server.";
+  try {
+    if (invokeError?.context) {
+      const rawText = await invokeError.context.text();
+      try {
+        const parsedErr = JSON.parse(rawText);
+        detailedMessage =
+          parsedErr?.error || parsedErr?.message || detailedMessage;
+      } catch {
+        if (rawText) detailedMessage = rawText;
+      }
+    }
+  } catch {
+    // Abaikan jika gagal membaca detail respons
+  }
+  return detailedMessage;
 };
 
 export default function Membership({
@@ -222,16 +392,53 @@ export default function Membership({
 
   const [paymentSuccessBanner, setPaymentSuccessBanner] = useState(null);
   const [paymentErrorBanner, setPaymentErrorBanner] = useState(null);
+  const pendingCashBannerOrderIdRef = useRef(null);
+  const syncSeqRef = useRef(0);
+  const refreshTimerRef = useRef(null);
+  const isVipRef = useRef(isVip);
 
   useEffect(() => {
-    if (userId) {
-      setAuthUserId(userId);
-    }
+    isVipRef.current = isVip;
+  }, [isVip]);
+
+  useEffect(() => {
+    setAuthUserId(userId || null);
   }, [userId]);
 
   useEffect(() => {
     setAccountSuspended(Boolean(isSuspended));
   }, [isSuspended]);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    pendingCashBannerOrderIdRef.current = null;
+    setMemberFullName("");
+    setMemberEmail("");
+    setMembershipInfo(null);
+    setIsReturningMember(false);
+    setHasPurchasedRenewal(false);
+    setSuspendedReasonText("");
+    setSelectedPlan(null);
+    setPaymentChannel("midtrans");
+    setActiveReceipt(null);
+    setPurchasePopup(null);
+    setPaymentSuccessBanner(null);
+    setPaymentErrorBanner(null);
+    setRefreshFeedback("");
+    setShowTermsModal(false);
+    try {
+      const cached = localStorage.getItem(historyStorageKey);
+      const parsed = cached ? JSON.parse(cached) : [];
+      setPaymentHistory(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setPaymentHistory([]);
+    }
+  }, [historyStorageKey, userId]);
 
   // Validasi real-time pembekuan akun sebelum memulai transaksi
   const verifyNotSuspendedBeforeTransaction = useCallback(
@@ -281,9 +488,10 @@ export default function Membership({
     [accountSuspended, isSuspended, suspendedReasonText, authUserId, userId],
   );
 
-  // Sinkronkan status VIP & riwayat transaksi dari profiles, gym_payments, dan user_home_states
+  // Sinkronkan status VIP & riwayat transaksi — profiles adalah satu-satunya sumber kebenaran VIP
   const syncMembershipState = useCallback(
     async (manualTrigger = false) => {
+      const seq = ++syncSeqRef.current;
       if (manualTrigger) {
         setIsRefreshingStatus(true);
         setRefreshFeedback("");
@@ -304,59 +512,105 @@ export default function Membership({
         localStorage.removeItem(membershipStorageKey);
       }
 
-      if (validLocal) {
-        setMembershipInfo(validLocal);
-        if (
-          validLocal.planId === "new_member" ||
-          validLocal.planId === "renewal" ||
-          getRemainingDays(validLocal.expiresAt) > 2
-        ) {
-          setIsReturningMember(true);
-        }
-        if (validLocal.planId === "renewal") {
-          setHasPurchasedRenewal(true);
-        }
-      }
-
       try {
         const {
           data: { user: sessionUser },
         } = await supabase.auth.getUser();
 
+        if (seq !== syncSeqRef.current) return;
+
         const sessionUid = sessionUser?.id || null;
         const sessionEmail = sessionUser?.email || "";
-        if (sessionUid && sessionUid !== authUserId) {
-          setAuthUserId(sessionUid);
+        if (sessionUid) {
+          setAuthUserId((prev) => (prev === sessionUid ? prev : sessionUid));
         }
         if (sessionEmail) {
           setMemberEmail(sessionEmail);
         }
 
-        const candidateUserIds = Array.from(
-          new Set([sessionUid, userId, authUserId].filter(Boolean)),
-        );
-        const primaryUid = sessionUid || userId || authUserId;
+        const primaryUid = sessionUid || userId || null;
 
-        if (primaryUid && candidateUserIds.length > 0) {
-          const [profileRes, paymentHistoryRes, homeStateRes] =
-            await Promise.all([
-              supabase
-                .from("profiles")
-                .select("*")
-                .eq("id", primaryUid)
-                .maybeSingle(),
-              supabase
-                .from("gym_payments")
-                .select("*")
-                .in("user_id", candidateUserIds)
-                .order("created_at", { ascending: false })
-                .limit(25),
-              supabase
-                .from("user_home_states")
-                .select("is_vip")
-                .eq("user_id", primaryUid)
-                .maybeSingle(),
-            ]);
+        if (primaryUid) {
+          let [profileRes, paymentHistoryRes] = await Promise.all([
+            supabase
+              .from("profiles")
+              .select("*")
+              .eq("id", primaryUid)
+              .maybeSingle(),
+            supabase
+              .from("gym_payments")
+              .select("*")
+              .eq("user_id", primaryUid)
+              .order("created_at", { ascending: false })
+              .limit(50),
+          ]);
+
+          if (seq !== syncSeqRef.current) return;
+
+          let allTxList =
+            !paymentHistoryRes?.error && Array.isArray(paymentHistoryRes?.data)
+              ? paymentHistoryRes.data
+              : [];
+
+          // Saat user klik "Segarkan Status", cek otomatis maksimal 3 transaksi Midtrans pending ke server
+          let verifiedFromRefresh = false;
+          let failedFromRefresh = false;
+          if (manualTrigger && allTxList.length > 0) {
+            const pendingMidtransList = allTxList
+              .filter(
+                (tx) =>
+                  String(tx.status || "").toLowerCase() === "pending" &&
+                  !isCashPayment(tx) &&
+                  tx.order_id,
+              )
+              .slice(0, 3);
+
+            if (pendingMidtransList.length > 0) {
+              for (const pendingTx of pendingMidtransList) {
+                try {
+                  const { data: verifyRes } = await supabase.functions.invoke(
+                    "verify-midtrans-payment",
+                    { body: { order_id: pendingTx.order_id } },
+                  );
+                  if (verifyRes?.verified) {
+                    verifiedFromRefresh = true;
+                  } else if (
+                    FAILED_STATUSES.includes(
+                      String(verifyRes?.status || "").toLowerCase(),
+                    )
+                  ) {
+                    failedFromRefresh = true;
+                  }
+                } catch {
+                  // Abaikan kegagalan per-item saat penyegaran manual
+                }
+              }
+
+              [profileRes, paymentHistoryRes] = await Promise.all([
+                supabase
+                  .from("profiles")
+                  .select("*")
+                  .eq("id", primaryUid)
+                  .maybeSingle(),
+                supabase
+                  .from("gym_payments")
+                  .select("*")
+                  .eq("user_id", primaryUid)
+                  .order("created_at", { ascending: false })
+                  .limit(50),
+              ]);
+
+              if (seq !== syncSeqRef.current) return;
+
+              allTxList =
+                !paymentHistoryRes?.error &&
+                Array.isArray(paymentHistoryRes?.data)
+                  ? paymentHistoryRes.data
+                  : allTxList;
+            }
+          }
+
+          if (seq !== syncSeqRef.current) return;
 
           const profile = profileRes?.data;
           if (profile?.full_name) {
@@ -369,6 +623,7 @@ export default function Membership({
               "Akun Anda sedang dibekukan oleh admin gym.";
             setAccountSuspended(true);
             setSuspendedReasonText(msg);
+            setSelectedPlan(null);
             window.dispatchEvent(
               new CustomEvent("gym_account_suspended", {
                 detail: {
@@ -383,12 +638,7 @@ export default function Membership({
             setSuspendedReasonText("");
           }
 
-          let allTxList = [];
-          if (
-            !paymentHistoryRes?.error &&
-            Array.isArray(paymentHistoryRes?.data)
-          ) {
-            allTxList = paymentHistoryRes.data;
+          if (!paymentHistoryRes?.error && Array.isArray(allTxList)) {
             setPaymentHistory(allTxList);
             try {
               localStorage.setItem(
@@ -398,31 +648,67 @@ export default function Membership({
             } catch {
               // Abaikan jika storage penuh
             }
-          } else {
-            try {
-              const cached = localStorage.getItem(historyStorageKey);
-              allTxList = cached ? JSON.parse(cached) : [];
-              if (Array.isArray(allTxList) && allTxList.length > 0) {
-                setPaymentHistory(allTxList);
+
+            // Perbarui/tutup otomatis banner pesanan Cash jika admin sudah memprosesnya
+            const trackedOrderId = pendingCashBannerOrderIdRef.current;
+            if (trackedOrderId && allTxList.length > 0) {
+              const trackedTx = allTxList.find(
+                (t) => t.order_id === trackedOrderId,
+              );
+              if (trackedTx) {
+                const trackedStatus = String(trackedTx.status || "")
+                  .toLowerCase()
+                  .trim();
+                if (PAID_STATUSES.includes(trackedStatus)) {
+                  pendingCashBannerOrderIdRef.current = null;
+                  setPaymentSuccessBanner(
+                    `Pembayaran tunai (${trackedOrderId}) telah diverifikasi kasir! Akun aktif sebagai Member VIP${
+                      trackedTx.vip_until
+                        ? ` hingga ${formatExpiryIndo(trackedTx.vip_until)}`
+                        : ""
+                    }.`,
+                  );
+                } else if (FAILED_STATUSES.includes(trackedStatus)) {
+                  pendingCashBannerOrderIdRef.current = null;
+                  setPaymentSuccessBanner(null);
+                  setPaymentErrorBanner(
+                    `Pesanan tunai (${trackedOrderId}) telah dibatalkan oleh kasir/admin.`,
+                  );
+                }
               }
-            } catch {
-              allTxList = [];
             }
           }
 
           if (manualTrigger) {
-            const hasPending = allTxList.some(
-              (t) => String(t.status || "").toLowerCase() === "pending",
+            const hasPendingCash = allTxList.some(
+              (t) =>
+                String(t.status || "").toLowerCase() === "pending" &&
+                isCashPayment(t),
             );
             setRefreshFeedback(
-              hasPending
-                ? "Status diperbarui · Masih menunggu persetujuan kasir/admin"
-                : "Status keanggotaan & struk sudah terbaru",
+              verifiedFromRefresh
+                ? "Pembayaran online terverifikasi! Masa aktif VIP diperbarui."
+                : failedFromRefresh
+                  ? "Status diperbarui · Ada transaksi online yang dibatalkan/kedaluwarsa"
+                  : hasPendingCash
+                    ? "Status diperbarui · Masih menunggu persetujuan kasir/admin"
+                    : "Status keanggotaan & struk sudah terbaru",
             );
-            setTimeout(() => setRefreshFeedback(""), 4000);
+            if (verifiedFromRefresh) {
+              window.dispatchEvent(
+                new CustomEvent("gym_membership_updated", {
+                  detail: { source: "membership" },
+                }),
+              );
+            }
+            if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+            refreshTimerRef.current = setTimeout(
+              () => setRefreshFeedback(""),
+              4500,
+            );
           }
 
-          if (profileRes?.error && paymentHistoryRes?.error) {
+          if (profileRes?.error || !profile) {
             return;
           }
 
@@ -435,121 +721,89 @@ export default function Membership({
           );
 
           const latestAnyTx = paidList[0] || null;
+          const latestMonthlyIndex = paidList.findIndex((tx) =>
+            isMonthlyPlanName(tx.plan_name, tx.duration_days),
+          );
           const latestMonthlyTx =
-            paidList.find((tx) => {
-              const nameLower = String(tx.plan_name || "").toLowerCase();
-              return (
-                nameLower.includes("member baru") ||
-                nameLower.includes("member lama") ||
-                Number(tx.duration_days) >= 28
-              );
-            }) || null;
+            latestMonthlyIndex >= 0 ? paidList[latestMonthlyIndex] : null;
+          const hasDailyAfterLatestMonthly =
+            latestMonthlyIndex > 0 &&
+            paidList
+              .slice(0, latestMonthlyIndex)
+              .some((tx) => isDailyPlanName(tx.plan_name));
 
-          // Deteksi apakah user sudah pernah melunasi paket Member Lama
-          const boughtRenewalBefore = paidList.some((tx) => {
-            const lower = String(tx.plan_name || "").toLowerCase();
-            const orderLower = String(tx.order_id || "").toLowerCase();
-            return (
-              lower.includes("member lama") || orderLower.includes("renewal")
-            );
-          });
-
-          const isRenewalMember =
-            boughtRenewalBefore || validLocal?.planId === "renewal";
-          setHasPurchasedRenewal(isRenewalMember);
-
-          const latestTxExpiry = resolvePaymentExpiryIso(latestAnyTx);
-          const isLatestTxActive =
-            Boolean(latestTxExpiry) && new Date(latestTxExpiry) > new Date();
-
-          const validUntil =
-            profile?.vip_until ||
-            (isLatestTxActive ? latestTxExpiry : null) ||
-            validLocal?.expiresAt ||
-            null;
-
+          // Sumber kebenaran tunggal masa aktif: tabel profiles
           const isProfileActive =
-            Boolean(profile?.is_vip) &&
-            (!profile?.vip_until || new Date(profile.vip_until) > new Date());
-          const isHomeVipActive =
-            Boolean(homeStateRes?.data?.is_vip) &&
-            (!profile?.vip_until || new Date(profile.vip_until) > new Date());
+            Boolean(profile.is_vip) &&
+            (!profile.vip_until || new Date(profile.vip_until) > new Date());
+          const validUntil = isProfileActive ? profile.vip_until || null : null;
 
-          const isStillActive =
-            isProfileActive || isLatestTxActive || isHomeVipActive;
-
-          const resolvedPlanId = latestAnyTx?.plan_name
-            ? resolvePlanIdFromName(latestAnyTx.plan_name)
-            : validLocal?.planId ||
-              (validUntil && getRemainingDays(validUntil) > 2
-                ? "new_member"
-                : "daily");
-
-          const resolvedPlanName =
-            latestAnyTx?.plan_name ||
-            validLocal?.planName ||
-            (resolvedPlanId === "daily" ? "Member Harian" : "Member Baru");
-
-          const hasMonthlyFromLocalOrVip =
-            isStillActive &&
-            (resolvedPlanId === "new_member" ||
-              resolvedPlanId === "renewal" ||
-              (validUntil ? getRemainingDays(validUntil) > 2 : false));
-
-          const hasMonthlyRecord =
-            Boolean(profile?.is_registered_member) ||
-            Boolean(latestMonthlyTx) ||
-            hasMonthlyFromLocalOrVip;
-
-          const referenceExpiry =
-            resolvePaymentExpiryIso(latestMonthlyTx) ||
-            (hasMonthlyRecord ? validUntil : null);
-
-          let eligibleForRenewal = false;
-          if (hasMonthlyRecord) {
-            if (!referenceExpiry) {
-              eligibleForRenewal = true;
+          // Evaluasi kelayakan Member Lama (Harian TIDAK pernah dihitung sebagai Member Baru/Lama)
+          let referenceExpiry = null;
+          if (latestMonthlyTx) {
+            const monthlyTxExpiry = resolvePaymentExpiryIso(latestMonthlyTx);
+            if (!hasDailyAfterLatestMonthly && validUntil) {
+              const txMs = monthlyTxExpiry
+                ? new Date(monthlyTxExpiry).getTime()
+                : 0;
+              const profMs = new Date(validUntil).getTime();
+              referenceExpiry = profMs > txMs ? validUntil : monthlyTxExpiry;
             } else {
-              const expiryTime = new Date(referenceExpiry).getTime();
-              eligibleForRenewal = Date.now() <= expiryTime + GRACE_PERIOD_MS;
+              referenceExpiry = monthlyTxExpiry;
             }
+          } else if (profile?.is_registered_member) {
+            referenceExpiry = profile.vip_until || null;
           }
 
-          setIsReturningMember(eligibleForRenewal);
+          const legacyManualMonthly =
+            paidList.length === 0 &&
+            isProfileActive &&
+            validUntil &&
+            getRemainingDays(validUntil) > 2;
 
-          if (isStillActive) {
-            if (!isProfileActive) {
-              await supabase
-                .from("profiles")
-                .update({
-                  is_vip: true,
-                  ...(validUntil ? { vip_until: validUntil } : {}),
-                })
-                .eq("id", primaryUid);
-            }
+          let eligibleForRenewal = false;
+          if (latestMonthlyTx || profile?.is_registered_member) {
+            eligibleForRenewal = referenceExpiry
+              ? Date.now() <=
+                new Date(referenceExpiry).getTime() + GRACE_PERIOD_MS
+              : true;
+          } else if (legacyManualMonthly) {
+            eligibleForRenewal = true;
+          }
+
+          const latestMonthlyPlanId = latestMonthlyTx
+            ? resolvePlanIdFromName(latestMonthlyTx.plan_name)
+            : null;
+          const hasActiveCycleRenewal =
+            eligibleForRenewal && latestMonthlyPlanId === "renewal";
+
+          setIsReturningMember(eligibleForRenewal);
+          setHasPurchasedRenewal(hasActiveCycleRenewal);
+
+          if (isProfileActive) {
+            const resolvedPlanId = latestAnyTx?.plan_name
+              ? resolvePlanIdFromName(latestAnyTx.plan_name)
+              : validLocal?.planId ||
+                (eligibleForRenewal ? "new_member" : "daily");
 
             const isDailyOnlyActive =
-              resolvedPlanId === "daily" &&
-              !isRenewalMember &&
-              !eligibleForRenewal;
+              !eligibleForRenewal &&
+              (resolvedPlanId === "daily" || !latestMonthlyTx);
 
-            const effectivePlanId = isRenewalMember
-              ? "renewal"
+            const effectivePlanId = eligibleForRenewal
+              ? hasActiveCycleRenewal
+                ? "renewal"
+                : "new_member"
               : isDailyOnlyActive
                 ? "daily"
-                : eligibleForRenewal
-                  ? "new_member"
-                  : resolvedPlanId;
+                : resolvedPlanId;
 
-            const effectivePlanName = isRenewalMember
-              ? "Member Lama"
-              : isDailyOnlyActive
-                ? "Member Harian"
-                : eligibleForRenewal
-                  ? "Member Baru"
-                  : resolvedPlanId === "daily"
-                    ? "Member Harian"
-                    : resolvedPlanName;
+            const effectivePlanName =
+              effectivePlanId === "renewal"
+                ? "Member Lama"
+                : effectivePlanId === "daily"
+                  ? "Member Harian"
+                  : "Member Baru";
 
             const syncedData = {
               planId: effectivePlanId,
@@ -563,124 +817,121 @@ export default function Membership({
               JSON.stringify(syncedData),
             );
             localStorage.setItem(vipStorageKey, "true");
-            if (!isVip && typeof setIsVip === "function") setIsVip(true);
+            if (!isVipRef.current && typeof setIsVip === "function") {
+              setIsVip(true);
+            }
             return;
           } else {
             localStorage.removeItem(membershipStorageKey);
             localStorage.setItem(vipStorageKey, "false");
             setMembershipInfo(null);
-            if (isVip && typeof setIsVip === "function") setIsVip(false);
+            if (isVipRef.current && typeof setIsVip === "function") {
+              setIsVip(false);
+            }
             return;
           }
         }
       } catch (err) {
         console.error("Info sinkronisasi membership:", err);
       } finally {
-        if (manualTrigger) {
+        if (manualTrigger && seq === syncSeqRef.current) {
           setIsRefreshingStatus(false);
         }
       }
     },
-    [
-      userId,
-      authUserId,
-      membershipStorageKey,
-      vipStorageKey,
-      historyStorageKey,
-      isVip,
-      setIsVip,
-    ],
+    [userId, membershipStorageKey, vipStorageKey, historyStorageKey, setIsVip],
   );
 
   useEffect(() => {
     syncMembershipState(false);
 
+    const handleMembershipUpdated = (event) => {
+      if (event?.detail?.source === "membership") return;
+      syncMembershipState(false);
+    };
+    window.addEventListener("gym_membership_updated", handleMembershipUpdated);
+
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user?.id) {
-        setAuthUserId(session.user.id);
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT") {
+        syncSeqRef.current += 1;
+        setAuthUserId(null);
+        setMemberFullName("");
+        setMemberEmail("");
+        setMembershipInfo(null);
+        setIsReturningMember(false);
+        setHasPurchasedRenewal(false);
+        setPaymentHistory([]);
+        setSelectedPlan(null);
+        setActiveReceipt(null);
+        setPurchasePopup(null);
+        setPaymentSuccessBanner(null);
+        setPaymentErrorBanner(null);
+        pendingCashBannerOrderIdRef.current = null;
+        return;
+      }
+      if (event !== "TOKEN_REFRESHED" && session?.user?.id) {
+        setAuthUserId((prev) =>
+          prev === session.user.id ? prev : session.user.id,
+        );
         syncMembershipState(false);
       }
     });
 
     return () => {
+      window.removeEventListener(
+        "gym_membership_updated",
+        handleMembershipUpdated,
+      );
       subscription?.unsubscribe();
     };
   }, [syncMembershipState]);
 
+  // Hanya member bulanan dalam masa aktif atau masa tenggang 30 hari yang dianggap terdaftar
+  const isRegisteredMonthlyMember = isReturningMember;
+
+  const hasActiveDailyPlan = useMemo(
+    () =>
+      Boolean(isVip) &&
+      !isRegisteredMonthlyMember &&
+      membershipInfo?.planId === "daily",
+    [isVip, isRegisteredMonthlyMember, membershipInfo],
+  );
+
+  const hasActiveMonthlyPlan = useMemo(
+    () => Boolean(isVip) && isRegisteredMonthlyMember,
+    [isVip, isRegisteredMonthlyMember],
+  );
+
   const remainingDays = useMemo(
     () =>
       isVip && membershipInfo?.expiresAt
-        ? getRemainingDays(membershipInfo.expiresAt)
+        ? getRemainingDays(membershipInfo.expiresAt, {
+            isDaily: hasActiveDailyPlan,
+          })
         : 0,
-    [isVip, membershipInfo],
+    [isVip, membershipInfo, hasActiveDailyPlan],
   );
-
-  // Satu sumber kebenaran apakah akun ini sudah terdaftar sebagai Member Bulanan (Member Baru / Member Lama)
-  const isRegisteredMonthlyMember = useMemo(() => {
-    if (isReturningMember || hasPurchasedRenewal) return true;
-    if (
-      isVip &&
-      (membershipInfo?.planId === "new_member" ||
-        membershipInfo?.planId === "renewal" ||
-        remainingDays > 2)
-    ) {
-      return true;
-    }
-    return false;
-  }, [
-    isReturningMember,
-    hasPurchasedRenewal,
-    isVip,
-    membershipInfo,
-    remainingDays,
-  ]);
-
-  // Cek apakah user sedang aktif di paket Harian dan belum membeli paket bulanan
-  const hasActiveDailyPlan = useMemo(() => {
-    if (!isVip || isRegisteredMonthlyMember) return false;
-    if (membershipInfo?.planId === "daily") return true;
-    return remainingDays > 0 && remainingDays <= 2;
-  }, [isVip, isRegisteredMonthlyMember, membershipInfo, remainingDays]);
-
-  // Cek apakah user memiliki paket bulanan (Member Baru / Member Lama) yang masih aktif
-  const hasActiveMonthlyPlan = useMemo(() => {
-    if (!isVip) return false;
-    if (
-      membershipInfo?.planId === "new_member" ||
-      membershipInfo?.planId === "renewal"
-    ) {
-      return true;
-    }
-    return isRegisteredMonthlyMember && remainingDays > 0;
-  }, [isVip, membershipInfo, isRegisteredMonthlyMember, remainingDays]);
 
   const accountStatusLabel = useMemo(() => {
     if (accountSuspended) return "AKUN DIBEKUKAN";
     if (hasActiveDailyPlan) return "MEMBER HARIAN";
-    if (hasPurchasedRenewal || membershipInfo?.planId === "renewal") {
-      return "MEMBER LAMA";
+    if (isRegisteredMonthlyMember) {
+      return hasPurchasedRenewal ? "MEMBER LAMA" : "MEMBER BARU";
     }
-    if (isRegisteredMonthlyMember || hasActiveMonthlyPlan) return "MEMBER BARU";
     return "BELUM TERDAFTAR";
   }, [
     accountSuspended,
     hasActiveDailyPlan,
-    hasPurchasedRenewal,
-    membershipInfo,
     isRegisteredMonthlyMember,
-    hasActiveMonthlyPlan,
+    hasPurchasedRenewal,
   ]);
 
   const activeDisplayPlanName = useMemo(() => {
     if (!membershipInfo) return "";
-    if (hasActiveDailyPlan || membershipInfo.planId === "daily") {
-      return "Member Harian";
-    }
-    if (hasPurchasedRenewal || membershipInfo.planId === "renewal") {
-      return "Member Lama";
-    }
+    if (hasActiveDailyPlan) return "Member Harian";
+    if (hasPurchasedRenewal) return "Member Lama";
     return membershipInfo.planName;
   }, [membershipInfo, hasActiveDailyPlan, hasPurchasedRenewal]);
 
@@ -750,17 +1001,11 @@ export default function Membership({
         format: [pageW, pageH],
       });
 
-      // Latar putih bersih
       doc.setFillColor(255, 255, 255);
       doc.rect(0, 0, pageW, pageH, "F");
 
-      const isPaid = PAID_STATUSES.includes(
-        String(receipt.status || "")
-          .toLowerCase()
-          .trim(),
-      );
+      const statusMeta = getStatusMeta(receipt);
 
-      // Siapkan baris rincian & hitung posisi terlebih dulu
       const detailRows = [
         {
           label: "No. Invoice",
@@ -792,18 +1037,16 @@ export default function Membership({
         },
         {
           label: "Metode Bayar",
-          value: String(
-            receipt.payment_method || receipt.payment_type || "Midtrans",
-          ),
+          value: formatPaymentMethodLabel(receipt),
           font: "helvetica",
           size: 8.5,
           color: [41, 37, 36],
         },
       ];
 
-      if (receipt.vip_until) {
+      if (receipt.vip_until && statusMeta.expiryLabel) {
         detailRows.push({
-          label: "Berlaku Hingga",
+          label: statusMeta.expiryLabel,
           value: formatExpiryIndo(receipt.vip_until),
           font: "helvetica",
           size: 8.5,
@@ -823,12 +1066,10 @@ export default function Membership({
 
       const bottomDividerY = cursorY + 2;
 
-      // Gambar cap/stempel logo transparan terlebih dulu agar teks tetap tajam di atasnya
       if (watermarkLogo) {
         doc.addImage(watermarkLogo, "PNG", 57, bottomDividerY - 19, 39, 39);
       }
 
-      // Header logo + judul
       if (headerLogo) {
         doc.addImage(headerLogo, "PNG", padX, 8.5, 14, 14);
       } else {
@@ -853,46 +1094,63 @@ export default function Membership({
       doc.setFontSize(6.8);
       doc.text("STRUK PEMBAYARAN RESMI", padX + 17, 20);
 
-      // Garis putus-putus atas
       doc.setDrawColor(214, 211, 209);
       doc.setLineWidth(0.35);
       doc.setLineDashPattern([1.5, 1.5], 0);
       doc.line(padX, 27, rightX, 27);
       doc.setLineDashPattern([], 0);
 
-      // Badge status pembayaran
       const badgeY = 33;
       const badgeH = 10;
-      if (isPaid) {
+      if (statusMeta.kind === "paid") {
         doc.setFillColor(236, 253, 245);
         doc.setDrawColor(110, 231, 183);
         doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
         doc.setTextColor(14, 77, 53);
         doc.setFont("helvetica", "bold");
         doc.setFontSize(7.4);
-        const badgeText = "PEMBAYARAN LUNAS (TERVERIFIKASI)";
-        const tw = doc.getTextWidth(badgeText);
-        doc.text(badgeText, pageW / 2 + 2, badgeY + 6, { align: "center" });
+        const tw = doc.getTextWidth(statusMeta.receiptText);
+        doc.text(statusMeta.receiptText, pageW / 2 + 2, badgeY + 6, {
+          align: "center",
+        });
 
-        // Ikon centang vektor (aman tanpa bug simbol Unicode)
         const cx = pageW / 2 + 2 - tw / 2 - 3.6;
         doc.setDrawColor(14, 77, 53);
         doc.setLineWidth(0.5);
         doc.line(cx - 1.1, badgeY + 5.1, cx - 0.2, badgeY + 6.0);
         doc.line(cx - 0.2, badgeY + 6.0, cx + 1.3, badgeY + 4.1);
-      } else {
+      } else if (statusMeta.kind === "failed") {
+        doc.setFillColor(254, 242, 242);
+        doc.setDrawColor(252, 165, 165);
+        doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
+        doc.setTextColor(153, 27, 27);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7.4);
+        doc.text(statusMeta.receiptText, pageW / 2, badgeY + 6, {
+          align: "center",
+        });
+      } else if (statusMeta.kind === "pending_cash") {
         doc.setFillColor(255, 251, 235);
         doc.setDrawColor(253, 230, 138);
         doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
         doc.setTextColor(120, 53, 15);
         doc.setFont("helvetica", "bold");
         doc.setFontSize(7.2);
-        doc.text("MENUNGGU PEMBAYARAN TUNAI DI KASIR", pageW / 2, badgeY + 6, {
+        doc.text(statusMeta.receiptText, pageW / 2, badgeY + 6, {
+          align: "center",
+        });
+      } else {
+        doc.setFillColor(240, 249, 255);
+        doc.setDrawColor(186, 230, 253);
+        doc.roundedRect(padX, badgeY, contentW, badgeH, 3, 3, "FD");
+        doc.setTextColor(7, 89, 133);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7.2);
+        doc.text(statusMeta.receiptText, pageW / 2, badgeY + 6, {
           align: "center",
         });
       }
 
-      // Render baris rincian
       measuredRows.forEach((row) => {
         doc.setFont("helvetica", "normal");
         doc.setFontSize(8.5);
@@ -905,14 +1163,12 @@ export default function Membership({
         doc.text(row.lines, rightX, row.y, { align: "right" });
       });
 
-      // Garis putus-putus bawah
       doc.setDrawColor(214, 211, 209);
       doc.setLineWidth(0.35);
       doc.setLineDashPattern([1.5, 1.5], 0);
       doc.line(padX, bottomDividerY, rightX, bottomDividerY);
       doc.setLineDashPattern([], 0);
 
-      // Total bayar
       const totalY = bottomDividerY + 12.5;
       doc.setFont("helvetica", "bold");
       doc.setFontSize(8.8);
@@ -928,7 +1184,6 @@ export default function Membership({
       doc.setTextColor(28, 25, 23);
       doc.text(formattedTotal, rightX, totalY, { align: "right" });
 
-      // Catatan kaki
       doc.setFont("helvetica", "normal");
       doc.setFontSize(7);
       doc.setTextColor(168, 162, 158);
@@ -957,6 +1212,22 @@ export default function Membership({
   const handleOpenCheckout = async (plan) => {
     const canProceed = await verifyNotSuspendedBeforeTransaction();
     if (!canProceed) return;
+
+    if (plan.id === "daily" && membershipInfo?.expiresAt) {
+      const effectiveDays = getEffectiveDurationDays(
+        plan,
+        membershipInfo.expiresAt,
+      );
+      if (
+        getWibDaysAhead(membershipInfo.expiresAt) + effectiveDays >
+        MAX_DAILY_STACK_DAYS
+      ) {
+        setPaymentErrorBanner(
+          `Paket Harian maksimal dapat ditumpuk hingga ${MAX_DAILY_STACK_DAYS} hari ke depan. Untuk latihan rutin lebih lama, silakan daftar Paket Member Baru.`,
+        );
+        return;
+      }
+    }
 
     const randomCode = `GYM-${plan.id.toUpperCase()}-${Date.now().toString().slice(-6)}`;
     setInvoiceCode(randomCode);
@@ -989,19 +1260,141 @@ export default function Membership({
         return;
       }
 
+      // Ambil status profil, transaksi pending & lunas terbaru dari database (anti-abuse)
+      const [freshProfileRes, pendingRes, freshPaidRes] = await Promise.all([
+        supabase
+          .from("profiles")
+          .select("is_vip, vip_until, is_registered_member")
+          .eq("id", activeUid)
+          .maybeSingle(),
+        supabase
+          .from("gym_payments")
+          .select("order_id, plan_name, payment_type, payment_method, status")
+          .eq("user_id", activeUid)
+          .eq("status", "pending"),
+        supabase
+          .from("gym_payments")
+          .select("plan_name, duration_days, vip_until, created_at, status")
+          .eq("user_id", activeUid)
+          .in("status", PAID_STATUSES)
+          .order("created_at", { ascending: false })
+          .limit(50),
+      ]);
+
+      if (freshProfileRes.error || pendingRes.error || freshPaidRes.error) {
+        throw new Error(
+          "Gagal memverifikasi status keanggotaan terbaru. Silakan coba lagi.",
+        );
+      }
+
+      const freshProfile = freshProfileRes?.data;
+      const isFreshActive =
+        Boolean(freshProfile?.is_vip) &&
+        Boolean(freshProfile?.vip_until) &&
+        new Date(freshProfile.vip_until).getTime() > Date.now();
+      const freshExpiryIso = isFreshActive ? freshProfile.vip_until : null;
+
+      const freshPaidList = Array.isArray(freshPaidRes?.data)
+        ? freshPaidRes.data
+        : [];
+      const latestMonthlyIndex = freshPaidList.findIndex((tx) =>
+        isMonthlyPlanName(tx.plan_name, tx.duration_days),
+      );
+      const latestMonthlyTx =
+        latestMonthlyIndex >= 0 ? freshPaidList[latestMonthlyIndex] : null;
+      const hasDailyAfterLatestMonthly =
+        latestMonthlyIndex > 0 &&
+        freshPaidList
+          .slice(0, latestMonthlyIndex)
+          .some((tx) => isDailyPlanName(tx.plan_name));
+
+      let freshRefExpiry = null;
+      if (latestMonthlyTx) {
+        const monthlyTxExpiry = resolvePaymentExpiryIso(latestMonthlyTx);
+        if (!hasDailyAfterLatestMonthly && freshExpiryIso) {
+          const txMs = monthlyTxExpiry
+            ? new Date(monthlyTxExpiry).getTime()
+            : 0;
+          const profMs = new Date(freshExpiryIso).getTime();
+          freshRefExpiry = profMs > txMs ? freshExpiryIso : monthlyTxExpiry;
+        } else {
+          freshRefExpiry = monthlyTxExpiry;
+        }
+      } else if (freshProfile?.is_registered_member) {
+        freshRefExpiry = freshProfile.vip_until || null;
+      }
+
+      const freshLegacyMonthly =
+        freshPaidList.length === 0 &&
+        isFreshActive &&
+        getRemainingDays(freshExpiryIso) > 2;
+
+      let freshEligibleForRenewal = false;
+      if (latestMonthlyTx || freshProfile?.is_registered_member) {
+        freshEligibleForRenewal = freshRefExpiry
+          ? Date.now() <= new Date(freshRefExpiry).getTime() + GRACE_PERIOD_MS
+          : true;
+      } else if (freshLegacyMonthly) {
+        freshEligibleForRenewal = true;
+      }
+
+      if (selectedPlan.id === "renewal" && !freshEligibleForRenewal) {
+        throw new Error(
+          "Akun belum memenuhi syarat perpanjangan Member Lama. Silakan pilih Paket Member Baru.",
+        );
+      }
+      if (selectedPlan.id === "new_member" && freshEligibleForRenewal) {
+        throw new Error(
+          "Akun Anda sudah terdaftar sebagai member. Silakan pilih Paket Member Lama.",
+        );
+      }
+      if (selectedPlan.id === "daily" && freshEligibleForRenewal) {
+        throw new Error(
+          "Paket Harian tidak tersedia untuk member bulanan terdaftar. Silakan pilih Paket Member Lama.",
+        );
+      }
+
+      const hasPendingCashSamePlan = (pendingRes?.data || []).some(
+        (tx) =>
+          String(tx.plan_name || "")
+            .trim()
+            .toLowerCase() === selectedPlan.name.trim().toLowerCase() &&
+          isCashPayment(tx),
+      );
+      if (hasPendingCashSamePlan) {
+        throw new Error(
+          `Anda masih memiliki pesanan tunai (Cash) Paket ${selectedPlan.name} yang menunggu verifikasi kasir. Selesaikan pembayaran di kasir terlebih dahulu.`,
+        );
+      }
+
       const now = new Date();
-      const effectiveDays = getEffectiveDurationDays(selectedPlan);
+      const effectiveDays = getEffectiveDurationDays(
+        selectedPlan,
+        freshExpiryIso,
+      );
+
+      if (
+        selectedPlan.id === "daily" &&
+        freshExpiryIso &&
+        getWibDaysAhead(freshExpiryIso) + effectiveDays > MAX_DAILY_STACK_DAYS
+      ) {
+        throw new Error(
+          `Paket Harian maksimal dapat ditumpuk hingga ${MAX_DAILY_STACK_DAYS} hari ke depan. Silakan daftar Paket Member Baru.`,
+        );
+      }
+
       const estimatedExpiryIso = getMidnightExpiryIso(
         effectiveDays,
-        membershipInfo?.expiresAt,
+        freshExpiryIso,
       );
       const resolvedMemberName =
         memberFullName ||
         user?.user_metadata?.full_name ||
         user?.email ||
         "Member Gym";
+      const resolvedMemberEmail = user?.email || memberEmail || null;
 
-      const orderId = `${invoiceCode}-CASH`;
+      const orderId = `${invoiceCode}-${Date.now().toString().slice(-4)}-CASH`;
 
       const { data: insertedRow, error: payLogError } = await supabase
         .from("gym_payments")
@@ -1009,6 +1402,7 @@ export default function Membership({
           user_id: activeUid,
           order_id: orderId,
           member_name: resolvedMemberName,
+          member_email: resolvedMemberEmail,
           plan_name: selectedPlan.name,
           duration_days: effectiveDays,
           amount: selectedPlan.price,
@@ -1029,6 +1423,7 @@ export default function Membership({
       const receiptData = insertedRow || {
         order_id: orderId,
         member_name: resolvedMemberName,
+        member_email: resolvedMemberEmail,
         plan_name: selectedPlan.name,
         duration_days: effectiveDays,
         amount: selectedPlan.price,
@@ -1069,6 +1464,7 @@ export default function Membership({
         receipt: receiptData,
       });
 
+      pendingCashBannerOrderIdRef.current = orderId;
       setPaymentSuccessBanner(
         `Pesanan tunai (${orderId}) berhasil dibuat! Tunjukkan struk ke kasir gym untuk konfirmasi aktivasi VIP.`,
       );
@@ -1082,6 +1478,113 @@ export default function Membership({
       setIsProcessing(false);
     }
   };
+
+  // ==================== VERIFIKASI TRANSAKSI MIDTRANS KE SERVER ====================
+  const applyVerifiedPurchase = useCallback(
+    async ({
+      planToActivate,
+      currentInvoice,
+      verifiedPayment,
+      verifiedProfile,
+    }) => {
+      const now = new Date();
+      const verifiedExpiryIso =
+        verifiedProfile?.vip_until || verifiedPayment?.vip_until || null;
+      const becomesRegisteredMember =
+        planToActivate.id === "new_member" ||
+        planToActivate.id === "renewal" ||
+        isRegisteredMonthlyMember;
+      const isNowRenewal =
+        planToActivate.id === "renewal" ||
+        (planToActivate.id !== "new_member" && hasPurchasedRenewal);
+
+      if (verifiedPayment) {
+        setPaymentHistory((prev) => {
+          const updated = [
+            verifiedPayment,
+            ...prev.filter(
+              (item) => item.order_id !== verifiedPayment.order_id,
+            ),
+          ];
+          try {
+            localStorage.setItem(historyStorageKey, JSON.stringify(updated));
+          } catch {
+            // Abaikan
+          }
+          return updated;
+        });
+      }
+
+      const newMembershipData = {
+        planId: isNowRenewal ? "renewal" : planToActivate.id,
+        planName: isNowRenewal
+          ? "Member Lama"
+          : planToActivate.id === "daily"
+            ? "Member Harian"
+            : planToActivate.name,
+        amountPaid: verifiedPayment?.amount || planToActivate.price,
+        paymentMethod: verifiedPayment
+          ? formatPaymentMethodLabel(verifiedPayment)
+          : "Midtrans Online",
+        invoiceCode: verifiedPayment?.order_id || currentInvoice,
+        activatedAt: now.toISOString(),
+        expiresAt: verifiedExpiryIso,
+        isRegisteredMember: becomesRegisteredMember,
+        isVipActive: true,
+      };
+
+      localStorage.setItem(
+        membershipStorageKey,
+        JSON.stringify(newMembershipData),
+      );
+      localStorage.setItem(vipStorageKey, "true");
+      setMembershipInfo(newMembershipData);
+      if (becomesRegisteredMember) setIsReturningMember(true);
+      if (isNowRenewal) setHasPurchasedRenewal(true);
+
+      if (typeof setIsVip === "function") {
+        setIsVip(true);
+      }
+      if (typeof onActivated === "function") {
+        onActivated();
+      }
+      window.dispatchEvent(
+        new CustomEvent("gym_membership_updated", {
+          detail: { source: "membership" },
+        }),
+      );
+
+      const finalOrderId = verifiedPayment?.order_id || currentInvoice;
+
+      setPurchasePopup({
+        type: "online",
+        title: "Pembelian Paket Berhasil!",
+        subtitle:
+          "Selamat! Pembayaranmu telah terverifikasi lunas dan masa aktif Member VIP otomatis diperbarui.",
+        planName: verifiedPayment?.plan_name || planToActivate.name,
+        amount: verifiedPayment?.amount || planToActivate.price,
+        orderId: finalOrderId,
+        validUntil: verifiedExpiryIso,
+        receipt: verifiedPayment,
+      });
+
+      pendingCashBannerOrderIdRef.current = null;
+      setPaymentSuccessBanner(
+        `Pembayaran ${planToActivate.name} (${finalOrderId}) terverifikasi! Akun aktif sebagai Member VIP hingga ${formatExpiryIndo(verifiedExpiryIso)}.`,
+      );
+      await syncMembershipState(false);
+    },
+    [
+      isRegisteredMonthlyMember,
+      hasPurchasedRenewal,
+      historyStorageKey,
+      membershipStorageKey,
+      vipStorageKey,
+      setIsVip,
+      onActivated,
+      syncMembershipState,
+    ],
+  );
 
   // ==================== PROSES PEMBAYARAN ONLINE VIA MIDTRANS SNAP ====================
   const handleMidtransPayment = async () => {
@@ -1119,29 +1622,15 @@ export default function Membership({
         await supabase.functions.invoke("create-midtrans-token", {
           body: {
             order_id: orderId,
-            gross_amount: selectedPlan.price,
+            plan_id: selectedPlan.id,
             plan_name: selectedPlan.name,
+            gross_amount: selectedPlan.price,
             customer_email: user?.email || "member@gymplatform.id",
           },
         });
 
       if (invokeError) {
-        let detailedMessage = invokeError.message;
-        try {
-          if (invokeError.context) {
-            const rawText = await invokeError.context.text();
-            try {
-              const parsedErr = JSON.parse(rawText);
-              detailedMessage =
-                parsedErr?.error || parsedErr?.message || detailedMessage;
-            } catch {
-              if (rawText) detailedMessage = rawText;
-            }
-          }
-        } catch {
-          // Abaikan jika gagal membaca detail respons
-        }
-        throw new Error(detailedMessage);
+        throw new Error(await parseFunctionError(invokeError));
       }
 
       if (!tokenData?.token) {
@@ -1150,168 +1639,119 @@ export default function Membership({
         );
       }
 
+      const finalOrderId = tokenData.order_id || orderId;
       const planToActivate = selectedPlan;
-      const effectiveDays = getEffectiveDurationDays(planToActivate);
       const currentInvoice = invoiceCode;
+
+      // Tambahkan transaksi pending ke riwayat lokal sementara agar langsung terlihat
+      if (tokenData.payment) {
+        setPaymentHistory((prev) => {
+          const updated = [
+            tokenData.payment,
+            ...prev.filter((item) => item.order_id !== finalOrderId),
+          ];
+          try {
+            localStorage.setItem(historyStorageKey, JSON.stringify(updated));
+          } catch {
+            // Abaikan
+          }
+          return updated;
+        });
+      }
+
       setSelectedPlan(null);
+
+      let handledCallback = false;
 
       window.snap.pay(tokenData.token, {
         onSuccess: async (result) => {
-          const now = new Date();
-          const expiredDateIso = getMidnightExpiryIso(
-            effectiveDays,
-            membershipInfo?.expiresAt,
-          );
-          const becomesRegisteredMember =
-            planToActivate.id === "new_member" ||
-            planToActivate.id === "renewal" ||
-            isRegisteredMonthlyMember;
+          handledCallback = true;
+          try {
+            const targetOrderId = result?.order_id || finalOrderId;
+            const { data: verifyData, error: verifyError } =
+              await supabase.functions.invoke("verify-midtrans-payment", {
+                body: { order_id: targetOrderId },
+              });
 
-          const resolvedMemberName =
-            memberFullName ||
-            user?.user_metadata?.full_name ||
-            user?.email ||
-            "Member Gym";
-
-          await supabase
-            .from("profiles")
-            .update({
-              is_vip: true,
-              vip_until: expiredDateIso,
-              updated_at: now.toISOString(),
-            })
-            .eq("id", activeUid);
-
-          await supabase.from("user_home_states").upsert(
-            {
-              user_id: activeUid,
-              is_vip: true,
-              updated_at: now.toISOString(),
-            },
-            { onConflict: "user_id" },
-          );
-
-          const finalOrderId = result?.order_id || orderId;
-          const paymentMethodLabel = result?.payment_type
-            ? `Midtrans (${result.payment_type.toUpperCase()})`
-            : "Midtrans Online";
-
-          const { data: insertedPay, error: payLogError } = await supabase
-            .from("gym_payments")
-            .insert({
-              user_id: activeUid,
-              order_id: finalOrderId,
-              member_name: resolvedMemberName,
-              plan_name: planToActivate.name,
-              duration_days: effectiveDays,
-              amount: planToActivate.price,
-              status: result?.transaction_status || "settlement",
-              payment_type: result?.payment_type || "midtrans_snap",
-              payment_method: paymentMethodLabel,
-              vip_until: expiredDateIso,
-            })
-            .select("*")
-            .maybeSingle();
-
-          if (payLogError) {
-            console.error("Gagal mencatat riwayat pembayaran:", payLogError);
-          }
-
-          const receiptPayload = insertedPay || {
-            order_id: finalOrderId,
-            member_name: resolvedMemberName,
-            plan_name: planToActivate.name,
-            duration_days: effectiveDays,
-            amount: planToActivate.price,
-            status: "settlement",
-            payment_method: paymentMethodLabel,
-            vip_until: expiredDateIso,
-            created_at: now.toISOString(),
-          };
-
-          setPaymentHistory((prev) => {
-            const updated = [
-              receiptPayload,
-              ...prev.filter((item) => item.order_id !== finalOrderId),
-            ];
-            try {
-              localStorage.setItem(historyStorageKey, JSON.stringify(updated));
-            } catch {
-              // Abaikan
+            if (verifyError) {
+              throw new Error(await parseFunctionError(verifyError));
             }
-            return updated;
-          });
 
-          const isNowRenewal =
-            planToActivate.id === "renewal" || hasPurchasedRenewal;
-
-          const newMembershipData = {
-            planId: isNowRenewal ? "renewal" : planToActivate.id,
-            planName: isNowRenewal
-              ? "Member Lama"
-              : planToActivate.id === "daily"
-                ? "Member Harian"
-                : planToActivate.name,
-            amountPaid: planToActivate.price,
-            paymentMethod: paymentMethodLabel,
-            invoiceCode: currentInvoice,
-            activatedAt: now.toISOString(),
-            expiresAt: expiredDateIso,
-            isRegisteredMember: becomesRegisteredMember,
-            isVipActive: true,
-          };
-
-          localStorage.setItem(
-            membershipStorageKey,
-            JSON.stringify(newMembershipData),
-          );
-          localStorage.setItem(vipStorageKey, "true");
-          setMembershipInfo(newMembershipData);
-          if (becomesRegisteredMember) setIsReturningMember(true);
-          if (isNowRenewal) setHasPurchasedRenewal(true);
-
-          if (typeof setIsVip === "function") {
-            setIsVip(true);
+            if (verifyData?.verified) {
+              await applyVerifiedPurchase({
+                planToActivate,
+                currentInvoice,
+                verifiedPayment: verifyData.payment,
+                verifiedProfile: verifyData.profile,
+              });
+            } else {
+              pendingCashBannerOrderIdRef.current = null;
+              setPaymentSuccessBanner(
+                verifyData?.message ||
+                  "Pembayaran sedang diproses oleh Midtrans. Klik '↻ Segarkan Status' beberapa saat lagi untuk memperbarui status VIP.",
+              );
+              await syncMembershipState(false);
+            }
+          } catch (verifyErr) {
+            console.error("Verify Midtrans Error:", verifyErr);
+            setPaymentErrorBanner(
+              `Pembayaran masuk, namun verifikasi server terkendala: ${verifyErr.message}. Klik '↻ Segarkan Status' untuk mencoba ulang.`,
+            );
+            await syncMembershipState(false);
+          } finally {
+            setIsProcessing(false);
           }
-          if (typeof onActivated === "function") {
-            onActivated();
-          }
-          window.dispatchEvent(new Event("gym_home_local_change"));
-          window.dispatchEvent(new Event("gym_home_sync"));
-          window.dispatchEvent(new Event("gym_membership_updated"));
-
-          setPurchasePopup({
-            type: "online",
-            title: "Pembelian Paket Berhasil!",
-            subtitle:
-              "Selamat! Pembayaranmu telah terverifikasi lunas dan seluruh fasilitas Member VIP kini aktif.",
-            planName: planToActivate.name,
-            amount: planToActivate.price,
-            orderId: finalOrderId,
-            validUntil: expiredDateIso,
-            receipt: receiptPayload,
-          });
-
-          setPaymentSuccessBanner(
-            `Pembayaran ${planToActivate.name} (${currentInvoice}) berhasil! Akun aktif sebagai Member VIP hingga ${formatExpiryIndo(expiredDateIso)}.`,
+        },
+        onPending: async () => {
+          handledCallback = true;
+          setPaymentErrorBanner(
+            "Transaksi masih menunggu pembayaran di Midtrans. Setelah membayar, klik '↻ Segarkan Status' untuk verifikasi otomatis.",
           );
           await syncMembershipState(false);
           setIsProcessing(false);
         },
-        onPending: () => {
-          setPaymentErrorBanner(
-            "Transaksi masih menunggu pembayaran di Midtrans.",
-          );
-          setIsProcessing(false);
-        },
-        onError: () => {
+        onError: async (result) => {
+          handledCallback = true;
+          try {
+            const targetOrderId = result?.order_id || finalOrderId;
+            await supabase.functions.invoke("verify-midtrans-payment", {
+              body: { order_id: targetOrderId },
+            });
+          } catch {
+            // Abaikan jika pengecekan status gagal
+          }
           setPaymentErrorBanner(
             "Pembayaran gagal diproses oleh Midtrans. Silakan coba kembali.",
           );
+          await syncMembershipState(false);
           setIsProcessing(false);
         },
-        onClose: () => {
-          setIsProcessing(false);
+        onClose: async () => {
+          if (handledCallback) {
+            setIsProcessing(false);
+            return;
+          }
+          // Jika user sempat membayar lalu langsung menutup popup, cek diam-diam ke server
+          try {
+            const { data: verifyData } = await supabase.functions.invoke(
+              "verify-midtrans-payment",
+              { body: { order_id: finalOrderId } },
+            );
+            if (verifyData?.verified) {
+              await applyVerifiedPurchase({
+                planToActivate,
+                currentInvoice,
+                verifiedPayment: verifyData.payment,
+                verifiedProfile: verifyData.profile,
+              });
+            } else {
+              await syncMembershipState(false);
+            }
+          } catch {
+            await syncMembershipState(false);
+          } finally {
+            setIsProcessing(false);
+          }
         },
       });
     } catch (err) {
@@ -1324,16 +1764,39 @@ export default function Membership({
   };
 
   // Estimasi tanggal kedaluwarsa baru saat modal checkout terbuka
-  const projectedExpiryIso = useMemo(() => {
-    if (!selectedPlan) return null;
-    const effectiveDays = getEffectiveDurationDays(selectedPlan);
-    return getMidnightExpiryIso(effectiveDays, membershipInfo?.expiresAt);
+  const selectedEffectiveDays = useMemo(() => {
+    if (!selectedPlan) return 1;
+    return getEffectiveDurationDays(selectedPlan, membershipInfo?.expiresAt);
   }, [selectedPlan, membershipInfo]);
 
-  const isLateNightDailyShift = useMemo(() => {
-    if (!selectedPlan || selectedPlan.id !== "daily") return false;
-    return new Date().getHours() >= GYM_CLOSING_HOUR;
+  const projectedExpiryIso = useMemo(() => {
+    if (!selectedPlan) return null;
+    return getMidnightExpiryIso(
+      selectedEffectiveDays,
+      membershipInfo?.expiresAt,
+    );
+  }, [selectedPlan, selectedEffectiveDays, membershipInfo]);
+
+  const isAfterClosingHour = useMemo(() => {
+    if (!selectedPlan) return false;
+    const wib = getWibDateParts(new Date());
+    const currentHour = wib ? wib.hour : new Date().getHours();
+    return currentHour >= GYM_CLOSING_HOUR;
   }, [selectedPlan]);
+
+  const isLateNightFirstDailyShift =
+    selectedPlan?.id === "daily" &&
+    isAfterClosingHour &&
+    selectedEffectiveDays === 2;
+
+  const isLateNightStackedDaily =
+    selectedPlan?.id === "daily" &&
+    isAfterClosingHour &&
+    selectedEffectiveDays === 1;
+
+  const activeReceiptStatusMeta = activeReceipt
+    ? getStatusMeta(activeReceipt)
+    : null;
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
@@ -1455,7 +1918,10 @@ export default function Membership({
           </div>
           <button
             type="button"
-            onClick={() => setPaymentSuccessBanner(null)}
+            onClick={() => {
+              pendingCashBannerOrderIdRef.current = null;
+              setPaymentSuccessBanner(null);
+            }}
             className="text-xs text-emerald-200 hover:text-white font-bold cursor-pointer shrink-0"
           >
             Tutup
@@ -1480,21 +1946,20 @@ export default function Membership({
       {/* GRID 3 KARTU PAKET HARGA */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-1 items-stretch">
         {MEMBERSHIP_PLANS.map((plan) => {
-          const effectiveActivePlanId = hasPurchasedRenewal
-            ? "renewal"
-            : hasActiveDailyPlan
-              ? "daily"
-              : membershipInfo?.planId;
           const isCurrentActivePlan =
-            Boolean(isVip) && effectiveActivePlanId === plan.id;
-
-          const isLockedByTier =
+            (plan.id === "daily" && hasActiveDailyPlan) ||
             (plan.id === "renewal" &&
-              !isRegisteredMonthlyMember &&
-              !hasActiveDailyPlan) ||
+              hasActiveMonthlyPlan &&
+              hasPurchasedRenewal) ||
+            (plan.id === "new_member" &&
+              hasActiveMonthlyPlan &&
+              !hasPurchasedRenewal);
+
+          // Member Harian tidak membuka Member Lama & tidak mengunci Member Baru
+          const isLockedByTier =
+            (plan.id === "renewal" && !isRegisteredMonthlyMember) ||
             (plan.id === "new_member" && isRegisteredMonthlyMember) ||
-            (plan.id === "daily" &&
-              (hasActiveMonthlyPlan || isRegisteredMonthlyMember));
+            (plan.id === "daily" && isRegisteredMonthlyMember);
 
           const isDisabled = isProcessing || isLockedByTier || accountSuspended;
 
@@ -1502,7 +1967,7 @@ export default function Membership({
           if (accountSuspended) {
             buttonLabel = "Akun Dibekukan";
           } else if (plan.id === "renewal") {
-            if (!isRegisteredMonthlyMember && !hasActiveDailyPlan) {
+            if (!isRegisteredMonthlyMember) {
               buttonLabel = "Khusus Member Terdaftar";
             } else if (hasActiveMonthlyPlan) {
               buttonLabel = "Perpanjang (+30 Hari)";
@@ -1626,7 +2091,7 @@ export default function Membership({
                     </span>
                   ) : plan.id === "renewal" &&
                     !accountSuspended &&
-                    (isRegisteredMonthlyMember || hasActiveDailyPlan) ? (
+                    isRegisteredMonthlyMember ? (
                     <span className="text-[10px] font-bold text-[#0e4d35] bg-emerald-100 px-2.5 py-0.5 rounded-full">
                       Tersedia untukmu
                     </span>
@@ -1714,14 +2179,7 @@ export default function Membership({
         {paymentHistory.length > 0 ? (
           <div className="divide-y divide-stone-100">
             {paymentHistory.map((tx, idx) => {
-              const txStatusLower = String(tx.status || "").toLowerCase();
-              const isPaid = PAID_STATUSES.includes(txStatusLower);
-              const isPendingCash =
-                txStatusLower === "pending" &&
-                (String(tx.payment_type || "").toLowerCase() === "cash" ||
-                  String(tx.payment_method || "")
-                    .toLowerCase()
-                    .includes("cash"));
+              const statusMeta = getStatusMeta(tx);
 
               return (
                 <div
@@ -1736,25 +2194,17 @@ export default function Membership({
                       <span className="text-[10px] font-mono bg-stone-100 text-stone-600 px-2 py-0.5 rounded-md">
                         {tx.order_id || "-"}
                       </span>
-                      {isPaid ? (
-                        <span className="text-[10px] font-bold bg-emerald-100 text-[#0e4d35] px-2.5 py-0.5 rounded-full">
-                          LUNAS
-                        </span>
-                      ) : isPendingCash ? (
-                        <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2.5 py-0.5 rounded-full">
-                          MENUNGGU BAYAR DI KASIR
-                        </span>
-                      ) : (
-                        <span className="text-[10px] font-bold bg-stone-100 text-stone-600 px-2.5 py-0.5 rounded-full uppercase">
-                          {tx.status || "PENDING"}
-                        </span>
-                      )}
+                      <span
+                        className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${statusMeta.badgeClass}`}
+                      >
+                        {statusMeta.badgeText}
+                      </span>
                     </div>
 
                     <p className="text-[11px] text-stone-500">
                       {formatTxDateIndo(tx.created_at)} · Metode:{" "}
                       <strong className="text-stone-700">
-                        {tx.payment_method || tx.payment_type || "Midtrans"}
+                        {formatPaymentMethodLabel(tx)}
                       </strong>
                     </p>
                   </div>
@@ -1839,9 +2289,9 @@ export default function Membership({
             QRIS, Transfer, E-Wallet, atau Tunai (Cash di Kasir)
           </h3>
           <p className="text-xs text-stone-500 font-medium">
-            Pembayaran online otomatis mengaktifkan VIP seketika. Pembayaran
-            tunai di meja resepsionis aktif setelah dikonfirmasi kasir/admin
-            dengan struk resmi.
+            Pembayaran online otomatis mengaktifkan VIP seketika setelah
+            diverifikasi server. Pembayaran tunai di meja resepsionis aktif
+            setelah dikonfirmasi kasir/admin dengan struk resmi.
           </p>
         </div>
 
@@ -1934,7 +2384,7 @@ export default function Membership({
 
               {projectedExpiryIso && (
                 <div className="flex justify-between text-stone-600">
-                  <span>Masa Aktif Baru</span>
+                  <span>Estimasi Masa Aktif Baru</span>
                   <span className="font-bold text-[#0e4d35]">
                     s.d. {formatExpiryIndo(projectedExpiryIso)}
                   </span>
@@ -1949,11 +2399,19 @@ export default function Membership({
               </div>
             </div>
 
-            {isLateNightDailyShift && (
+            {isLateNightFirstDailyShift && (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl px-3.5 py-2.5 text-[11px] text-amber-900 font-medium">
-                Gym tutup pukul <strong>23.00 WIB</strong> — masa aktif paket
-                harian otomatis digeser untuk kunjungan besok hingga{" "}
-                <strong>00:00 WIB</strong>.
+                Gym tutup pukul <strong>23.00 WIB</strong> — pembelian pertama
+                setelah pukul 23.00 WIB otomatis berlaku untuk kunjungan besok
+                hingga <strong>00:00 WIB</strong>.
+              </div>
+            )}
+
+            {isLateNightStackedDaily && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl px-3.5 py-2.5 text-[11px] text-amber-900 font-medium">
+                Karena akun Anda sudah memiliki paket aktif, pembelian setelah
+                pukul 23.00 WIB ini menambah <strong>+1 hari</strong> dari
+                tanggal kedaluwarsa Anda.
               </div>
             )}
 
@@ -1961,8 +2419,8 @@ export default function Membership({
               <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-3.5 py-2.5 text-[11px] text-[#0e4d35] font-medium">
                 Sisa masa aktif saat ini (<strong>{remainingDays} hari</strong>)
                 tidak akan hangus — durasi{" "}
-                <strong>+{getEffectiveDurationDays(selectedPlan)} hari</strong>{" "}
-                akan langsung ditambahkan ke tanggal kedaluwarsa Anda.
+                <strong>+{selectedEffectiveDays} hari</strong> akan langsung
+                ditambahkan ke tanggal kedaluwarsa Anda.
               </div>
             )}
 
@@ -2072,7 +2530,11 @@ export default function Membership({
               </div>
               {purchasePopup.validUntil && (
                 <div className="flex justify-between gap-2">
-                  <span className="text-stone-500">Masa Aktif</span>
+                  <span className="text-stone-500">
+                    {purchasePopup.type === "online"
+                      ? "Masa Aktif"
+                      : "Estimasi Aktif"}
+                  </span>
                   <span className="font-bold text-stone-800">
                     s.d. {formatExpiryIndo(purchasePopup.validUntil)}
                   </span>
@@ -2104,14 +2566,13 @@ export default function Membership({
         </div>
       )}
 
-      {/* MODAL STRUK RESMI GYM (DENGAN LOGO .JPG & CAP STEMPEL TRANSPARAN) */}
-      {activeReceipt && (
+      {/* MODAL STRUK RESMI GYM */}
+      {activeReceipt && activeReceiptStatusMeta && (
         <div className="fixed inset-0 z-50 bg-stone-900/65 backdrop-blur-xs flex items-center justify-center p-4">
           <div
             id="gym-receipt-printable"
             className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-stone-200 relative overflow-hidden space-y-4"
           >
-            {/* CAP / STEMPEL LOGO TRANSPARAN DI LATAR STRUK */}
             <div className="pointer-events-none select-none absolute right-5 bottom-24 -rotate-12 opacity-20 flex flex-col items-center">
               {!logoLoadError ? (
                 <img
@@ -2128,7 +2589,6 @@ export default function Membership({
               )}
             </div>
 
-            {/* HEADER STRUK DENGAN LOGO */}
             <div className="flex items-center justify-between border-b border-dashed border-stone-300 pb-4">
               <div className="flex items-center space-x-3">
                 {!logoLoadError ? (
@@ -2162,31 +2622,19 @@ export default function Membership({
               </button>
             </div>
 
-            {/* BADGE STATUS LUNAS / MENUNGGU KASIR */}
-            {(() => {
-              const isReceiptPaid = PAID_STATUSES.includes(
-                String(activeReceipt.status || "")
-                  .toLowerCase()
-                  .trim(),
-              );
-              return (
-                <div
-                  className={`rounded-2xl px-3.5 py-2.5 text-center border ${
-                    isReceiptPaid
-                      ? "bg-emerald-50 border-emerald-200 text-[#0e4d35]"
-                      : "bg-amber-50 border-amber-200 text-amber-900"
-                  }`}
-                >
-                  <span className="text-[10px] font-black uppercase tracking-widest block">
-                    {isReceiptPaid
-                      ? "✓ PEMBAYARAN LUNAS (TERVERIFIKASI)"
-                      : "⏳ MENUNGGU PEMBAYARAN TUNAI DI KASIR"}
-                  </span>
-                </div>
-              );
-            })()}
+            <div
+              className={`rounded-2xl px-3.5 py-2.5 text-center border ${activeReceiptStatusMeta.receiptClass}`}
+            >
+              <span className="text-[10px] font-black uppercase tracking-widest block">
+                {activeReceiptStatusMeta.kind === "paid"
+                  ? "✓ "
+                  : activeReceiptStatusMeta.kind === "failed"
+                    ? "✕ "
+                    : "⏳ "}
+                {activeReceiptStatusMeta.receiptText}
+              </span>
+            </div>
 
-            {/* DETAIL RINCIAN STRUK */}
             <div className="space-y-2.5 text-xs border-b border-dashed border-stone-300 pb-4 relative z-10">
               <div className="flex justify-between gap-2">
                 <span className="text-stone-500">No. Invoice</span>
@@ -2219,23 +2667,23 @@ export default function Membership({
               <div className="flex justify-between gap-2">
                 <span className="text-stone-500">Metode Bayar</span>
                 <span className="font-bold text-stone-800 text-right">
-                  {activeReceipt.payment_method ||
-                    activeReceipt.payment_type ||
-                    "Midtrans"}
+                  {formatPaymentMethodLabel(activeReceipt)}
                 </span>
               </div>
 
-              {activeReceipt.vip_until && (
-                <div className="flex justify-between gap-2">
-                  <span className="text-stone-500">Berlaku Hingga</span>
-                  <span className="font-bold text-[#0e4d35] text-right">
-                    {formatExpiryIndo(activeReceipt.vip_until)}
-                  </span>
-                </div>
-              )}
+              {activeReceipt.vip_until &&
+                activeReceiptStatusMeta.expiryLabel && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-stone-500">
+                      {activeReceiptStatusMeta.expiryLabel}
+                    </span>
+                    <span className="font-bold text-[#0e4d35] text-right">
+                      {formatExpiryIndo(activeReceipt.vip_until)}
+                    </span>
+                  </div>
+                )}
             </div>
 
-            {/* TOTAL NOMINAL */}
             <div className="flex items-center justify-between pt-0.5 relative z-10">
               <span className="text-xs font-bold text-stone-600">
                 TOTAL BAYAR
@@ -2249,7 +2697,6 @@ export default function Membership({
               Simpan struk digital ini sebagai bukti transaksi resmi keanggotaan
               GYM.
             </p>
-            {/* TOMBOL AKSI STRUK */}
             <div className="no-print-receipt space-y-2 pt-1">
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -2332,10 +2779,15 @@ export default function Membership({
                     <strong className="text-stone-800">
                       Paket Harian / Visit (Rp 30.000 / hari):
                     </strong>{" "}
-                    Berlaku untuk satu (1) kali kunjungan pada tanggal aktivasi
-                    hingga pukul 00:00 WIB pada hari yang sama (pembelian di
-                    atas pukul 23:00 WIB otomatis berlaku untuk kunjungan
-                    keesokan harinya hingga 00:00 WIB).
+                    Pembelian sebelum pukul 23:00 WIB berlaku hingga pukul 00:00
+                    WIB hari yang sama. Pembelian pertama mulai pukul 23:00 WIB
+                    otomatis berlaku untuk kunjungan besok hingga pukul 00:00
+                    WIB. Penumpukan pembelian berikutnya menambah{" "}
+                    <strong className="text-stone-800">+1 hari</strong> per
+                    transaksi (maksimal {MAX_DAILY_STACK_DAYS} hari ke depan).
+                    Paket harian tidak mengaktifkan tarif Member Lama — untuk
+                    membuka perpanjangan bulanan tetap wajib mendaftar Paket
+                    Member Baru terlebih dahulu.
                   </li>
                   <li>
                     <strong className="text-stone-800">

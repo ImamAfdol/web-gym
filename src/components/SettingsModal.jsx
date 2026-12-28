@@ -1,7 +1,15 @@
 import React, { useState, useEffect, useRef } from "react";
 import { supabase } from "../lib/supabaseClient";
 
-const resizeImageToDataUrl = (file, maxSize = 160, quality = 0.72) =>
+const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const MAX_AVATAR_DATA_URL_LENGTH = 24000;
+
+const isSafeAvatarUrl = (url) =>
+  typeof url === "string" &&
+  (/^data:image\/(jpeg|png|webp);base64,/i.test(url) ||
+    url.startsWith("https://"));
+
+const resizeImageToDataUrl = (file, maxSize = 128, quality = 0.68) =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -11,9 +19,13 @@ const resizeImageToDataUrl = (file, maxSize = 160, quality = 0.72) =>
         canvas.width = maxSize;
         canvas.height = maxSize;
         const ctx = canvas.getContext("2d");
+        const minSide = Math.min(img.width, img.height);
+        if (!ctx || minSide <= 0) {
+          reject(new Error("Gagal memproses gambar."));
+          return;
+        }
 
         // Crop tengah agar rasio foto profil selalu 1:1 rapi
-        const minSide = Math.min(img.width, img.height);
         const sx = (img.width - minSide) / 2;
         const sy = (img.height - minSide) / 2;
 
@@ -40,6 +52,7 @@ export default function SettingsModal({
   const [fullName, setFullName] = useState(userName);
   const [avatarUrl, setAvatarUrl] = useState("");
 
+  const [isLoadingUser, setIsLoadingUser] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState({ type: "", text: "" });
 
@@ -49,42 +62,77 @@ export default function SettingsModal({
     if (!isOpen) return undefined;
 
     let isMounted = true;
-    setFullName(userName || "User");
+    setUserId("");
+    setEmail("");
+    setAvatarUrl("");
+    setFullName(userName || "");
     setStatusMsg({ type: "", text: "" });
+    setIsLoadingUser(true);
 
     const loadCurrentUser = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      try {
+        const {
+          data: { user },
+          error,
+        } = await supabase.auth.getUser();
 
-      if (!isMounted || !user) return;
-
-      setUserId(user.id);
-      setEmail(user.email || "");
-
-      const meta = user.user_metadata || {};
-      const metaName = meta.full_name;
-      if (metaName && (!userName || userName === "User")) {
-        setFullName(metaName);
-      }
-
-      // Utamakan foto terbaru dari Supabase agar sinkron lintas browser & device
-      const hasMetaAvatar = Object.prototype.hasOwnProperty.call(
-        meta,
-        "avatar_url",
-      );
-      const metaAvatar = meta.avatar_url || "";
-      const cachedAvatar = localStorage.getItem(`gym_avatar_${user.id}`) || "";
-
-      if (hasMetaAvatar) {
-        setAvatarUrl(metaAvatar);
-        if (metaAvatar) {
-          localStorage.setItem(`gym_avatar_${user.id}`, metaAvatar);
-        } else {
-          localStorage.removeItem(`gym_avatar_${user.id}`);
+        if (!isMounted) return;
+        if (error || !user) {
+          setStatusMsg({
+            type: "error",
+            text: "Gagal memuat data akun. Pastikan Anda masih login.",
+          });
+          return;
         }
-      } else {
-        setAvatarUrl(cachedAvatar);
+
+        setUserId(user.id);
+        setEmail(user.email || "");
+
+        const meta = user.user_metadata || {};
+        const metaName = meta.full_name;
+        if (metaName && (!userName || userName === "User")) {
+          setFullName(metaName);
+        }
+
+        // Utamakan foto terbaru dari Supabase agar sinkron lintas browser & device
+        const hasMetaAvatar = Object.prototype.hasOwnProperty.call(
+          meta,
+          "avatar_url",
+        );
+        const metaAvatar = isSafeAvatarUrl(meta.avatar_url)
+          ? meta.avatar_url
+          : "";
+        let cachedAvatar = "";
+        try {
+          const rawCached = localStorage.getItem(`gym_avatar_${user.id}`) || "";
+          cachedAvatar = isSafeAvatarUrl(rawCached) ? rawCached : "";
+        } catch {
+          cachedAvatar = "";
+        }
+
+        if (hasMetaAvatar) {
+          setAvatarUrl(metaAvatar);
+          try {
+            if (metaAvatar) {
+              localStorage.setItem(`gym_avatar_${user.id}`, metaAvatar);
+            } else {
+              localStorage.removeItem(`gym_avatar_${user.id}`);
+            }
+          } catch {
+            // Abaikan jika storage penuh / diblokir
+          }
+        } else {
+          setAvatarUrl(cachedAvatar);
+        }
+      } catch {
+        if (isMounted) {
+          setStatusMsg({
+            type: "error",
+            text: "Gagal memuat data akun. Periksa koneksi Anda.",
+          });
+        }
+      } finally {
+        if (isMounted) setIsLoadingUser(false);
       }
     };
 
@@ -104,7 +152,7 @@ export default function SettingsModal({
 
     const handleKeyDown = (event) => {
       if (event.key === "Escape" && !isSaving) {
-        onClose();
+        onClose?.();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -118,14 +166,16 @@ export default function SettingsModal({
   if (!isOpen) return null;
 
   const handlePhotoChange = async (e) => {
+    if (isSaving || isLoadingUser) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith("image/")) {
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
       setStatusMsg({
         type: "error",
-        text: "Pilih file gambar (JPG, PNG, atau WebP).",
+        text: "Pilih file gambar berformat JPG, PNG, atau WebP.",
       });
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
@@ -134,11 +184,19 @@ export default function SettingsModal({
         type: "error",
         text: "Ukuran foto maksimal 5 MB.",
       });
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
     try {
-      const compressedDataUrl = await resizeImageToDataUrl(file, 160, 0.72);
+      const compressedDataUrl = await resizeImageToDataUrl(file, 128, 0.68);
+      if (compressedDataUrl.length > MAX_AVATAR_DATA_URL_LENGTH) {
+        setStatusMsg({
+          type: "error",
+          text: "Ukuran hasil kompresi foto terlalu besar. Gunakan gambar yang lebih sederhana.",
+        });
+        return;
+      }
       setAvatarUrl(compressedDataUrl);
       setStatusMsg({ type: "", text: "" });
     } catch (err) {
@@ -154,56 +212,105 @@ export default function SettingsModal({
   };
 
   const handleRemovePhoto = () => {
+    if (isSaving || isLoadingUser) return;
     setAvatarUrl("");
     setStatusMsg({ type: "", text: "" });
   };
 
   const handleSaveAll = async (e) => {
     e.preventDefault();
-    const trimmedName = fullName.trim() || "User";
+    if (isSaving || isLoadingUser) return;
+
+    const trimmedName = fullName.trim();
+    if (!trimmedName) {
+      setStatusMsg({
+        type: "error",
+        text: "Nama tampilan wajib diisi.",
+      });
+      return;
+    }
+    if (trimmedName.length > 80) {
+      setStatusMsg({
+        type: "error",
+        text: "Nama tampilan maksimal 80 karakter.",
+      });
+      return;
+    }
+
     setStatusMsg({ type: "", text: "" });
     setIsSaving(true);
 
     try {
-      if (userId) {
-        const { error: authError } = await supabase.auth.updateUser({
-          data: {
-            full_name: trimmedName,
-            avatar_url: avatarUrl || null,
-          },
+      const {
+        data: { user: activeUser },
+        error: activeUserErr,
+      } = await supabase.auth.getUser();
+      if (activeUserErr || !activeUser?.id) {
+        setStatusMsg({
+          type: "error",
+          text: "Sesi login Anda tidak valid. Silakan login ulang.",
         });
-        if (authError) throw authError;
+        return;
+      }
 
-        // Perbarui cache lokal setelah penyimpanan ke Supabase sukses
-        if (avatarUrl) {
-          localStorage.setItem(`gym_avatar_${userId}`, avatarUrl);
+      if (userId && activeUser.id !== userId) {
+        setStatusMsg({
+          type: "error",
+          text: "Sesi akun telah berubah. Tutup dan buka kembali pengaturan akun.",
+        });
+        return;
+      }
+
+      const activeUserId = activeUser.id;
+      const safeAvatar = isSafeAvatarUrl(avatarUrl) ? avatarUrl : "";
+
+      // Perbarui profiles dulu agar tidak drift dengan auth.user_metadata bila DB menolak
+      const { error: profileError } = await supabase
+        .from("profiles")
+        .update({
+          full_name: trimmedName,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", activeUserId);
+      if (profileError) throw profileError;
+
+      const { error: authError } = await supabase.auth.updateUser({
+        data: {
+          full_name: trimmedName,
+          avatar_url: safeAvatar || null,
+        },
+      });
+      if (authError) throw authError;
+
+      // Perbarui cache lokal setelah penyimpanan ke Supabase sukses
+      try {
+        if (safeAvatar) {
+          localStorage.setItem(`gym_avatar_${activeUserId}`, safeAvatar);
         } else {
-          localStorage.removeItem(`gym_avatar_${userId}`);
+          localStorage.removeItem(`gym_avatar_${activeUserId}`);
         }
-
-        await supabase
-          .from("profiles")
-          .update({ full_name: trimmedName })
-          .eq("id", userId);
+      } catch {
+        // Abaikan jika storage penuh / diblokir
       }
 
       if (onUpdateUser) {
-        onUpdateUser({ fullName: trimmedName, avatarUrl });
+        onUpdateUser({ fullName: trimmedName, avatarUrl: safeAvatar });
       }
       window.dispatchEvent(new Event("gym_profile_updated"));
-      onClose();
+      onClose?.();
     } catch (err) {
       console.error("Gagal menyimpan perubahan:", err);
       setStatusMsg({
         type: "error",
-        text: err.message || "Gagal menyimpan perubahan. Silakan coba lagi.",
+        text: "Gagal menyimpan perubahan. Silakan coba lagi.",
       });
     } finally {
       setIsSaving(false);
     }
   };
 
-  const initials = (fullName || "US").substring(0, 2).toUpperCase();
+  const initials = (fullName.trim() || "US").substring(0, 2).toUpperCase();
+  const isBusy = isSaving || isLoadingUser;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 font-sans-clean">
@@ -235,7 +342,7 @@ export default function SettingsModal({
       <div
         aria-hidden="true"
         onClick={() => {
-          if (!isSaving) onClose();
+          if (!isSaving) onClose?.();
         }}
         className="settings-overlay-in fixed inset-0 bg-stone-950/35 backdrop-blur-[2px]"
       />
@@ -262,11 +369,12 @@ export default function SettingsModal({
           </div>
           <button
             type="button"
+            disabled={isSaving}
             onClick={() => {
-              if (!isSaving) onClose();
+              if (!isSaving) onClose?.();
             }}
             aria-label="Tutup pengaturan akun"
-            className="w-9 h-9 rounded-xl bg-white/75 hover:bg-white border border-stone-200/70 active:scale-95 text-stone-700 flex items-center justify-center transition-all duration-200 cursor-pointer group shrink-0"
+            className="w-9 h-9 rounded-xl bg-white/75 hover:bg-white border border-stone-200/70 active:scale-95 text-stone-700 flex items-center justify-center transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed group shrink-0"
           >
             <svg
               className="w-4 h-4 transition-transform duration-300 group-hover:rotate-90"
@@ -302,14 +410,21 @@ export default function SettingsModal({
               className="settings-item-in flex items-center space-x-4 bg-white/45 hover:bg-white/65 p-3.5 rounded-2xl border border-stone-200/60 hover:border-stone-200/90 shadow-xs transition-all duration-200"
             >
               <div
-                onClick={() => fileInputRef.current?.click()}
-                title="Klik untuk ganti foto"
-                className="w-16 h-16 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-lg overflow-hidden border-2 border-white shadow-xs shrink-0 cursor-pointer transition-transform duration-200 hover:scale-105"
+                onClick={() => {
+                  if (!isBusy) fileInputRef.current?.click();
+                }}
+                title={isBusy ? "Tunggu sebentar..." : "Klik untuk ganti foto"}
+                className={`w-16 h-16 rounded-full bg-[#E3F2ED] text-[#047857] font-black flex items-center justify-center text-lg overflow-hidden border-2 border-white shadow-xs shrink-0 transition-transform duration-200 ${
+                  isBusy
+                    ? "opacity-60 cursor-not-allowed"
+                    : "cursor-pointer hover:scale-105"
+                }`}
               >
                 {avatarUrl ? (
                   <img
                     src={avatarUrl}
                     alt="Foto Profil"
+                    referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -322,29 +437,32 @@ export default function SettingsModal({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
+                    disabled={isBusy}
                     onChange={handlePhotoChange}
                     className="hidden"
                   />
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={() => fileInputRef.current?.click()}
-                    className="text-xs font-bold bg-white/90 hover:bg-[#E3F2ED] border border-stone-200/80 hover:border-emerald-400/80 px-3.5 py-1.5 rounded-xl text-stone-900 hover:text-[#047857] active:scale-[0.97] transition-all duration-200 cursor-pointer"
+                    className="text-xs font-bold bg-white/90 hover:bg-[#E3F2ED] border border-stone-200/80 hover:border-emerald-400/80 px-3.5 py-1.5 rounded-xl text-stone-900 hover:text-[#047857] active:scale-[0.97] transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {avatarUrl ? "Ganti Foto" : "Unggah Foto"}
                   </button>
                   {avatarUrl && (
                     <button
                       type="button"
+                      disabled={isBusy}
                       onClick={handleRemovePhoto}
-                      className="text-xs font-bold text-red-600 hover:text-red-700 hover:bg-red-50 px-2.5 py-1.5 rounded-xl active:scale-[0.97] transition-all duration-200 cursor-pointer"
+                      className="text-xs font-bold text-red-600 hover:text-red-700 hover:bg-red-50 px-2.5 py-1.5 rounded-xl active:scale-[0.97] transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Hapus
                     </button>
                   )}
                 </div>
                 <p className="text-[10px] text-stone-600 font-medium">
-                  Format JPG/PNG, otomatis disesuaikan 1:1.
+                  Format JPG/PNG/WebP, maks. 5 MB, otomatis 1:1.
                 </p>
               </div>
             </div>
@@ -360,10 +478,12 @@ export default function SettingsModal({
               <input
                 type="text"
                 required
+                maxLength={80}
+                disabled={isBusy}
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Masukkan nama lengkap"
-                className="w-full bg-white/80 hover:bg-white focus:bg-white border border-stone-200/80 hover:border-emerald-400/70 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-stone-900 placeholder:text-stone-400 focus:outline-none transition-all duration-200"
+                className="w-full bg-white/80 hover:bg-white focus:bg-white border border-stone-200/80 hover:border-emerald-400/70 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-stone-900 placeholder:text-stone-400 focus:outline-none transition-all duration-200 disabled:opacity-60 disabled:cursor-not-allowed"
               />
             </div>
 
@@ -400,11 +520,13 @@ export default function SettingsModal({
           <div className="px-5 sm:px-6 py-4 border-t border-stone-200/60 bg-white/35 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
             <button
               type="button"
+              disabled={isSaving}
               onClick={() => {
-                onClose();
+                if (isSaving) return;
+                onClose?.();
                 if (onLogout) onLogout();
               }}
-              className="px-3.5 py-2 rounded-xl bg-red-50/95 hover:bg-red-500 border border-red-200/80 hover:border-red-500 text-red-600 hover:text-white text-xs font-extrabold active:scale-[0.97] transition-all duration-200 cursor-pointer"
+              className="px-3.5 py-2 rounded-xl bg-red-50/95 hover:bg-red-500 border border-red-200/80 hover:border-red-500 text-red-600 hover:text-white text-xs font-extrabold active:scale-[0.97] transition-all duration-200 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Keluar (Logout)
             </button>
@@ -413,17 +535,21 @@ export default function SettingsModal({
               <button
                 type="button"
                 disabled={isSaving}
-                onClick={onClose}
-                className="px-3.5 py-2 bg-white/80 hover:bg-white border border-stone-200/80 text-stone-800 rounded-xl text-xs font-bold active:scale-[0.97] transition-all duration-200 disabled:opacity-50 cursor-pointer"
+                onClick={() => onClose?.()}
+                className="px-3.5 py-2 bg-white/80 hover:bg-white border border-stone-200/80 text-stone-800 rounded-xl text-xs font-bold active:scale-[0.97] transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                disabled={isSaving}
-                className="px-4 py-2 bg-[#047857] hover:bg-[#065f46] hover:shadow-md hover:shadow-emerald-900/20 text-white rounded-xl text-xs font-extrabold shadow-xs active:scale-[0.97] transition-all duration-200 disabled:opacity-50 cursor-pointer"
+                disabled={isBusy}
+                className="px-4 py-2 bg-[#047857] hover:bg-[#065f46] hover:shadow-md hover:shadow-emerald-900/20 text-white rounded-xl text-xs font-extrabold shadow-xs active:scale-[0.97] transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
-                {isSaving ? "Menyimpan..." : "Simpan Perubahan"}
+                {isSaving
+                  ? "Menyimpan..."
+                  : isLoadingUser
+                    ? "Memuat..."
+                    : "Simpan Perubahan"}
               </button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const MONTH_NAMES_ID = [
@@ -17,23 +17,41 @@ const MONTH_NAMES_ID = [
 ];
 
 const SHORT_DAY_NAMES_ID = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+const APP_TIMEZONE = "Asia/Jakarta";
 
-const getLocalDateKey = (dateObj = new Date()) => {
-  const year = dateObj.getFullYear();
-  const month = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const day = String(dateObj.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+const getLocalDateKey = (dateObj = new Date()) =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: APP_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(dateObj);
+
+const parseDateSafe = (rawVal) => {
+  if (!rawVal) return null;
+  if (rawVal instanceof Date) {
+    return Number.isNaN(rawVal.getTime()) ? null : rawVal;
+  }
+  const str = String(rawVal).trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(str)
+    ? str.replace(" ", "T")
+    : str;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
 };
 
 const normalizeDateKey = (rawVal) => {
   if (!rawVal) return "";
   const str = String(rawVal).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return str;
+  }
+  const d = parseDateSafe(str);
+  if (d) {
+    return getLocalDateKey(d);
+  }
   if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
     return str.slice(0, 10);
-  }
-  const d = new Date(str);
-  if (!Number.isNaN(d.getTime())) {
-    return getLocalDateKey(d);
   }
   return str;
 };
@@ -41,25 +59,39 @@ const normalizeDateKey = (rawVal) => {
 const extractClockHHMM = (rawVal) => {
   if (!rawVal) return "";
   const str = String(rawVal).trim();
-  const directClock = str.match(/(\d{2})[.:](\d{2})/);
+  const directClock = str.match(/(\d{1,2})[.:](\d{2})/);
   if (!str.includes("T") && !/^\d{4}-\d{2}-\d{2}/.test(str) && directClock) {
-    return `${directClock[1]}:${directClock[2]}`;
+    return `${directClock[1].padStart(2, "0")}:${directClock[2]}`;
   }
-  const d = new Date(str);
-  if (!Number.isNaN(d.getTime())) {
-    const hours = String(d.getHours()).padStart(2, "0");
-    const mins = String(d.getMinutes()).padStart(2, "0");
-    return `${hours}:${mins}`;
+  const d = parseDateSafe(str);
+  if (d) {
+    const formatted = new Intl.DateTimeFormat("en-GB", {
+      timeZone: APP_TIMEZONE,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+    return formatted.replace(/^24:/, "00:");
   }
-  return directClock ? `${directClock[1]}:${directClock[2]}` : "";
+  return directClock
+    ? `${directClock[1].padStart(2, "0")}:${directClock[2]}`
+    : "";
+};
+
+const parseCalendarDateNoonUTC = (dateStr) => {
+  const [y, m, d] = String(dateStr || "")
+    .split("-")
+    .map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
 };
 
 const formatFullIndoDate = (dateStr) => {
   if (!dateStr) return "-";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const dateObj = new Date(y, m - 1, d);
-  if (Number.isNaN(dateObj.getTime())) return dateStr;
+  const dateObj = parseCalendarDateNoonUTC(dateStr);
+  if (!dateObj || Number.isNaN(dateObj.getTime())) return dateStr;
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     weekday: "long",
     day: "numeric",
     month: "long",
@@ -69,10 +101,10 @@ const formatFullIndoDate = (dateStr) => {
 
 const formatCompactIndoDate = (dateStr) => {
   if (!dateStr) return "-";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const dateObj = new Date(y, m - 1, d);
-  if (Number.isNaN(dateObj.getTime())) return dateStr;
+  const dateObj = parseCalendarDateNoonUTC(dateStr);
+  if (!dateObj || Number.isNaN(dateObj.getTime())) return dateStr;
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     weekday: "long",
     day: "numeric",
     month: "short",
@@ -83,13 +115,40 @@ const normalizeMethodLabel = (method) => {
   const m = String(method || "")
     .toLowerCase()
     .trim();
-  if (m === "qr_scan" || m.includes("scan qr")) return "Scan QR Meja Gym";
-  if (m === "daily_code" || m.includes("kode harian")) return "Kode Harian Gym";
-  if (m === "home_workout" || m.includes("home workout")) {
+  if (
+    m === "qr_scan" ||
+    m === "qr" ||
+    m.includes("scan qr") ||
+    m.includes("kamera qr")
+  ) {
+    return "Scan QR Meja Gym";
+  }
+  if (m === "daily_code" || m === "code" || m.includes("kode harian")) {
+    return "Kode Harian Gym";
+  }
+  if (
+    m === "home_workout" ||
+    m === "sunday_weekly_code" ||
+    m.includes("home workout") ||
+    m.includes("sunday") ||
+    m.includes("weekly") ||
+    m.includes("mandiri")
+  ) {
     return "Home Workout (Minggu)";
   }
   if (m === "manual_admin" || m.includes("manual admin")) return "Manual Admin";
-  return method || "Scan QR Meja Gym";
+  return method || "Presensi Gym";
+};
+
+const isProfileVipActive = (profileRow) => {
+  if (!profileRow || profileRow.is_suspended === true) return false;
+  if (profileRow.is_vip !== true) return false;
+  if (!profileRow.vip_until) return true;
+  const rawUntil = String(profileRow.vip_until).trim();
+  const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(rawUntil)
+    ? new Date(`${rawUntil}T23:59:59.999+07:00`)
+    : parseDateSafe(rawUntil);
+  return Boolean(expiryDate && expiryDate.getTime() > Date.now());
 };
 
 const isHomeWorkoutMethod = (methodLabel) =>
@@ -119,9 +178,9 @@ const mapAnyRecordToLog = (row) => {
     typeof row.durationMinutes === "number" ? row.durationMinutes : null;
 
   if (durationMinutes === null && checkedInAt && checkedOutAt) {
-    const inDate = new Date(checkedInAt);
-    const outDate = new Date(checkedOutAt);
-    if (!Number.isNaN(inDate.getTime()) && !Number.isNaN(outDate.getTime())) {
+    const inDate = parseDateSafe(checkedInAt);
+    const outDate = parseDateSafe(checkedOutAt);
+    if (inDate && outDate && outDate.getTime() >= inDate.getTime()) {
       durationMinutes = Math.max(
         1,
         Math.round((outDate.getTime() - inDate.getTime()) / 60000),
@@ -151,34 +210,44 @@ export default function AttendanceHistory({
   onNavigate,
   onRestrictedClick,
 }) {
-  const todayObj = new Date();
-  const todayKey = getLocalDateKey(todayObj);
+  const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
 
-  const [authUser, setAuthUser] = useState(null);
+  const [authUserId, setAuthUserId] = useState("");
   const [detectedVip, setDetectedVip] = useState(false);
   const [isCheckingAccess, setIsCheckingAccess] = useState(
     typeof isVip !== "boolean",
   );
   const [attendanceLogs, setAttendanceLogs] = useState([]);
-  const [viewYear, setViewYear] = useState(todayObj.getFullYear());
-  const [viewMonth, setViewMonth] = useState(todayObj.getMonth());
+  const [viewYear, setViewYear] = useState(() => Number(todayKey.slice(0, 4)));
+  const [viewMonth, setViewMonth] = useState(
+    () => Number(todayKey.slice(5, 7)) - 1,
+  );
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
   const [showAllHistoryModal, setShowAllHistoryModal] = useState(false);
+  const loadRequestIdRef = useRef(0);
 
-  const resolvedUid = authUser?.id || userId || null;
+  const resolvedUid = userId || authUserId || null;
   const effectiveIsVip = typeof isVip === "boolean" ? isVip : detectedVip;
 
-  const getKeyVariants = useCallback(() => {
-    return Array.from(
-      new Set(
-        [
-          resolvedUid ? resolvedUid.toLowerCase() : null,
-          userId ? userId.toLowerCase() : null,
-          (accountKey || "guest").toLowerCase(),
-        ].filter(Boolean),
-      ),
-    );
-  }, [resolvedUid, userId, accountKey]);
+  const getKeyVariants = useCallback(
+    (extraUid = null) => {
+      const uid = extraUid || resolvedUid || userId || null;
+      const lowerAccount = (accountKey || "").toLowerCase();
+      if (uid) {
+        return Array.from(
+          new Set(
+            [
+              uid.toLowerCase(),
+              userId ? userId.toLowerCase() : null,
+              lowerAccount && lowerAccount !== "guest" ? lowerAccount : null,
+            ].filter(Boolean),
+          ),
+        );
+      }
+      return [lowerAccount || "guest"];
+    },
+    [resolvedUid, userId, accountKey],
+  );
 
   // Cadangan deteksi status VIP jika App.jsx belum meneruskan prop isVip
   useEffect(() => {
@@ -188,81 +257,34 @@ export default function AttendanceHistory({
     }
 
     let isMounted = true;
+    setDetectedVip(false);
+    setIsCheckingAccess(true);
     const checkVipFallback = async () => {
       try {
-        const variants = getKeyVariants();
-        for (const k of variants) {
-          const vipFlag =
-            localStorage.getItem(`gym_is_vip_${k}`) ||
-            localStorage.getItem(`gym_vip_${k}`);
-          if (vipFlag === "true" || vipFlag === "1") {
-            if (isMounted) {
-              setDetectedVip(true);
-              setIsCheckingAccess(false);
-            }
-            return;
-          }
-          const rawMembership = localStorage.getItem(`gym_membership_${k}`);
-          if (rawMembership) {
-            try {
-              const parsed = JSON.parse(rawMembership);
-              if (
-                parsed?.isVip === true ||
-                String(parsed?.status || "").toLowerCase() === "active" ||
-                String(parsed?.tier || "")
-                  .toLowerCase()
-                  .includes("vip")
-              ) {
-                if (isMounted) {
-                  setDetectedVip(true);
-                  setIsCheckingAccess(false);
-                }
-                return;
-              }
-            } catch {
-              // Abaikan error parse
-            }
-          }
-        }
-
         const {
           data: { user },
+          error: authErr,
         } = await supabase.auth.getUser();
         if (!isMounted) return;
-        setAuthUser(user || null);
 
-        const activeUid = user?.id || userId;
-        if (activeUid) {
-          if (
-            user?.user_metadata?.is_vip === true ||
-            String(
-              user?.user_metadata?.membership_status || "",
-            ).toLowerCase() === "vip"
-          ) {
-            setDetectedVip(true);
-            setIsCheckingAccess(false);
-            return;
-          }
-
-          const { data: profileRow } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", activeUid)
-            .maybeSingle();
-
-          if (
-            isMounted &&
-            profileRow &&
-            (profileRow.is_vip === true ||
-              String(profileRow.membership_status || "").toLowerCase() ===
-                "active" ||
-              String(profileRow.role || "").toLowerCase() === "vip")
-          ) {
-            setDetectedVip(true);
-          }
+        if (authErr || !user?.id) {
+          setAuthUserId("");
+          setDetectedVip(false);
+          return;
         }
+
+        setAuthUserId((prev) => (prev === user.id ? prev : user.id));
+
+        const { data: profileRow, error: profileErr } = await supabase
+          .from("profiles")
+          .select("is_vip, vip_until, is_suspended")
+          .eq("id", user.id)
+          .maybeSingle();
+
+        if (!isMounted) return;
+        setDetectedVip(!profileErr && isProfileVipActive(profileRow));
       } catch {
-        // Abaikan jika tabel tidak tersedia
+        if (isMounted) setDetectedVip(false);
       } finally {
         if (isMounted) {
           setIsCheckingAccess(false);
@@ -277,9 +299,9 @@ export default function AttendanceHistory({
   }, [isVip, getKeyVariants, userId]);
 
   const writeLocalAttendance = useCallback(
-    (logs) => {
+    (logs, extraUid = null) => {
       const serialized = JSON.stringify(logs);
-      getKeyVariants().forEach((k) => {
+      getKeyVariants(extraUid).forEach((k) => {
         try {
           localStorage.setItem(`gym_attendance_${k}`, serialized);
         } catch {
@@ -296,10 +318,11 @@ export default function AttendanceHistory({
       setActiveMenu("Attendance");
     } else if (typeof onNavigate === "function") {
       onNavigate("Attendance");
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("gym_navigate", { detail: { menu: "Attendance" } }),
+      );
     }
-    window.dispatchEvent(
-      new CustomEvent("gym_navigate", { detail: { menu: "Attendance" } }),
-    );
   };
 
   // Navigasi ke Halaman Membership VIP
@@ -310,100 +333,142 @@ export default function AttendanceHistory({
       onNavigate("Membership");
     } else if (typeof onRestrictedClick === "function") {
       onRestrictedClick();
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("gym_navigate", { detail: { menu: "Membership" } }),
+      );
     }
-    window.dispatchEvent(
-      new CustomEvent("gym_navigate", { detail: { menu: "Membership" } }),
-    );
   };
 
   const loadHistory = useCallback(async () => {
-    let cachedLogs = [];
-    for (const k of getKeyVariants()) {
+    const requestId = ++loadRequestIdRef.current;
+    const latestTodayKey = getLocalDateKey();
+    setTodayKey((prev) => (prev === latestTodayKey ? prev : latestTodayKey));
+
+    // Pratinjau cache hanya jika ID akun eksplisit tersedia (cegah bocor antar akun)
+    if (resolvedUid) {
       try {
-        const raw = localStorage.getItem(`gym_attendance_${k}`);
+        const raw = localStorage.getItem(
+          `gym_attendance_${resolvedUid.toLowerCase()}`,
+        );
         const parsed = raw ? JSON.parse(raw) : [];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          cachedLogs = parsed
-            .map(mapAnyRecordToLog)
-            .filter((item) => item.date);
-          break;
+          setAttendanceLogs(
+            parsed.map(mapAnyRecordToLog).filter((item) => item.date),
+          );
         }
       } catch {
-        // Abaikan error parse
+        // Abaikan error parse / storage
       }
-    }
-    if (cachedLogs.length > 0) {
-      setAttendanceLogs(cachedLogs);
     }
 
     try {
       const {
         data: { user },
+        error: authErr,
       } = await supabase.auth.getUser();
-      setAuthUser(user || null);
-      const activeUid = user?.id || userId || null;
+      if (requestId !== loadRequestIdRef.current) return;
 
-      if (activeUid) {
-        const { data, error } = await supabase
-          .from("gym_attendance_logs")
-          .select("*")
-          .eq("user_id", activeUid)
-          .order("check_in_date", { ascending: false })
-          .order("id", { ascending: false });
+      if (authErr || !user?.id) {
+        setAuthUserId("");
+        setAttendanceLogs([]);
+        return;
+      }
 
-        if (!error && Array.isArray(data)) {
-          const mapped = data
-            .map(mapAnyRecordToLog)
-            .filter((item) => item.date);
-          const todayStr = getLocalDateKey();
-          const cachedToday = cachedLogs.find((item) => item.date === todayStr);
-          const serverHasToday = mapped.some((item) => item.date === todayStr);
-          const finalLogs =
-            !serverHasToday && cachedToday ? [cachedToday, ...mapped] : mapped;
+      setAuthUserId((prev) => (prev === user.id ? prev : user.id));
 
-          setAttendanceLogs(finalLogs);
-          writeLocalAttendance(finalLogs);
-        }
+      const { data, error } = await supabase
+        .from("gym_attendance_logs")
+        .select(
+          "id, check_in_date, check_in_time, checked_in_at, checked_out_at, status, exit_reason, method, created_at",
+        )
+        .eq("user_id", user.id)
+        .order("check_in_date", { ascending: false })
+        .order("id", { ascending: false });
+
+      if (requestId !== loadRequestIdRef.current) return;
+
+      if (error) {
+        console.error(
+          "Gagal memuat riwayat hadir dari Supabase:",
+          error.message,
+        );
+        return;
+      }
+
+      if (Array.isArray(data)) {
+        const mapped = data.map(mapAnyRecordToLog).filter((item) => item.date);
+        setAttendanceLogs(mapped);
+        writeLocalAttendance(mapped, user.id);
       }
     } catch (err) {
-      console.error("Gagal memuat riwayat hadir dari Supabase:", err);
+      if (requestId === loadRequestIdRef.current) {
+        console.error("Gagal memuat riwayat hadir dari Supabase:", err);
+      }
     }
-  }, [getKeyVariants, userId, writeLocalAttendance]);
+  }, [resolvedUid, writeLocalAttendance]);
+
+  // Perbarui penanda hari ini secara berkala jika tab terbuka melewati tengah malam WIB
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const nextKey = getLocalDateKey();
+      setTodayKey((prev) => (prev === nextKey ? prev : nextKey));
+    }, 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
-    if (!effectiveIsVip) return undefined;
+    if (!effectiveIsVip) {
+      setAttendanceLogs([]);
+      setShowAllHistoryModal(false);
+      return undefined;
+    }
+
     loadHistory();
 
     let channel = null;
     let isMounted = true;
 
     const setupRealtime = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      const activeUid = user?.id || userId;
-      if (!activeUid || !isMounted) return;
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        if (!user?.id || !isMounted) return;
 
-      channel = supabase
-        .channel(`gym_attendance_history_${activeUid}`)
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "gym_attendance_logs",
-            filter: `user_id=eq.${activeUid}`,
-          },
-          () => {
-            loadHistory();
-          },
-        )
-        .subscribe();
+        const topic = `gym_attendance_history_${user.id}_${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
+
+        channel = supabase
+          .channel(topic)
+          .on(
+            "postgres_changes",
+            {
+              event: "*",
+              schema: "public",
+              table: "gym_attendance_logs",
+              filter: `user_id=eq.${user.id}`,
+            },
+            () => {
+              loadHistory();
+            },
+          )
+          .subscribe();
+      } catch {
+        // Sinkronisasi manual lewat event tetap berjalan bila realtime gagal
+      }
     };
 
     setupRealtime();
-
-    const handleSync = () => {
+    const handleSync = (e) => {
+      if (
+        e?.type === "storage" &&
+        e?.key &&
+        !e.key.startsWith("gym_attendance_")
+      ) {
+        return;
+      }
       loadHistory();
     };
     window.addEventListener("storage", handleSync);
@@ -419,17 +484,22 @@ export default function AttendanceHistory({
       window.removeEventListener("gym_attendance_updated", handleSync);
       window.removeEventListener("gym_workout_completed", handleSync);
     };
-  }, [effectiveIsVip, loadHistory, userId]);
+  }, [effectiveIsVip, loadHistory]);
 
   useEffect(() => {
     if (!showAllHistoryModal) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const handleKeyDown = (e) => {
       if (e.key === "Escape") {
         setShowAllHistoryModal(false);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [showAllHistoryModal]);
 
   const handlePrevMonth = () => {
@@ -451,10 +521,21 @@ export default function AttendanceHistory({
   };
 
   const handleResetToToday = () => {
-    const now = new Date();
-    setViewYear(now.getFullYear());
-    setViewMonth(now.getMonth());
-    setSelectedDateKey(getLocalDateKey(now));
+    const currentKey = getLocalDateKey();
+    setTodayKey(currentKey);
+    setViewYear(Number(currentKey.slice(0, 4)));
+    setViewMonth(Number(currentKey.slice(5, 7)) - 1);
+    setSelectedDateKey(currentKey);
+  };
+
+  const handleSelectVisitDate = (dateKey) => {
+    if (!dateKey) return;
+    setSelectedDateKey(dateKey);
+    const [y, m] = dateKey.split("-").map(Number);
+    if (y && m) {
+      setViewYear(y);
+      setViewMonth(m - 1);
+    }
   };
 
   if (isCheckingAccess) {
@@ -530,8 +611,12 @@ export default function AttendanceHistory({
     );
   }
 
-  const firstDayOfMonth = new Date(viewYear, viewMonth, 1).getDay();
-  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const firstDayOfMonth = new Date(
+    Date.UTC(viewYear, viewMonth, 1),
+  ).getUTCDay();
+  const daysInMonth = new Date(
+    Date.UTC(viewYear, viewMonth + 1, 0),
+  ).getUTCDate();
 
   const calendarCells = [];
   for (let i = 0; i < firstDayOfMonth; i++) {
@@ -735,8 +820,16 @@ export default function AttendanceHistory({
 
                   return (
                     <div
-                      key={`${visit.date}_${idx}`}
-                      onClick={() => setSelectedDateKey(visit.date)}
+                      key={`${visit.id}_${visit.date}_${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => handleSelectVisitDate(visit.date)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleSelectVisitDate(visit.date);
+                        }
+                      }}
                       className="bg-[#F5F3EC]/80 hover:bg-[#E6F0EC]/70 border border-stone-200/70 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                     >
                       <div>
@@ -749,7 +842,8 @@ export default function AttendanceHistory({
                       </div>
 
                       <span className="text-xs font-extrabold text-[#0e4d35] shrink-0">
-                        {visit.durationMinutes
+                        {visit.durationMinutes !== null &&
+                        visit.durationMinutes !== undefined
                           ? `${visit.durationMinutes} mnt`
                           : isStillInsideToday
                             ? isHomeWorkout
@@ -799,10 +893,9 @@ export default function AttendanceHistory({
                       : "Hadir di Gym"}
                   </span>
                   <span className="text-[11px] font-bold bg-white text-[#0e4d35] px-2.5 py-0.5 rounded-full">
-                    {selectedRecord.time}
                     {selectedRecord.checkOutTime
-                      ? ` – ${selectedRecord.checkOutTime}`
-                      : " WIB"}
+                      ? `${selectedRecord.time} – ${selectedRecord.checkOutTime} WIB`
+                      : `${selectedRecord.time} WIB`}
                   </span>
                 </div>
                 <p className="text-[11px] text-emerald-900/80">
@@ -823,8 +916,17 @@ export default function AttendanceHistory({
 
       {/* MODAL LIHAT SEMUA RIWAYAT KUNJUNGAN */}
       {showAllHistoryModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[82vh] flex flex-col">
+        <div
+          className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowAllHistoryModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Semua Riwayat Kunjungan"
+            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[82vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-stone-100 pb-3 shrink-0">
               <div>
                 <h3 className="text-base font-bold text-stone-900">
@@ -847,11 +949,18 @@ export default function AttendanceHistory({
               {attendanceLogs.length > 0 ? (
                 attendanceLogs.map((visit, idx) => {
                   const startTime = visit.time;
-                  const endTime = visit.checkOutTime || null;
+                  const isStillInsideToday =
+                    visit.date === todayKey && visit.status === "inside";
+                  const isHomeWorkout = isHomeWorkoutMethod(visit.method);
+                  const endTime = visit.checkOutTime
+                    ? visit.checkOutTime
+                    : isStillInsideToday
+                      ? "Aktif"
+                      : null;
 
                   return (
                     <div
-                      key={`all_${visit.date}_${idx}`}
+                      key={`all_${visit.id}_${visit.date}_${idx}`}
                       className="bg-[#F9F8F3] border border-stone-200/80 rounded-2xl px-4 py-3 flex items-center justify-between gap-3"
                     >
                       <div>
@@ -860,15 +969,20 @@ export default function AttendanceHistory({
                         </p>
                         <p className="text-[11px] text-stone-500 mt-0.5">
                           {endTime
-                            ? `${startTime} – ${endTime} WIB`
+                            ? `${startTime} – ${endTime}${visit.checkOutTime ? " WIB" : ""}`
                             : `Masuk ${startTime} WIB`}{" "}
                           · {visit.method}
                         </p>
                       </div>
                       <span className="text-xs font-extrabold text-[#0e4d35] shrink-0">
-                        {visit.durationMinutes
+                        {visit.durationMinutes !== null &&
+                        visit.durationMinutes !== undefined
                           ? `${visit.durationMinutes} mnt`
-                          : "Hadir"}
+                          : isStillInsideToday
+                            ? isHomeWorkout
+                              ? "Home Workout"
+                              : "Sedang di gym"
+                            : "Hadir"}
                       </span>
                     </div>
                   );

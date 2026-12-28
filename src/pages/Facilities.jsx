@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 
 // ==================== 📍 PENGATURAN PROFIL OWNER, JADWAL & KAPASITAS GYM ====================
 const GYM_CONFIG = {
@@ -26,14 +26,14 @@ const GYM_CONFIG = {
       id: "mon-thu",
       day: "Senin - Kamis",
       days: [1, 2, 3, 4],
-      slots: ["08.00 – 12.00", "16.00 – 22.00"],
+      slots: ["08.00 – 12.00", "16.00 – 23.00"],
       isClosedDay: false,
     },
     {
       id: "fri",
       day: "Jumat",
       days: [5],
-      slots: ["08.00 – 11.00", "16.00 – 22.00"],
+      slots: ["08.00 – 11.00", "16.00 – 23.00"],
       isClosedDay: false,
     },
     {
@@ -47,7 +47,8 @@ const GYM_CONFIG = {
       id: "sun",
       day: "Minggu",
       days: [0],
-      slots: ["Libur"],
+      slots: ["Tutup"],
+      note: "Latihan di rumah / gym lain",
       isClosedDay: true,
     },
   ],
@@ -162,29 +163,49 @@ const FacilityIcon = ({ type, className = "w-6 h-6" }) => {
   );
 };
 
-// Mengecek status Buka, Istirahat Siang, atau Tutup secara otomatis
+// Membaca hari & jam saat ini berdasarkan zona waktu WIB (Asia/Jakarta)
+function getWibTimeParts(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Jakarta",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = formatter.formatToParts(date);
+  const weekdayStr = parts.find((p) => p.type === "weekday")?.value;
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0) % 24;
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+
+  const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const day = dayMap[weekdayStr] ?? date.getDay();
+
+  return { day, hour, minute, mins: hour * 60 + minute };
+}
+
+// Mengecek status Buka, Istirahat Siang, atau Tutup secara otomatis (WIB)
 function getOperationalStatus(now = new Date()) {
-  const day = now.getDay(); // 0 = Minggu, 1-4 = Senin-Kamis, 5 = Jumat, 6 = Sabtu
-  const mins = now.getHours() * 60 + now.getMinutes();
+  const { day, mins } = getWibTimeParts(now); // 0 = Minggu, 1-4 = Senin-Kamis, 5 = Jumat, 6 = Sabtu
 
   if (day === 0) {
     return {
       state: "closed",
       badge: "Tutup",
-      detail: "Minggu libur. Buka kembali Senin pukul 08.00.",
+      detail:
+        "Hari Minggu tutup (latihan di rumah / gym lain). Buka kembali Senin pukul 08.00 WIB.",
     };
   }
 
   const morningStart = 8 * 60; // 08.00
   const morningEnd = day === 5 ? 11 * 60 : 12 * 60; // Jumat 11.00, selainnya 12.00
   const eveningStart = 16 * 60; // 16.00
-  const eveningEnd = day === 6 ? 18 * 60 : 22 * 60; // Sabtu 18.00, selainnya 22.00
+  const eveningEnd = day === 6 ? 18 * 60 : 23 * 60; // Sabtu 18.00, selainnya 23.00
 
   if (mins >= morningStart && mins < morningEnd) {
     return {
       state: "open_morning",
       badge: "Buka · Pagi",
-      detail: `Sesi pagi sedang buka hingga pukul ${day === 5 ? "11.00" : "12.00"}.`,
+      detail: `Sesi pagi sedang buka hingga pukul ${day === 5 ? "11.00" : "12.00"} WIB.`,
     };
   }
 
@@ -192,15 +213,16 @@ function getOperationalStatus(now = new Date()) {
     return {
       state: "break",
       badge: "Istirahat",
-      detail: "Jam istirahat siang. Buka kembali pukul 16.00.",
+      detail: "Jam istirahat siang. Buka kembali pukul 16.00 WIB.",
     };
   }
 
   if (mins >= eveningStart && mins < eveningEnd) {
+    const isNight = mins >= 18 * 60;
     return {
       state: "open_evening",
-      badge: "Buka · Sore",
-      detail: `Sesi sore sedang buka hingga pukul ${day === 6 ? "18.00" : "22.00"}.`,
+      badge: isNight ? "Buka · Malam" : "Buka · Sore",
+      detail: `Sesi ${isNight ? "malam" : "sore"} sedang buka hingga pukul ${day === 6 ? "18.00" : "23.00"} WIB.`,
     };
   }
 
@@ -209,19 +231,27 @@ function getOperationalStatus(now = new Date()) {
     badge: "Tutup",
     detail:
       mins < morningStart
-        ? "Gym belum buka. Sesi pagi mulai pukul 08.00."
+        ? "Gym belum buka. Sesi pagi mulai pukul 08.00 WIB."
         : day === 6
-          ? "Jam operasional Sabtu telah selesai. Buka kembali Senin pukul 08.00."
-          : "Jam operasional hari ini telah selesai. Buka besok pukul 08.00.",
+          ? "Jam operasional Sabtu telah selesai. Minggu tutup (latihan di rumah / gym lain), buka kembali Senin pukul 08.00 WIB."
+          : "Jam operasional hari ini telah selesai. Buka besok pukul 08.00 WIB.",
   };
 }
 
 export default function Facilities() {
   const [ownerPhotoFailed, setOwnerPhotoFailed] = useState(false);
   const [showTrainerModal, setShowTrainerModal] = useState(false);
+  const [now, setNow] = useState(() => new Date());
 
-  const todayDayIndex = new Date().getDay();
-  const opStatus = getOperationalStatus();
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(new Date());
+    }, 60 * 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const { day: todayDayIndex } = getWibTimeParts(now);
+  const opStatus = getOperationalStatus(now);
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-6xl mx-auto">
@@ -290,7 +320,7 @@ export default function Facilities() {
               </p>
 
               <p className="text-xs text-[#0e4d35] font-bold">
-                Hadir di sesi pagi &amp; malam hari
+                {GYM_CONFIG.ownerTrainer.coachingHours}
               </p>
 
               {/* TAG SPESIALISASI */}
@@ -384,7 +414,7 @@ export default function Facilities() {
           <div className="space-y-4 relative z-10">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-bold text-emerald-300/90 uppercase tracking-widest">
-                JAM OPERASIONAL
+                JAM OPERASIONAL (WIB)
               </span>
 
               <span
@@ -423,13 +453,20 @@ export default function Facilities() {
                         : "bg-white/[0.04] border border-emerald-800/60"
                     }`}
                   >
-                    <div className="flex items-center space-x-2 min-w-0">
-                      <span className="text-xs font-bold text-white truncate">
-                        {row.day}
-                      </span>
-                      {isToday && (
-                        <span className="bg-[#D4AF37] text-stone-950 text-[9px] font-black px-2 py-0.5 rounded-md uppercase tracking-wider shrink-0">
-                          HARI INI
+                    <div className="min-w-0">
+                      <div className="flex items-center space-x-2 min-w-0">
+                        <span className="text-xs font-bold text-white truncate">
+                          {row.day}
+                        </span>
+                        {isToday && (
+                          <span className="bg-[#D4AF37] text-stone-950 text-[9px] font-black px-2 py-0.5 rounded-md uppercase tracking-wider shrink-0">
+                            HARI INI
+                          </span>
+                        )}
+                      </div>
+                      {row.note && (
+                        <span className="text-[10px] text-emerald-200/75 font-medium block mt-0.5">
+                          {row.note}
                         </span>
                       )}
                     </div>
@@ -461,21 +498,21 @@ export default function Facilities() {
             <div className="space-y-2.5 text-[11px] leading-relaxed">
               <p>
                 <strong className="text-white">
-                  Sesi Pagi (08.00 – 12.00)
+                  Sesi Pagi (08.00 – 12.00 WIB)
                 </strong>{" "}
-                — Didampingi Coach Muhammad Shodiq (Jumat s/d 11.00)
+                — Didampingi Coach Muhammad Shodiq (Jumat s/d 11.00 WIB)
               </p>
               <p>
                 <strong className="text-white">
-                  Istirahat Siang (12.00 – 16.00)
+                  Istirahat Siang (12.00 – 16.00 WIB)
                 </strong>{" "}
-                — Gym tutup sementara
+                — Gym tutup sementara (Jumat mulai 11.00 WIB)
               </p>
               <p>
                 <strong className="text-white">
-                  Sesi Sore &amp; Malam (16.00 – 22.00)
+                  Sesi Sore &amp; Malam (16.00 – 23.00 WIB)
                 </strong>{" "}
-                — Didampingi Coach Muhammad Shodiq (Sabtu s/d 18.00)
+                — Didampingi Coach Muhammad Shodiq (Sabtu s/d 18.00 WIB)
               </p>
             </div>
           </div>

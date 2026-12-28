@@ -46,13 +46,41 @@ const EMPTY_SCHEDULE_MAP = {
   Minggu: [],
 };
 
-const getTodayDateString = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+const GYM_TIMEZONE = "Asia/Jakarta";
+
+const getWibDateParts = (dateObj = new Date()) => {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: GYM_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+  }).formatToParts(dateObj);
+  const map = {};
+  parts.forEach((p) => {
+    map[p.type] = p.value;
+  });
+  const weekdayIdxMap = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+  };
+  const weekdayShort = String(map.weekday || "").replace(/\./g, "");
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    dateStr: `${map.year}-${map.month}-${map.day}`,
+    dayIndex: weekdayIdxMap[weekdayShort] ?? dateObj.getDay(),
+  };
 };
+
+const getTodayDateString = (dateObj = new Date()) =>
+  getWibDateParts(dateObj).dateStr;
 
 const safeJsonParse = (raw, fallback) => {
   try {
@@ -66,8 +94,8 @@ const parseExpiryDate = (rawDate) => {
   if (!rawDate) return null;
   const str = String(rawDate).trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
-    const [y, m, d] = str.split("-").map(Number);
-    return new Date(y, m - 1, d, 23, 59, 59, 999);
+    const parsedWib = new Date(`${str}T23:59:59.999+07:00`);
+    return Number.isNaN(parsedWib.getTime()) ? null : parsedWib;
   }
   const parsed = new Date(str);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
@@ -96,118 +124,15 @@ const readCachedNutrition = (key) => {
   }
 };
 
-const resolveActiveMembershipFromSources = ({
-  profileRow,
-  latestPaidTx,
-  homeRow,
-  cachedMembership,
-}) => {
+const resolveActiveMembershipFromSources = ({ profileRow }) => {
   const now = new Date();
-
   const profileExpiry = parseExpiryDate(profileRow?.vip_until);
   const isProfileNotExpired = !profileExpiry || profileExpiry > now;
-  const profileVipActive = Boolean(profileRow?.is_vip) && isProfileNotExpired;
-
-  let txVipActive = false;
-  let txExpiryIso = null;
-  if (latestPaidTx) {
-    const txExpiry = parseExpiryDate(latestPaidTx.vip_until);
-    if (txExpiry) {
-      if (txExpiry > now) {
-        txVipActive = true;
-        txExpiryIso = txExpiry.toISOString();
-      }
-    } else if (latestPaidTx.created_at) {
-      const created = new Date(latestPaidTx.created_at);
-      if (!Number.isNaN(created.getTime())) {
-        const days = Math.max(1, Number(latestPaidTx.duration_days) || 30);
-        const computedExpiry = new Date(
-          created.getFullYear(),
-          created.getMonth(),
-          created.getDate() + days,
-          23,
-          59,
-          59,
-          999,
-        );
-        if (computedExpiry > now) {
-          txVipActive = true;
-          txExpiryIso = computedExpiry.toISOString();
-        }
-      }
-    }
-  }
-
-  const homeExpiry = parseExpiryDate(homeRow?.vip_until);
-  const homeVipActive =
-    Boolean(homeRow?.is_vip) && (!homeExpiry || homeExpiry > now);
-
-  let cacheVipActive = false;
-  let cacheExpiryIso = null;
-  if (cachedMembership && typeof cachedMembership === "object") {
-    const rawCacheExpiry =
-      cachedMembership.vip_until ||
-      cachedMembership.vipUntil ||
-      cachedMembership.expiresAt ||
-      cachedMembership.expires_at ||
-      null;
-    const parsedCacheExpiry = parseExpiryDate(rawCacheExpiry);
-    const isCacheActiveFlag =
-      cachedMembership.isVip === true ||
-      cachedMembership.is_vip === true ||
-      String(cachedMembership.status || "").toLowerCase() === "active";
-
-    if (isCacheActiveFlag && (!parsedCacheExpiry || parsedCacheExpiry > now)) {
-      cacheVipActive = true;
-      cacheExpiryIso = parsedCacheExpiry
-        ? parsedCacheExpiry.toISOString()
-        : null;
-    }
-  }
-
-  if (profileVipActive) {
-    return {
-      isVip: true,
-      vipUntil:
-        (profileExpiry ? profileExpiry.toISOString() : null) ||
-        txExpiryIso ||
-        cacheExpiryIso ||
-        null,
-      needsProfileRepair: false,
-    };
-  }
-
-  if (txVipActive) {
-    return {
-      isVip: true,
-      vipUntil: txExpiryIso,
-      needsProfileRepair: true,
-    };
-  }
-
-  if (homeVipActive) {
-    return {
-      isVip: true,
-      vipUntil:
-        (homeExpiry ? homeExpiry.toISOString() : null) ||
-        cacheExpiryIso ||
-        null,
-      needsProfileRepair: true,
-    };
-  }
-
-  if (cacheVipActive) {
-    return {
-      isVip: true,
-      vipUntil: cacheExpiryIso,
-      needsProfileRepair: true,
-    };
-  }
+  const isVip = Boolean(profileRow?.is_vip) && isProfileNotExpired;
 
   return {
-    isVip: false,
-    vipUntil: null,
-    needsProfileRepair: false,
+    isVip,
+    vipUntil: isVip && profileExpiry ? profileExpiry.toISOString() : null,
   };
 };
 
@@ -314,6 +239,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState("");
   const sessionExpiredHandledRef = useRef(false);
+  const userIdRef = useRef("");
+  useEffect(() => {
+    userIdRef.current = user.id;
+  }, [user.id]);
   const [isCheckingRole, setIsCheckingRole] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isVip, setIsVip] = useState(false);
@@ -323,42 +252,6 @@ export default function App() {
   const [suspendedAt, setSuspendedAt] = useState(null);
   const [showModal, setShowModal] = useState(false);
   const [membershipLockBanner, setMembershipLockBanner] = useState("");
-
-  const handleSessionExpired = useCallback(async () => {
-    if (sessionExpiredHandledRef.current) return;
-    sessionExpiredHandledRef.current = true;
-
-    if (user.id) {
-      sessionStorage.removeItem(`gym_role_${user.id}`);
-    }
-    sessionStorage.setItem("gym_current_view", "login");
-    window.history.replaceState(null, "", "/login");
-    setSessionExpiredMessage(
-      "Sesi Anda telah berakhir, silakan masuk kembali.",
-    );
-    setCurrentView("login");
-    setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
-    setIsAdmin(false);
-    setIsVip(false);
-    setVipUntil(null);
-    setIsSuspended(false);
-    setSuspendedReason("");
-    setSuspendedAt(null);
-
-    try {
-      const { error } = await supabase.auth.signOut();
-      if (error) {
-        console.error("Gagal mengakhiri sesi Supabase:", error);
-      }
-    } catch (error) {
-      console.error("Gagal mengakhiri sesi Supabase:", error);
-    }
-  }, [user.id]);
-
-  useEffect(() => {
-    setSessionExpiredHandler(handleSessionExpired);
-    return () => setSessionExpiredHandler(null);
-  }, [handleSessionExpired]);
 
   const [activeMenu, setActiveMenu] = useState(() => {
     const savedMenu = sessionStorage.getItem("gym_active_menu");
@@ -459,7 +352,11 @@ export default function App() {
     const updateTime = () => {
       const now = new Date();
       setCurrentTime(
-        now.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }),
+        now.toLocaleTimeString("id-ID", {
+          timeZone: GYM_TIMEZONE,
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
       );
     };
     updateTime();
@@ -470,37 +367,49 @@ export default function App() {
   // ==================== MUAT PENGUMUMAN ADMIN UNTUK LONCENG ====================
   const fetchNavbarAnnouncements = useCallback(async () => {
     try {
-      const nowIso = new Date().toISOString();
-      let { data, error } = await supabase
+      const nowMs = Date.now();
+      const { data, error } = await supabase
         .from("gym_announcements")
         .select("*")
+        .eq("is_active", true)
+        .in("target_page", ["home", "both"])
         .order("created_at", { ascending: false })
-        .limit(8);
+        .limit(30);
 
       if (error) {
-        const fallbackRes = await supabase
-          .from("announcements")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .limit(8);
-        data = fallbackRes.data;
-        error = fallbackRes.error;
+        console.error("Gagal memuat notifikasi pengumuman:", error.message);
+        return;
       }
+      if (!Array.isArray(data)) return;
 
-      if (error || !Array.isArray(data)) return;
-
-      const activeItems = data.filter((item) => {
-        if (item.is_active === false || item.status === "inactive")
-          return false;
-        const expiryField =
-          item.expires_at || item.expired_at || item.valid_until || null;
-        if (expiryField && new Date(expiryField).toISOString() < nowIso) {
-          return false;
-        }
-        return Boolean(
-          item.title || item.judul || item.content || item.message || item.isi,
-        );
-      });
+      const activeItems = data
+        .filter((item) => {
+          if (item.is_active === false || item.status === "inactive")
+            return false;
+          const targetPage = String(item.target_page || "home")
+            .toLowerCase()
+            .trim();
+          if (targetPage !== "home" && targetPage !== "both") return false;
+          const expiryField =
+            item.expires_at || item.expired_at || item.valid_until || null;
+          if (expiryField) {
+            const expiryDate = new Date(expiryField);
+            if (
+              !Number.isNaN(expiryDate.getTime()) &&
+              expiryDate.getTime() < nowMs
+            ) {
+              return false;
+            }
+          }
+          return Boolean(
+            item.title ||
+            item.judul ||
+            item.content ||
+            item.message ||
+            item.isi,
+          );
+        })
+        .slice(0, 8);
 
       setAdminAnnouncements(activeItems);
     } catch (err) {
@@ -517,11 +426,6 @@ export default function App() {
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "gym_announcements" },
-        () => fetchNavbarAnnouncements(),
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "announcements" },
         () => fetchNavbarAnnouncements(),
       )
       .subscribe();
@@ -654,14 +558,41 @@ export default function App() {
           (payload) => {
             const updated = payload?.new;
             if (!updated) return;
-            if (updated.is_suspended) {
-              setIsSuspended(true);
-              setSuspendedReason(updated.suspended_reason || "");
-              setSuspendedAt(updated.suspended_at || null);
-            } else {
-              setIsSuspended(false);
-              setSuspendedReason("");
-              setSuspendedAt(null);
+            if (Object.prototype.hasOwnProperty.call(updated, "is_suspended")) {
+              if (updated.is_suspended) {
+                setIsSuspended(true);
+                setSuspendedReason(updated.suspended_reason || "");
+                setSuspendedAt(updated.suspended_at || null);
+              } else {
+                setIsSuspended(false);
+                setSuspendedReason("");
+                setSuspendedAt(null);
+              }
+            }
+
+            const hasIsVip = Object.prototype.hasOwnProperty.call(
+              updated,
+              "is_vip",
+            );
+            const hasVipUntil = Object.prototype.hasOwnProperty.call(
+              updated,
+              "vip_until",
+            );
+            if (hasIsVip && hasVipUntil) {
+              const resolved = resolveActiveMembershipFromSources({
+                profileRow: updated,
+              });
+              setIsVip(resolved.isVip);
+              setVipUntil(resolved.vipUntil);
+              localStorage.setItem(
+                `gym_vip_${accountKey}`,
+                resolved.isVip ? "true" : "false",
+              );
+              if (resolved.isVip) {
+                setMembershipLockBanner("");
+              }
+            } else if (hasIsVip || hasVipUntil) {
+              window.dispatchEvent(new Event("gym_membership_updated"));
             }
           },
         )
@@ -674,7 +605,7 @@ export default function App() {
         supabase.removeChannel(channel);
       }
     };
-  }, [user.id, isAdmin]);
+  }, [user.id, isAdmin, accountKey]);
 
   // ==================== PANTAU OTOMATIS KEDALUWARSA VIP PUKUL 00:00 WIB ====================
   useEffect(() => {
@@ -684,7 +615,13 @@ export default function App() {
       const expiryDate = parseExpiryDate(vipUntil);
       if (expiryDate && expiryDate <= new Date()) {
         try {
-          await supabase.rpc("check_my_vip_status");
+          const { error } = await supabase.rpc("check_my_vip_status");
+          if (error) {
+            console.error(
+              "Gagal memperbarui status VIP kedaluwarsa:",
+              error.message,
+            );
+          }
         } catch (err) {
           console.error("Gagal memperbarui status VIP kedaluwarsa:", err);
         }
@@ -711,8 +648,66 @@ export default function App() {
   const homeHydratedRef = useRef(false);
   const pushTimeoutRef = useRef(null);
 
+  const handleSessionExpired = useCallback(async () => {
+    if (sessionExpiredHandledRef.current) return;
+    sessionExpiredHandledRef.current = true;
+
+    if (pushTimeoutRef.current) {
+      clearTimeout(pushTimeoutRef.current);
+      pushTimeoutRef.current = null;
+    }
+
+    const activeUserId = userIdRef.current;
+    if (activeUserId) {
+      sessionStorage.removeItem(`gym_role_${activeUserId}`);
+    }
+
+    homeHydratedRef.current = false;
+    blurFocusedDrawerElement();
+    sessionStorage.setItem("gym_current_view", "login");
+    window.history.replaceState(null, "", "/login");
+    setSessionExpiredMessage(
+      "Sesi Anda telah berakhir, silakan masuk kembali.",
+    );
+    setShowSettingsModal(false);
+    setShowModal(false);
+    setIsMobileMenuOpen(false);
+    setIsNotifOpen(false);
+    setIsMoreDropdownOpen(false);
+    setCurrentView("login");
+    setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
+    setIsAdmin(false);
+    setIsVip(false);
+    setVipUntil(null);
+    setIsSuspended(false);
+    setSuspendedReason("");
+    setSuspendedAt(null);
+    setIsCheckingRole(false);
+    setNutritionData(EMPTY_NUTRITION_DATA);
+    setLoadedAccountKey("");
+    setAdminAnnouncements([]);
+    setReadNotifIds([]);
+    setMembershipLockBanner("");
+    sessionStorage.removeItem("gym_active_menu");
+    setActiveMenu("Home");
+
+    try {
+      const { error } = await supabase.auth.signOut({ scope: "local" });
+      if (error) {
+        console.error("Gagal mengakhiri sesi Supabase:", error);
+      }
+    } catch (error) {
+      console.error("Gagal mengakhiri sesi Supabase:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    setSessionExpiredHandler(handleSessionExpired);
+    return () => setSessionExpiredHandler(null);
+  }, [handleSessionExpired]);
+
   const pushHomeStateToCloud = useCallback(async (userId, key) => {
-    if (!userId || !key || key === "guest") return;
+    if (!userId || !key || key === "guest") return false;
 
     const rawWeekStreak = safeJsonParse(
       localStorage.getItem(`gym_week_streak_${key}`),
@@ -754,12 +749,16 @@ export default function App() {
           }
         : EMPTY_SCHEDULE_MAP;
 
+    const isWaterToday =
+      localStorage.getItem(`gym_water_date_${key}`) === getTodayDateString();
     const payload = {
       user_id: userId,
-      water_intake: Math.max(
-        0,
-        Number(localStorage.getItem(`gym_water_intake_${key}`) || 0),
-      ),
+      water_intake: isWaterToday
+        ? Math.max(
+            0,
+            Number(localStorage.getItem(`gym_water_intake_${key}`) || 0),
+          )
+        : 0,
       target_water: Math.max(
         100,
         Number(localStorage.getItem(`gym_target_water_${key}`) || 2500),
@@ -768,7 +767,6 @@ export default function App() {
       week_streak_id: localStorage.getItem(`gym_week_streak_id_${key}`) || null,
       workout_dates: normalizedWorkoutDates,
       user_schedule: normalizedSchedule,
-      is_vip: localStorage.getItem(`gym_vip_${key}`) === "true",
       vip_streak: Math.max(
         0,
         Number(localStorage.getItem(`gym_vip_streak_${key}`) || 0),
@@ -782,7 +780,9 @@ export default function App() {
 
     if (error) {
       console.error("Gagal menyimpan state Home ke Supabase:", error.message);
+      return false;
     }
+    return true;
   }, []);
 
   const schedulePushHomeToCloud = useCallback(
@@ -809,84 +809,43 @@ export default function App() {
   const refreshMembershipStatus = useCallback(async () => {
     if (!user.id || isAdmin) return;
     try {
-      const [adminProfileRes, latestPayRes, homeRes] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select(
-            "is_vip, vip_until, is_suspended, suspended_reason, suspended_at",
-          )
-          .eq("id", user.id)
-          .maybeSingle(),
-        supabase
-          .from("gym_payments")
-          .select("plan_name, duration_days, vip_until, created_at, status")
-          .eq("user_id", user.id)
-          .order("created_at", { ascending: false })
-          .limit(5),
-        supabase
-          .from("user_home_states")
-          .select("is_vip")
-          .eq("user_id", user.id)
-          .maybeSingle(),
-      ]);
+      const { data: profileData, error: profileError } = await supabase
+        .from("profiles")
+        .select(
+          "is_vip, vip_until, is_suspended, suspended_reason, suspended_at",
+        )
+        .eq("id", user.id)
+        .maybeSingle();
 
-      if (adminProfileRes?.data?.is_suspended) {
-        setIsSuspended(true);
-        setSuspendedReason(adminProfileRes.data.suspended_reason || "");
-        setSuspendedAt(adminProfileRes.data.suspended_at || null);
+      if (profileError) {
+        console.error(
+          "Gagal menyegarkan status membership:",
+          profileError.message,
+        );
         return;
-      } else if (adminProfileRes?.data) {
+      }
+
+      if (profileData?.is_suspended) {
+        setIsSuspended(true);
+        setSuspendedReason(profileData.suspended_reason || "");
+        setSuspendedAt(profileData.suspended_at || null);
+        return;
+      } else if (profileData) {
         setIsSuspended(false);
         setSuspendedReason("");
         setSuspendedAt(null);
       }
 
-      const validStatuses = [
-        "verified",
-        "settlement",
-        "capture",
-        "paid",
-        "success",
-        "active",
-      ];
-      const latestPaidTx = Array.isArray(latestPayRes?.data)
-        ? latestPayRes.data.find((tx) =>
-            validStatuses.includes(
-              String(tx.status || "")
-                .toLowerCase()
-                .trim(),
-            ),
-          )
-        : null;
-
-      const cachedMembership = safeJsonParse(
-        localStorage.getItem(`gym_membership_${accountKey}`),
-        null,
-      );
-
       const resolved = resolveActiveMembershipFromSources({
-        profileRow: adminProfileRes?.data,
-        latestPaidTx,
-        homeRow: homeRes?.data,
-        cachedMembership,
+        profileRow: profileData,
       });
-
-      if (resolved.needsProfileRepair && resolved.isVip) {
-        await supabase
-          .from("profiles")
-          .update({
-            is_vip: true,
-            ...(resolved.vipUntil ? { vip_until: resolved.vipUntil } : {}),
-          })
-          .eq("id", user.id);
-      }
 
       localStorage.setItem(
         `gym_vip_${accountKey}`,
         resolved.isVip ? "true" : "false",
       );
       setIsVip(resolved.isVip);
-      setVipUntil(resolved.isVip ? resolved.vipUntil : null);
+      setVipUntil(resolved.vipUntil);
       if (resolved.isVip) {
         setMembershipLockBanner("");
       }
@@ -897,7 +856,6 @@ export default function App() {
 
   useEffect(() => {
     const handleMembershipUpdated = () => {
-      setIsVip(true);
       setMembershipLockBanner("");
       refreshMembershipStatus();
     };
@@ -927,17 +885,23 @@ export default function App() {
         if (isMounted) setIsVip(false);
       }
 
+      if (isMounted) {
+        setLoadedAccountKey("");
+        setVipUntil(null);
+      }
+
       const cachedLocal = readCachedNutrition(accountKey);
       if (isMounted && cachedLocal) {
         setNutritionData(cachedLocal);
-      } else if (isMounted && !user.id) {
+      } else if (isMounted) {
         setNutritionData(EMPTY_NUTRITION_DATA);
       }
 
+      let homeCloudLoaded = false;
       if (user.id) {
         try {
           const todayStr = getTodayDateString();
-          const [profileRes, logsRes, homeRes, adminProfileRes, latestPayRes] =
+          const [profileRes, logsRes, homeRes, adminProfileRes] =
             await Promise.all([
               supabase
                 .from("user_nutrition_profiles")
@@ -962,14 +926,6 @@ export default function App() {
                 )
                 .eq("id", user.id)
                 .maybeSingle(),
-              supabase
-                .from("gym_payments")
-                .select(
-                  "plan_name, duration_days, vip_until, created_at, status",
-                )
-                .eq("user_id", user.id)
-                .order("created_at", { ascending: false })
-                .limit(5),
             ]);
 
           if (!isMounted) return;
@@ -1034,72 +990,41 @@ export default function App() {
             });
           }
 
-          const validStatuses = [
-            "verified",
-            "settlement",
-            "capture",
-            "paid",
-            "success",
-            "active",
-          ];
-          const latestPaidTx = Array.isArray(latestPayRes?.data)
-            ? latestPayRes.data.find((tx) =>
-                validStatuses.includes(
-                  String(tx.status || "")
-                    .toLowerCase()
-                    .trim(),
-                ),
-              )
-            : null;
+          if (!adminProfileRes?.error) {
+            const resolvedMembership = resolveActiveMembershipFromSources({
+              profileRow: adminProfileRes?.data,
+            });
 
-          const cachedMembership = safeJsonParse(
-            localStorage.getItem(`gym_membership_${accountKey}`),
-            null,
-          );
-
-          const resolvedMembership = resolveActiveMembershipFromSources({
-            profileRow: adminProfileRes?.data,
-            latestPaidTx,
-            homeRow: homeRes?.data,
-            cachedMembership,
-          });
-
-          if (
-            resolvedMembership.needsProfileRepair &&
-            resolvedMembership.isVip
-          ) {
-            await supabase
-              .from("profiles")
-              .update({
-                is_vip: true,
-                ...(resolvedMembership.vipUntil
-                  ? { vip_until: resolvedMembership.vipUntil }
-                  : {}),
-              })
-              .eq("id", user.id);
+            localStorage.setItem(
+              `gym_vip_${accountKey}`,
+              resolvedMembership.isVip ? "true" : "false",
+            );
+            setIsVip(resolvedMembership.isVip);
+            setVipUntil(
+              resolvedMembership.isVip ? resolvedMembership.vipUntil : null,
+            );
           }
 
-          const hasExplicitDbDenial =
-            (adminProfileRes?.data && adminProfileRes.data.is_vip === false) ||
-            (homeRes?.data && homeRes.data.is_vip === false);
-          const serverVip =
-            resolvedMembership.isVip || (initialVip && !hasExplicitDbDenial);
-
-          localStorage.setItem(
-            `gym_vip_${accountKey}`,
-            serverVip ? "true" : "false",
-          );
-          setIsVip(serverVip);
-          setVipUntil(serverVip ? resolvedMembership.vipUntil : null);
-
           if (!homeRes.error && homeRes.data) {
+            homeCloudLoaded = true;
             const h = homeRes.data;
 
+            const updatedDate = h.updated_at ? new Date(h.updated_at) : null;
+            const updatedDateStr =
+              updatedDate && !Number.isNaN(updatedDate.getTime())
+                ? getTodayDateString(updatedDate)
+                : null;
+
             if (typeof h.water_intake === "number") {
+              const validWater =
+                updatedDateStr && updatedDateStr !== todayStr
+                  ? 0
+                  : Math.max(0, h.water_intake);
               localStorage.setItem(
                 `gym_water_intake_${accountKey}`,
-                String(Math.max(0, h.water_intake)),
+                String(validWater),
               );
+              localStorage.setItem(`gym_water_date_${accountKey}`, todayStr);
             }
             if (typeof h.target_water === "number") {
               localStorage.setItem(
@@ -1153,7 +1078,7 @@ export default function App() {
             window.dispatchEvent(new Event("storage"));
             window.dispatchEvent(new Event("gym_home_sync"));
           } else if (!homeRes.error && !homeRes.data) {
-            await pushHomeStateToCloud(user.id, accountKey);
+            homeCloudLoaded = await pushHomeStateToCloud(user.id, accountKey);
           }
         } catch (err) {
           console.error("Gagal memuat data dari Supabase:", err);
@@ -1161,7 +1086,7 @@ export default function App() {
       }
 
       if (isMounted) {
-        homeHydratedRef.current = true;
+        homeHydratedRef.current = homeCloudLoaded;
         setLoadedAccountKey(accountKey);
         setNotifTick((t) => t + 1);
       }
@@ -1204,9 +1129,18 @@ export default function App() {
   useEffect(() => {
     if (!user.id || accountKey === "guest" || isAdmin) return;
 
-    const handleLocalHomeChange = () => {
-      schedulePushHomeToCloud(400);
+    const handleLocalHomeChange = (event) => {
       setNotifTick((t) => t + 1);
+      if (
+        event?.detail?.source === "home" ||
+        event?.detail?.source === "training"
+      ) {
+        return;
+      }
+      if (event?.type === "storage" && event.key) {
+        return;
+      }
+      schedulePushHomeToCloud(400);
     };
 
     window.addEventListener("storage", handleLocalHomeChange);
@@ -1240,18 +1174,8 @@ export default function App() {
   useEffect(() => {
     if (loadedAccountKey === accountKey && accountKey !== "guest" && !isAdmin) {
       localStorage.setItem(`gym_vip_${accountKey}`, isVip ? "true" : "false");
-      if (user.id && homeHydratedRef.current) {
-        schedulePushHomeToCloud(200);
-      }
     }
-  }, [
-    isVip,
-    accountKey,
-    loadedAccountKey,
-    user.id,
-    isAdmin,
-    schedulePushHomeToCloud,
-  ]);
+  }, [isVip, accountKey, loadedAccountKey, isAdmin]);
 
   // ==================== PENGECEKAN SESSION SUPABASE ====================
   useEffect(() => {
@@ -1346,6 +1270,10 @@ export default function App() {
         if (event === "TOKEN_REFRESHED") {
           return;
         }
+        if (event === "SIGNED_IN") {
+          sessionExpiredHandledRef.current = false;
+          setSessionExpiredMessage("");
+        }
         const extracted = extractUserFromSession(session.user);
         syncAvatarCache(session.user);
         setUser((prev) =>
@@ -1400,29 +1328,53 @@ export default function App() {
     if (pushTimeoutRef.current) {
       clearTimeout(pushTimeoutRef.current);
     }
-    if (user.id && accountKey !== "guest" && !isAdmin) {
+    if (
+      user.id &&
+      accountKey !== "guest" &&
+      !isAdmin &&
+      homeHydratedRef.current
+    ) {
       await pushHomeStateToCloud(user.id, accountKey);
     }
     if (user.id) {
       sessionStorage.removeItem(`gym_role_${user.id}`);
     }
-    await supabase.auth.signOut();
-    sessionStorage.removeItem("gym_active_menu");
-    sessionStorage.setItem("gym_current_view", "landing");
-    setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
-    setIsAdmin(false);
-    setIsSuspended(false);
-    setSuspendedReason("");
-    setSuspendedAt(null);
-    setActiveMenu("Home");
-    setCurrentView("landing");
+    homeHydratedRef.current = false;
+    try {
+      await supabase.auth.signOut();
+    } catch (err) {
+      console.error("Gagal logout dari Supabase:", err);
+    } finally {
+      sessionStorage.removeItem("gym_active_menu");
+      sessionStorage.setItem("gym_current_view", "landing");
+      setShowSettingsModal(false);
+      setShowModal(false);
+      setIsMobileMenuOpen(false);
+      setIsNotifOpen(false);
+      setIsMoreDropdownOpen(false);
+      setMembershipLockBanner("");
+      setAdminAnnouncements([]);
+      setReadNotifIds([]);
+      setUser({ id: "", email: "", fullName: "User", avatarUrl: "" });
+      setIsAdmin(false);
+      setIsVip(false);
+      setVipUntil(null);
+      setIsSuspended(false);
+      setSuspendedReason("");
+      setSuspendedAt(null);
+      setNutritionData(EMPTY_NUTRITION_DATA);
+      setLoadedAccountKey("");
+      setActiveMenu("Home");
+      setCurrentView("landing");
+    }
   };
 
   // ==================== DAFTAR NOTIFIKASI LONCENG ====================
   const notificationsList = useMemo(() => {
     const items = [];
-    const todayStr = getTodayDateString();
     const now = new Date();
+    const wibNow = getWibDateParts(now);
+    const todayStr = wibNow.dateStr;
     const fullDays = [
       "Minggu",
       "Senin",
@@ -1432,15 +1384,26 @@ export default function App() {
       "Jumat",
       "Sabtu",
     ];
-    const todayName = fullDays[now.getDay()];
+    const todayName = fullDays[wibNow.dayIndex];
 
     // 1. Pengumuman dari Admin
     adminAnnouncements.forEach((ann, idx) => {
       const id = `ann_${ann.id ?? idx}`;
+      const rawTag = String(
+        ann.tag || ann.type || ann.category || "PENGUMUMAN",
+      ).toUpperCase();
+      const badgeTone =
+        rawTag.includes("PENTING") ||
+        rawTag.includes("LIBUR") ||
+        rawTag.includes("DARURAT")
+          ? "red"
+          : rawTag.includes("PROMO")
+            ? "amber"
+            : "emerald";
       items.push({
         id,
-        badge: "PENGUMUMAN",
-        badgeTone: "emerald",
+        badge: rawTag,
+        badgeTone,
         title: ann.title || ann.judul || "Info dari Admin Gym",
         desc: ann.content || ann.message || ann.isi || "",
         targetMenu: "Home",
@@ -1518,20 +1481,29 @@ export default function App() {
     }
 
     if (Array.isArray(savedDates) && savedDates.length > 0 && !completedToday) {
-      const sorted = [...savedDates].sort();
-      const lastDateStr = sorted[sorted.length - 1];
-      if (lastDateStr && /^\d{4}-\d{2}-\d{2}$/.test(lastDateStr)) {
+      const validPastDates = savedDates
+        .filter(
+          (d) =>
+            typeof d === "string" &&
+            /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+            d < todayStr,
+        )
+        .sort();
+      const lastDateStr = validPastDates[validPastDates.length - 1];
+      if (lastDateStr) {
         const [ly, lm, ld] = lastDateStr.split("-").map(Number);
         const lastUtc = Date.UTC(ly, lm - 1, ld);
-        const todayUtc = Date.UTC(
-          now.getFullYear(),
-          now.getMonth(),
-          now.getDate(),
-        );
-        const missedDays = Math.max(
-          0,
-          Math.round((todayUtc - lastUtc) / 86400000) - 1,
-        );
+        const todayUtc = Date.UTC(wibNow.year, wibNow.month - 1, wibNow.day);
+        let missedDays = 0;
+        for (
+          let cursor = lastUtc + 86400000;
+          cursor < todayUtc;
+          cursor += 86400000
+        ) {
+          if (new Date(cursor).getUTCDay() !== 0) {
+            missedDays += 1;
+          }
+        }
         if (missedDays === 2) {
           items.push({
             id: `streak_warning_${todayStr}`,
@@ -1548,9 +1520,11 @@ export default function App() {
     }
 
     // 4. Pengingat Hidrasi Harian
-    const waterNow = Number(
-      localStorage.getItem(`gym_water_intake_${accountKey}`) || 0,
-    );
+    const isWaterToday =
+      localStorage.getItem(`gym_water_date_${accountKey}`) === todayStr;
+    const waterNow = isWaterToday
+      ? Number(localStorage.getItem(`gym_water_intake_${accountKey}`) || 0)
+      : 0;
     const waterGoal = Number(
       localStorage.getItem(`gym_target_water_${accountKey}`) || 2500,
     );
@@ -1742,9 +1716,9 @@ export default function App() {
   );
 
   const userAvatarSrc =
-    user.avatarUrl !== undefined
-      ? user.avatarUrl
-      : (user.id && localStorage.getItem(`gym_avatar_${user.id}`)) || "";
+    user.avatarUrl ||
+    (user.id && localStorage.getItem(`gym_avatar_${user.id}`)) ||
+    "";
   const userInitials = user.fullName
     ? user.fullName.substring(0, 2).toUpperCase()
     : "US";
@@ -1821,6 +1795,7 @@ export default function App() {
         return (
           <Training
             isVip={isVip}
+            isSuspended={isSuspended}
             userId={user.id}
             accountKey={accountKey}
             onRestrictedClick={handleRestrictedClick}
@@ -2066,7 +2041,7 @@ export default function App() {
               LIVE
             </span>
             <span className="text-stone-800 tabular-nums">
-              {currentTime || "22.00"}
+              {currentTime || "--:--"}
             </span>
           </div>
 

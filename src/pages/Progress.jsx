@@ -125,10 +125,14 @@ export default function Progress({
 
   const categoryDropdownRef = useRef(null);
   const hasAutoSelectedMetricRef = useRef(false);
+  const fetchVersionRef = useRef(0);
+
+  const toastTimerRef = useRef(null);
 
   const showToast = useCallback((msg) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(""), 3000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(""), 3000);
   }, []);
 
   useEffect(() => {
@@ -156,10 +160,11 @@ export default function Progress({
   }, [logToDelete, deletingId]);
 
   useEffect(() => {
-    if (userId) {
-      setAuthUserId(userId);
-    }
-  }, [userId]);
+    fetchVersionRef.current += 1;
+    setAuthUserId(userId || null);
+    setLogs([]);
+    hasAutoSelectedMetricRef.current = false;
+  }, [userId, accountKey]);
 
   const getKeyVariants = useCallback(() => {
     return Array.from(
@@ -225,11 +230,10 @@ export default function Progress({
   }, [getKeyVariants]);
 
   const syncProgressLogs = useCallback(async () => {
+    const reqVersion = ++fetchVersionRef.current;
     setIsLoading(true);
     const cached = readLocalLogs();
-    if (cached.length > 0) {
-      setLogs(cached);
-    }
+    setLogs(cached);
 
     try {
       let activeUid = userId || authUserId;
@@ -237,6 +241,7 @@ export default function Progress({
         const {
           data: { user },
         } = await supabase.auth.getUser();
+        if (reqVersion !== fetchVersionRef.current) return;
         activeUid = user?.id || null;
         if (activeUid) {
           setAuthUserId(activeUid);
@@ -251,18 +256,20 @@ export default function Progress({
           .order("workout_date", { ascending: false })
           .order("id", { ascending: false });
 
+        if (reqVersion !== fetchVersionRef.current) return;
+
         if (!error && Array.isArray(data)) {
           const mapped = data.map(mapRowToProgressLog);
           setLogs(mapped);
           persistLocalLogs(mapped);
-          setIsLoading(false);
-          return;
         }
       }
     } catch (err) {
       console.error("Gagal menyinkronkan progres latihan:", err);
     } finally {
-      setIsLoading(false);
+      if (reqVersion === fetchVersionRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [userId, authUserId, readLocalLogs, persistLocalLogs]);
 
@@ -373,6 +380,9 @@ export default function Progress({
       persistLocalLogs(updated);
       setLogToDelete(null);
       showToast("Catatan latihan berhasil dihapus.");
+      window.dispatchEvent(
+        new CustomEvent("gym_home_sync", { detail: { source: "progress" } }),
+      );
     } catch (err) {
       console.error("Gagal menghapus log progres:", err);
       showToast("Terjadi kendala saat menghapus catatan.");
@@ -562,8 +572,6 @@ export default function Progress({
 
     if (chartTimeframe === "7_sessions") {
       sortedChronological = sortedChronological.slice(-7);
-    } else if (chartTimeframe === "all") {
-      sortedChronological = sortedChronological.slice(-20);
     }
 
     return sortedChronological.map((entry) => {
@@ -1296,14 +1304,13 @@ export default function Progress({
                   }`}
                 >
                   <div className="overflow-hidden divide-y divide-stone-100 border-t border-stone-100">
-                    {isLogsExpanded &&
-                      extraLogs.map((item, idx) =>
-                        renderDesktopLogRow(
-                          item,
-                          Math.min(idx * 35, 220),
-                          true,
-                        ),
-                      )}
+                    {extraLogs.map((item, idx) =>
+                      renderDesktopLogRow(
+                        item,
+                        Math.min(idx * 35, 220),
+                        isLogsExpanded,
+                      ),
+                    )}
                   </div>
                 </div>
               )}
@@ -1322,14 +1329,13 @@ export default function Progress({
                   }`}
                 >
                   <div className="overflow-hidden space-y-2.5 pt-0.5">
-                    {isLogsExpanded &&
-                      extraLogs.map((item, idx) =>
-                        renderMobileLogCard(
-                          item,
-                          Math.min(idx * 35, 220),
-                          true,
-                        ),
-                      )}
+                    {extraLogs.map((item, idx) =>
+                      renderMobileLogCard(
+                        item,
+                        Math.min(idx * 35, 220),
+                        isLogsExpanded,
+                      ),
+                    )}
                   </div>
                 </div>
               )}

@@ -9,14 +9,70 @@ import jsQR from "jsqr";
 import { supabase } from "../lib/supabaseClient";
 
 const INACTIVITY_LIMIT_MS = 2 * 60 * 60 * 1000; // 2 jam tanpa aktivitas -> auto check-out
-const GYM_OPEN_HOUR = 7; // Buka pukul 07.00
-const GYM_CLOSE_HOUR = 23; // Tutup pukul 23.00
+// 0 = Minggu, 1–4 = Senin–Kamis, 5 = Jumat, 6 = Sabtu (satuan menit dari 00.00)
+const GYM_SCHEDULE = {
+  0: [], // Minggu: Tutup (Latihan di rumah / gym lain)
+  1: [
+    [8 * 60, 12 * 60],
+    [16 * 60, 23 * 60],
+  ],
+  2: [
+    [8 * 60, 12 * 60],
+    [16 * 60, 23 * 60],
+  ],
+  3: [
+    [8 * 60, 12 * 60],
+    [16 * 60, 23 * 60],
+  ],
+  4: [
+    [8 * 60, 12 * 60],
+    [16 * 60, 23 * 60],
+  ],
+  5: [
+    [8 * 60, 11 * 60],
+    [16 * 60, 23 * 60],
+  ], // Jumat
+  6: [
+    [8 * 60, 12 * 60],
+    [16 * 60, 18 * 60],
+  ], // Sabtu
+};
+
+const getWibParts = (dateInput = new Date()) => {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jakarta",
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+
+  const map = {};
+  parts.forEach((p) => {
+    map[p.type] = p.value;
+  });
+
+  const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const hourNum = Number(map.hour) % 24;
+  return {
+    day: dayMap[map.weekday] ?? d.getDay(),
+    year: map.year,
+    month: map.month,
+    dayOfMonth: map.day,
+    hour: hourNum,
+    minute: Number(map.minute),
+    hourStr: String(hourNum).padStart(2, "0"),
+    minuteStr: map.minute,
+  };
+};
 
 const getLocalDateKey = (dateObj = new Date()) => {
-  const year = dateObj.getFullYear();
-  const month = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const day = String(dateObj.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  const { year, month, dayOfMonth } = getWibParts(dateObj);
+  return `${year}-${month}-${dayOfMonth}`;
 };
 
 const normalizeDateKey = (rawVal) => {
@@ -33,9 +89,8 @@ const normalizeDateKey = (rawVal) => {
 };
 
 const formatCleanTime = (dateObj = new Date()) => {
-  const hours = String(dateObj.getHours()).padStart(2, "0");
-  const mins = String(dateObj.getMinutes()).padStart(2, "0");
-  return `${hours}.${mins}`;
+  const { hourStr, minuteStr } = getWibParts(dateObj);
+  return `${hourStr}.${minuteStr}`;
 };
 
 const formatTimeWIB = (isoOrDate) => {
@@ -50,13 +105,13 @@ const formatTimeWIB = (isoOrDate) => {
   }
   const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(d.getTime())) return "--.-- WIB";
-  const hours = String(d.getHours()).padStart(2, "0");
-  const mins = String(d.getMinutes()).padStart(2, "0");
-  return `${hours}.${mins} WIB`;
+  const { hourStr, minuteStr } = getWibParts(d);
+  return `${hourStr}.${minuteStr} WIB`;
 };
 
 const formatLongDateID = (dateObj = new Date()) => {
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: "Asia/Jakarta",
     weekday: "long",
     day: "numeric",
     month: "long",
@@ -76,6 +131,9 @@ const formatMethodDisplayLabel = (rawMethod) => {
   }
   if (
     m === "home_workout" ||
+    m === "sunday_weekly_code" ||
+    m.includes("sunday") ||
+    m.includes("weekly") ||
     m.includes("home workout") ||
     m.includes("mandiri")
   ) {
@@ -128,11 +186,10 @@ const generateSundayMemberCode = (seedStr, dateKey) => {
   return `HW-${token}`;
 };
 
-// Menentukan status operasional absensi berdasarkan hari & jam
+// Menentukan status operasional absensi berdasarkan hari & jam (jadwal 2 sesi)
 const getGymOperationalStatus = (now = new Date()) => {
-  const day = now.getDay(); // 0 = Minggu, 1 = Senin, ..., 6 = Sabtu
-  const hour = now.getHours();
-
+  const { day, hour, minute } = getWibParts(now); // 0 = Minggu, 1 = Senin, ..., 6 = Sabtu (WIB)
+  const currentMinutes = hour * 60 + minute;
   // Khusus Hari Minggu -> Mode Home Workout (terbuka sepanjang hari Minggu)
   if (day === 0) {
     return {
@@ -143,8 +200,13 @@ const getGymOperationalStatus = (now = new Date()) => {
     };
   }
 
-  // Senin - Sabtu di luar jam 07.00 - 23.00 -> Tutup
-  if (hour < GYM_OPEN_HOUR || hour >= GYM_CLOSE_HOUR) {
+  // Senin - Sabtu sesuai sesi pada GYM_SCHEDULE
+  const todaySessions = GYM_SCHEDULE[day] || [];
+  const isOpenNow = todaySessions.some(
+    ([start, end]) => currentMinutes >= start && currentMinutes < end,
+  );
+
+  if (!isOpenNow) {
     return {
       mode: "closed_hours",
       isSunday: false,
@@ -153,7 +215,6 @@ const getGymOperationalStatus = (now = new Date()) => {
     };
   }
 
-  // Senin - Sabtu pukul 07.00 - 23.00 -> Absensi Reguler Gym
   return {
     mode: "regular_gym",
     isSunday: false,
@@ -229,6 +290,7 @@ export default function Attendance({
 }) {
   const [authUser, setAuthUser] = useState(null);
   const prevUidRef = useRef(null);
+  const loadSeqRef = useRef(0);
   const [activeMode, setActiveMode] = useState("qr"); // "qr" | "code"
   const [codeDigits, setCodeDigits] = useState("GYM-");
   const [sundayCodeInput, setSundayCodeInput] = useState("HW-");
@@ -245,12 +307,22 @@ export default function Attendance({
   const [feedbackError, setFeedbackError] = useState("");
   const [feedbackSuccess, setFeedbackSuccess] = useState("");
   const [redirectNotice, setRedirectNotice] = useState(() => {
-    const msg = sessionStorage.getItem("gym_checkin_required_notice") || "";
-    if (msg) {
-      sessionStorage.removeItem("gym_checkin_required_notice");
+    try {
+      return sessionStorage.getItem("gym_checkin_required_notice") || "";
+    } catch {
+      return "";
     }
-    return msg;
   });
+
+  useEffect(() => {
+    if (redirectNotice) {
+      try {
+        sessionStorage.removeItem("gym_checkin_required_notice");
+      } catch {
+        // Abaikan jika sessionStorage tidak tersedia
+      }
+    }
+  }, [redirectNotice]);
 
   // State Kamera QR
   const [isCameraActive, setIsCameraActive] = useState(false);
@@ -259,6 +331,8 @@ export default function Attendance({
   const streamRef = useRef(null);
   const scanIntervalRef = useRef(null);
   const isProcessingScanRef = useRef(false);
+  const cameraSessionRef = useRef(0);
+  const cameraPlayTimerRef = useRef(null);
 
   // State GPS Lokasi Gym
   const [gpsStatus, setGpsStatus] = useState("checking");
@@ -304,15 +378,19 @@ export default function Attendance({
   }, [resolvedUid, storageKey, accountKey]);
 
   const memberId = (() => {
-    const savedId = localStorage.getItem(`gym_member_id_${storageKey}`);
-    if (savedId && /^GYM-\d+$/.test(savedId)) return savedId;
+    try {
+      const savedId = localStorage.getItem(`gym_member_id_${storageKey}`);
+      if (savedId && /^GYM-\d+$/.test(savedId)) return savedId;
+    } catch {
+      // Abaikan jika storage tidak tersedia
+    }
     const generated = generateConsistentMemberId(
       resolvedUid || resolvedDisplayName || storageKey,
     );
     try {
       localStorage.setItem(`gym_member_id_${storageKey}`, generated);
     } catch {
-      // Abaikan jika storage penuh
+      // Abaikan jika storage penuh / diblokir
     }
     return generated;
   })();
@@ -373,6 +451,11 @@ export default function Attendance({
 
   // Hentikan kamera QR secara aman
   const stopQrCamera = useCallback(() => {
+    cameraSessionRef.current += 1;
+    if (cameraPlayTimerRef.current) {
+      clearTimeout(cameraPlayTimerRef.current);
+      cameraPlayTimerRef.current = null;
+    }
     if (scanIntervalRef.current) {
       clearInterval(scanIntervalRef.current);
       scanIntervalRef.current = null;
@@ -488,53 +571,64 @@ export default function Attendance({
 
   // Helper update status check-out di Supabase secara aman
   const updateCheckoutInSupabase = useCallback(
-    async (filterCol, filterVal, nowIso, reason) => {
-      const { error } = await supabase
+    async (filterCol, filterVal, nowIso, reason, dateFilter = null) => {
+      let query = supabase
         .from("gym_attendance_logs")
         .update({
           status: "checked_out",
-          check_out_time: nowIso,
           checked_out_at: nowIso,
           exit_reason: reason,
         })
         .eq(filterCol, filterVal)
         .eq("status", "inside");
 
-      if (error) {
-        await supabase
-          .from("gym_attendance_logs")
-          .update({
-            status: "checked_out",
-            checked_out_at: nowIso,
-            exit_reason: reason,
-          })
-          .eq(filterCol, filterVal)
-          .eq("status", "inside");
+      if (dateFilter) {
+        query = query.eq("check_in_date", dateFilter);
       }
+
+      const { data: updatedRows, error } = await query.select(
+        "id, status, checked_out_at, exit_reason",
+      );
+      if (error) {
+        console.error("Gagal memperbarui check-out:", error.message);
+        return { ok: false, alreadyCheckedOut: false, error };
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        return { ok: true, alreadyCheckedOut: true, error: null };
+      }
+      return {
+        ok: true,
+        alreadyCheckedOut: false,
+        row: updatedRows[0],
+        error: null,
+      };
     },
     [],
   );
 
   // Ambil data user Supabase & sinkronkan riwayat kehadiran
   const loadAttendanceData = useCallback(async () => {
+    const reqSeq = ++loadSeqRef.current;
     setIsLoadingLogs(true);
     try {
       const {
         data: { user },
       } = await supabase.auth.getUser();
+      if (reqSeq !== loadSeqRef.current) return;
+
       setAuthUser(user || null);
       if (user?.id) {
         prevUidRef.current = user.id;
       }
 
-      const activeUid = user?.id || userId || null;
+      const activeUid = user?.id || null;
 
       if (activeUid) {
         const suspendStatus = await verifyAccountNotSuspended(activeUid);
+        if (reqSeq !== loadSeqRef.current) return;
         if (suspendStatus.suspended) {
           stopQrCamera();
           setFeedbackError(suspendStatus.reason);
-          setIsLoadingLogs(false);
           return;
         }
       }
@@ -544,19 +638,23 @@ export default function Attendance({
       // Muat cache lokal terlebih dahulu agar tampilan instan
       let cached = [];
       for (const k of getKeyVariants()) {
-        const parsed = safeParseJson(
-          localStorage.getItem(`gym_attendance_${k}`),
-          [],
-        );
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          cached = parsed.map((item) => ({
-            ...item,
-            date: normalizeDateKey(item.date),
-          }));
-          break;
+        try {
+          const parsed = safeParseJson(
+            localStorage.getItem(`gym_attendance_${k}`),
+            [],
+          );
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            cached = parsed.map((item) => ({
+              ...item,
+              date: normalizeDateKey(item.date),
+            }));
+            break;
+          }
+        } catch {
+          // Abaikan jika storage tidak tersedia
         }
       }
-      if (cached.length > 0) {
+      if (cached.length > 0 && reqSeq === loadSeqRef.current) {
         setAttendanceLogs(cached);
       }
 
@@ -566,6 +664,8 @@ export default function Attendance({
           .select("*")
           .eq("user_id", activeUid)
           .order("id", { ascending: false });
+
+        if (reqSeq !== loadSeqRef.current) return;
 
         if (!error && Array.isArray(rows)) {
           const normalized = rows.map((row) => ({
@@ -584,52 +684,57 @@ export default function Attendance({
             (item) => item.date === currentTodayStr && item.status === "inside",
           );
           if (todayActive) {
-            const lastActRaw =
-              localStorage.getItem(
+            const checkedInMs = new Date(todayActive.checkedInAt).getTime();
+            let savedActRaw = null;
+            try {
+              savedActRaw = localStorage.getItem(
                 `gym_last_activity_${activeUid.toLowerCase()}`,
-              ) || todayActive.checkedInAt;
-            const lastActMs = Number(lastActRaw)
-              ? Number(lastActRaw)
-              : new Date(lastActRaw).getTime();
+              );
+            } catch {
+              savedActRaw = null;
+            }
+            const savedActMs = savedActRaw
+              ? Number(savedActRaw) || new Date(savedActRaw).getTime()
+              : NaN;
+            const lastActMs = !Number.isNaN(checkedInMs)
+              ? !Number.isNaN(savedActMs)
+                ? Math.max(savedActMs, checkedInMs)
+                : checkedInMs
+              : savedActMs;
 
             if (
               !Number.isNaN(lastActMs) &&
               Date.now() - lastActMs >= INACTIVITY_LIMIT_MS
             ) {
               const nowIso = new Date().toISOString();
-              await updateCheckoutInSupabase(
+              const res = await updateCheckoutInSupabase(
                 "id",
                 todayActive.id,
                 nowIso,
                 "inactivity_2h",
               );
 
-              todayActive.status = "checked_out";
-              todayActive.checkedOutAt = nowIso;
-              todayActive.exitReason = "inactivity_2h";
+              if (reqSeq !== loadSeqRef.current) return;
+
+              if (res.ok && !res.alreadyCheckedOut) {
+                todayActive.status = "checked_out";
+                todayActive.checkedOutAt = res.row?.checked_out_at || nowIso;
+                todayActive.exitReason =
+                  res.row?.exit_reason || "inactivity_2h";
+              }
             }
           }
 
-          // Pertahankan data absen hari ini dari cache jika policy SELECT Supabase belum aktif
-          const cachedToday = cached.find(
-            (item) => item.date === currentTodayStr,
-          );
-          const serverHasToday = normalized.some(
-            (item) => item.date === currentTodayStr,
-          );
-          const finalLogs =
-            !serverHasToday && cachedToday
-              ? [cachedToday, ...normalized]
-              : normalized;
-
-          setAttendanceLogs(finalLogs);
-          writeLocalAttendance(finalLogs);
+          setAttendanceLogs(normalized);
+          writeLocalAttendance(normalized);
         }
       }
     } catch (err) {
       console.error("Gagal memuat data kehadiran:", err);
     } finally {
-      setIsLoadingLogs(false);
+      if (reqSeq === loadSeqRef.current) {
+        setIsLoadingLogs(false);
+      }
     }
   }, [
     userId,
@@ -701,44 +806,68 @@ export default function Attendance({
     if (!isInsideGymToday || !todayAttendance) return undefined;
 
     const timer = setInterval(async () => {
+      const activeTodayStr = getLocalDateKey();
       const keyPrimary = resolvedUid ? resolvedUid.toLowerCase() : storageKey;
-      const lastActRaw =
-        localStorage.getItem(`gym_last_activity_${keyPrimary}`) ||
-        todayAttendance.checkedInAt;
-      const lastActMs = Number(lastActRaw)
-        ? Number(lastActRaw)
-        : new Date(lastActRaw).getTime();
+      const checkedInMs = new Date(todayAttendance.checkedInAt).getTime();
+      let savedActRaw = null;
+      try {
+        savedActRaw = localStorage.getItem(`gym_last_activity_${keyPrimary}`);
+      } catch {
+        savedActRaw = null;
+      }
+      const savedActMs = savedActRaw
+        ? Number(savedActRaw) || new Date(savedActRaw).getTime()
+        : NaN;
+      const lastActMs = !Number.isNaN(checkedInMs)
+        ? !Number.isNaN(savedActMs)
+          ? Math.max(savedActMs, checkedInMs)
+          : checkedInMs
+        : savedActMs;
 
       if (
         !Number.isNaN(lastActMs) &&
         Date.now() - lastActMs >= INACTIVITY_LIMIT_MS
       ) {
         const nowIso = new Date().toISOString();
+        let res = { ok: true, alreadyCheckedOut: false };
         if (resolvedUid) {
-          if (todayAttendance.id && typeof todayAttendance.id === "number") {
-            await updateCheckoutInSupabase(
-              "id",
-              todayAttendance.id,
-              nowIso,
-              "inactivity_2h",
+          const isServerId =
+            todayAttendance.id &&
+            !String(todayAttendance.id).startsWith("local_") &&
+            !(
+              typeof todayAttendance.id === "number" &&
+              todayAttendance.id > 1e12
             );
-          } else {
-            await updateCheckoutInSupabase(
-              "user_id",
-              resolvedUid,
-              nowIso,
-              "inactivity_2h",
-            );
-          }
+
+          res = isServerId
+            ? await updateCheckoutInSupabase(
+                "id",
+                todayAttendance.id,
+                nowIso,
+                "inactivity_2h",
+              )
+            : await updateCheckoutInSupabase(
+                "user_id",
+                resolvedUid,
+                nowIso,
+                "inactivity_2h",
+                activeTodayStr,
+              );
+        }
+        if (!res.ok) return;
+        if (res.alreadyCheckedOut) {
+          await loadAttendanceData();
+          return;
         }
 
+        const resolvedOutIso = res.row?.checked_out_at || nowIso;
         setAttendanceLogs((prev) => {
           const next = prev.map((log) =>
-            normalizeDateKey(log.date) === todayStr
+            normalizeDateKey(log.date) === activeTodayStr
               ? {
                   ...log,
                   status: "checked_out",
-                  checkedOutAt: nowIso,
+                  checkedOutAt: resolvedOutIso,
                   exitReason: "inactivity_2h",
                 }
               : log,
@@ -771,11 +900,10 @@ export default function Attendance({
     }
   }, [hasCheckedInToday, isCameraActive, stopQrCamera]);
 
-  // Hitung jumlah hari hadir di bulan berjalan
+  // Hitung jumlah hari hadir di bulan berjalan (WIB)
   const nowDate = new Date();
-  const currentMonthPrefix = `${nowDate.getFullYear()}-${String(
-    nowDate.getMonth() + 1,
-  ).padStart(2, "0")}`;
+  const nowWib = getWibParts(nowDate);
+  const currentMonthPrefix = `${nowWib.year}-${nowWib.month}`;
   const monthlyPresentCount = Array.from(
     new Set(
       attendanceLogs
@@ -791,45 +919,57 @@ export default function Attendance({
       let gymLng = null;
       let maxRadiusMeters = 250;
 
-      const localGymGeo = safeParseJson(
-        localStorage.getItem("gym_location_config"),
-        null,
-      );
-      if (localGymGeo?.lat && localGymGeo?.lng) {
-        gymLat = Number(localGymGeo.lat);
-        gymLng = Number(localGymGeo.lng);
-        if (localGymGeo.radius) maxRadiusMeters = Number(localGymGeo.radius);
-      } else {
-        const { data: settingsRow } = await supabase
-          .from("gym_settings")
-          .select("*")
-          .limit(1)
-          .maybeSingle();
+      const { data: settingsRow, error: settingsErr } = await supabase
+        .from("gym_settings")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
 
-        if (settingsRow?.gps_validation_enabled === false) {
-          return { ok: true };
-        }
-
-        const rawLat = settingsRow?.latitude ?? settingsRow?.gym_lat;
-        const rawLng = settingsRow?.longitude ?? settingsRow?.gym_lng;
-
-        if (rawLat && rawLng) {
-          gymLat = Number(rawLat);
-          gymLng = Number(rawLng);
-          if (settingsRow.radius_meters) {
-            maxRadiusMeters = Number(settingsRow.radius_meters);
-          } else if (settingsRow.max_radius_meters) {
-            maxRadiusMeters = Number(settingsRow.max_radius_meters);
-          }
-        }
+      if (settingsErr) {
+        return {
+          ok: false,
+          message:
+            "Gagal memuat pengaturan lokasi gym dari server. Periksa koneksi dan coba lagi.",
+        };
       }
 
-      if (!gymLat || !gymLng) {
+      if (settingsRow?.gps_validation_enabled === false) {
         return { ok: true };
       }
 
-      let activeCoords = userCoords;
-      if (!activeCoords && "geolocation" in navigator) {
+      const rawLat = settingsRow?.latitude ?? settingsRow?.gym_lat;
+      const rawLng = settingsRow?.longitude ?? settingsRow?.gym_lng;
+
+      if (
+        rawLat !== null &&
+        rawLat !== undefined &&
+        rawLat !== "" &&
+        rawLng !== null &&
+        rawLng !== undefined &&
+        rawLng !== ""
+      ) {
+        gymLat = Number(rawLat);
+        gymLng = Number(rawLng);
+        const rawRadius =
+          settingsRow.radius_meters ?? settingsRow.max_radius_meters;
+        const parsedRadius = Number(rawRadius);
+        if (
+          rawRadius !== null &&
+          rawRadius !== undefined &&
+          rawRadius !== "" &&
+          Number.isFinite(parsedRadius) &&
+          parsedRadius > 0
+        ) {
+          maxRadiusMeters = parsedRadius;
+        }
+      }
+
+      if (!Number.isFinite(gymLat) || !Number.isFinite(gymLng)) {
+        return { ok: true };
+      }
+
+      let activeCoords = null;
+      if ("geolocation" in navigator) {
         try {
           activeCoords = await fetchCurrentPositionWithFallback();
           if (activeCoords) {
@@ -879,10 +1019,12 @@ export default function Attendance({
 
       return { ok: true };
     } catch {
-      return { ok: true };
+      return {
+        ok: false,
+        message: "Gagal memverifikasi lokasi gym. Silakan coba lagi.",
+      };
     }
   };
-
   // Validasi nilai QR yang terbaca kamera
   const validateQrPayload = async (rawQrValue) => {
     const cleaned = String(rawQrValue || "").trim();
@@ -890,43 +1032,32 @@ export default function Attendance({
       return { ok: false, message: "QR code kosong atau tidak terbaca." };
     }
 
+    const allowedQr = new Set(["GYM-OFFICIAL-CHECKIN-QR"]);
+
     try {
       const { data: settingRow, error: settingErr } = await supabase
         .from("gym_settings")
         .select("*")
-        .limit(1)
+        .eq("id", 1)
         .maybeSingle();
 
       if (!settingErr && settingRow) {
-        const allowedQr = [
-          settingRow.qr_scanned_text,
-          settingRow.qr_code,
-          settingRow.official_qr,
-          "GYM-OFFICIAL-CHECKIN-QR",
-        ]
+        [settingRow.qr_scanned_text, settingRow.qr_code, settingRow.official_qr]
           .filter(Boolean)
-          .map((v) => String(v).trim().toUpperCase());
-
-        if (!allowedQr.includes(cleaned.toUpperCase())) {
-          return {
-            ok: false,
-            message: `QR "${cleaned}" bukan QR resmi check-in gym.`,
-          };
-        }
-        return { ok: true };
+          .forEach((v) => allowedQr.add(String(v).trim().toUpperCase()));
       }
     } catch {
-      // Lanjut ke validasi default
+      // Tetap hanya terima token resmi default, jangan terima sembarang GYM-*
     }
 
-    if (cleaned.toUpperCase().startsWith("GYM-")) {
-      return { ok: true };
+    if (!allowedQr.has(cleaned.toUpperCase())) {
+      return {
+        ok: false,
+        message: `QR "${cleaned}" bukan QR resmi check-in gym.`,
+      };
     }
 
-    return {
-      ok: false,
-      message: "QR code tidak dikenali sebagai QR check-in gym.",
-    };
+    return { ok: true };
   };
 
   // Validasi kode harian manual GYM-xxx
@@ -940,14 +1071,22 @@ export default function Attendance({
     }
 
     try {
-      const { data: qrSession } = await supabase
+      const currentTodayWib = getLocalDateKey();
+      const { data: qrSession, error: sessionErr } = await supabase
         .from("gym_qr_sessions")
         .select("qr_token")
-        .eq("valid_date", todayStr)
+        .eq("valid_date", currentTodayWib)
         .eq("is_active", true)
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
+
+      if (sessionErr) {
+        return {
+          ok: false,
+          message: "Gagal memverifikasi kode harian ke server. Coba lagi.",
+        };
+      }
 
       if (qrSession?.qr_token) {
         const expectedSession = String(qrSession.qr_token).trim().toUpperCase();
@@ -963,7 +1102,7 @@ export default function Attendance({
       const { data: settingRow, error: settingErr } = await supabase
         .from("gym_settings")
         .select("*")
-        .limit(1)
+        .eq("id", 1)
         .maybeSingle();
 
       if (!settingErr && settingRow?.daily_code) {
@@ -980,25 +1119,16 @@ export default function Attendance({
         return { ok: true };
       }
 
-      const localAdminCode =
-        localStorage.getItem("gym_daily_code") ||
-        localStorage.getItem("gym_admin_daily_code");
-      if (localAdminCode) {
-        const expectedLocal = localAdminCode.trim().toUpperCase();
-        const formattedLocal = expectedLocal.startsWith("GYM-")
-          ? expectedLocal
-          : `GYM-${expectedLocal}`;
-        if (normalizedInput !== formattedLocal) {
-          return {
-            ok: false,
-            message: `Kode ${normalizedInput} tidak cocok dengan kode harian hari ini.`,
-          };
-        }
-      }
-
-      return { ok: true };
+      return {
+        ok: false,
+        message:
+          "Belum ada kode harian aktif hari ini. Hubungi resepsionis atau gunakan scan QR.",
+      };
     } catch {
-      return { ok: true };
+      return {
+        ok: false,
+        message: "Gagal memverifikasi kode harian ke server. Coba lagi.",
+      };
     }
   };
 
@@ -1049,7 +1179,7 @@ export default function Attendance({
           return;
         }
       } else {
-        // Validasi jam & hari operasional untuk absensi reguler gym (Senin-Sabtu 07.00 - 23.00)
+        // Validasi hari & sesi operasional untuk absensi reguler gym (Sen–Kam 08.00–12.00 & 16.00–23.00, Jum 08.00–11.00 & 16.00–23.00, Sab 08.00–12.00 & 16.00–18.00 WIB)
         if (liveOperational.isSunday) {
           stopQrCamera();
           setFeedbackError(
@@ -1061,7 +1191,7 @@ export default function Attendance({
         if (liveOperational.isClosedHours) {
           stopQrCamera();
           setFeedbackError(
-            "Absensi gym sedang tutup. Presensi hanya dapat dilakukan pada Senin–Sabtu pukul 07.00 – 23.00 WIB.",
+            "Absensi gym sedang tutup (di luar jam sesi operasional). Silakan kembali saat sesi buka berikutnya.",
           );
           return;
         }
@@ -1072,37 +1202,54 @@ export default function Attendance({
           return;
         }
 
-        if (options.qrValue) {
+        if (methodCode === "qr_scan") {
           const qrCheck = await validateQrPayload(options.qrValue);
           if (!qrCheck.ok) {
             setFeedbackError(qrCheck.message);
             return;
           }
-        }
-
-        if (options.dailyCode) {
+        } else if (methodCode === "daily_code") {
           const codeCheck = await validateDailyCodeWithAdmin(options.dailyCode);
           if (!codeCheck.ok) {
             setFeedbackError(codeCheck.message);
             return;
           }
+        } else {
+          setFeedbackError("Metode absensi tidak valid.");
+          return;
         }
       }
 
+      const {
+        data: { user: activeUser },
+        error: authCheckErr,
+      } = await supabase.auth.getUser();
+      if (authCheckErr || !activeUser?.id) {
+        setFeedbackError(
+          "Sesi login Anda tidak valid atau sudah berakhir. Silakan login ulang.",
+        );
+        return;
+      }
+
       const nowObj = new Date();
+      const activeTodayStr = getLocalDateKey(nowObj);
       const nowIso = nowObj.toISOString();
       const cleanTimeStr = formatCleanTime(nowObj);
       const safeMemberName =
         String(resolvedDisplayName || "Member").trim() || "Member";
-      const tokenUsed =
-        options.sundayCode ||
-        options.dailyCode ||
-        options.qrValue ||
-        "GYM-OFFICIAL-CHECKIN-QR";
+      const tokenUsed = String(
+        methodCode === "home_workout"
+          ? options.sundayCode
+          : methodCode === "daily_code"
+            ? options.dailyCode
+            : options.qrValue,
+      )
+        .trim()
+        .toUpperCase();
 
       const newEntry = {
-        id: Date.now(),
-        date: todayStr,
+        id: `local_${Date.now()}`,
+        date: activeTodayStr,
         checkedInAt: nowIso,
         checkedOutAt: null,
         status: "inside",
@@ -1110,69 +1257,81 @@ export default function Attendance({
         method: formatMethodDisplayLabel(methodCode),
       };
 
-      if (resolvedUid) {
-        const { data: existingToday } = await supabase
-          .from("gym_attendance_logs")
-          .select("id")
-          .eq("user_id", resolvedUid)
-          .eq("check_in_date", todayStr)
-          .limit(1)
-          .maybeSingle();
+      const { data: existingToday, error: existingErr } = await supabase
+        .from("gym_attendance_logs")
+        .select("id")
+        .eq("user_id", activeUser.id)
+        .eq("check_in_date", activeTodayStr)
+        .limit(1)
+        .maybeSingle();
 
-        if (existingToday) {
+      if (existingErr) {
+        console.error("Gagal memeriksa absensi hari ini:", existingErr);
+        setFeedbackError(
+          "Gagal memeriksa status kehadiran hari ini. Silakan coba lagi.",
+        );
+        return;
+      }
+
+      if (existingToday) {
+        await loadAttendanceData();
+        stopQrCamera();
+        return;
+      }
+
+      const { data: insertedRow, error: insertErr } = await supabase
+        .from("gym_attendance_logs")
+        .insert({
+          user_id: activeUser.id,
+          member_name: safeMemberName,
+          member_email: activeUser.email || resolvedEmail,
+          is_vip: Boolean(isVip),
+          check_in_date: activeTodayStr,
+          check_in_time: cleanTimeStr,
+          checked_in_at: nowIso,
+          status: "inside",
+          method: methodCode,
+          qr_token_used: tokenUsed,
+        })
+        .select()
+        .maybeSingle();
+
+      if (insertErr) {
+        if (insertErr.code === "23505") {
           await loadAttendanceData();
           stopQrCamera();
           return;
         }
-
-        const { data: insertedRow, error: insertErr } = await supabase
-          .from("gym_attendance_logs")
-          .insert({
-            user_id: resolvedUid,
-            member_name: safeMemberName,
-            member_email: resolvedEmail,
-            is_vip: Boolean(isVip),
-            check_in_date: todayStr,
-            check_in_time: cleanTimeStr,
-            checked_in_at: nowIso,
-            status: "inside",
-            method: methodCode,
-            qr_token_used: tokenUsed,
-          })
-          .select()
-          .maybeSingle();
-
-        if (insertErr) {
-          console.error("Gagal insert absensi ke Supabase:", insertErr);
-          const detailMsg = [
-            insertErr.message,
-            insertErr.details,
-            insertErr.hint,
-          ]
-            .filter(Boolean)
-            .join(" — ");
-          setFeedbackError(
-            `Gagal menyimpan absensi ke server: ${detailMsg || "Periksa izin akses (RLS) akun Anda."}`,
-          );
-          return;
-        }
-
-        if (insertedRow) {
-          newEntry.id = insertedRow.id;
-        }
+        console.error("Gagal insert absensi ke Supabase:", insertErr);
+        const safeMsg =
+          insertErr.code === "P0001" && insertErr.message
+            ? insertErr.message
+            : "Gagal menyimpan absensi ke server. Silakan coba lagi.";
+        setFeedbackError(safeMsg);
+        return;
       }
 
-      const updatedLogs = [
-        newEntry,
-        ...attendanceLogs.filter(
-          (item) => normalizeDateKey(item.date) !== todayStr,
-        ),
-      ];
-      setAttendanceLogs(updatedLogs);
-      writeLocalAttendance(updatedLogs);
+      if (insertedRow) {
+        newEntry.id = insertedRow.id;
+      }
+
+      setAttendanceLogs((prev) => {
+        const updatedLogs = [
+          newEntry,
+          ...prev.filter(
+            (item) => normalizeDateKey(item.date) !== activeTodayStr,
+          ),
+        ];
+        writeLocalAttendance(updatedLogs);
+        return updatedLogs;
+      });
 
       getKeyVariants().forEach((k) => {
-        localStorage.setItem(`gym_last_activity_${k}`, String(Date.now()));
+        try {
+          localStorage.setItem(`gym_last_activity_${k}`, String(Date.now()));
+        } catch {
+          // Abaikan jika storage penuh / diblokir
+        }
       });
 
       stopQrCamera();
@@ -1259,6 +1418,8 @@ export default function Attendance({
       return;
     }
     if (
+      isSuspended ||
+      isSubmitting ||
       hasCheckedInToday ||
       operationalStatus.isClosedHours ||
       operationalStatus.isSunday
@@ -1269,7 +1430,10 @@ export default function Attendance({
     setFeedbackError("");
     isProcessingScanRef.current = false;
 
+    const currentSession = ++cameraSessionRef.current;
+
     const suspendCheck = await verifyAccountNotSuspended(resolvedUid);
+    if (currentSession !== cameraSessionRef.current) return;
     if (suspendCheck.suspended) {
       setFeedbackError(suspendCheck.reason);
       return;
@@ -1280,10 +1444,15 @@ export default function Attendance({
         video: { facingMode: "environment" },
         audio: false,
       });
+      if (currentSession !== cameraSessionRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       setIsCameraActive(true);
 
-      setTimeout(() => {
+      cameraPlayTimerRef.current = setTimeout(() => {
+        if (currentSession !== cameraSessionRef.current) return;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
@@ -1299,26 +1468,32 @@ export default function Attendance({
         willReadFrequently: true,
       });
 
+      let isFrameScanning = false;
+
       scanIntervalRef.current = setInterval(async () => {
         if (
           isProcessingScanRef.current ||
+          isFrameScanning ||
+          currentSession !== cameraSessionRef.current ||
           !videoRef.current ||
           videoRef.current.readyState < 2
         ) {
           return;
         }
+        isFrameScanning = true;
 
         try {
           let rawValue = "";
 
           if (detector) {
             const barcodes = await detector.detect(videoRef.current);
+            if (currentSession !== cameraSessionRef.current) return;
             if (barcodes && barcodes.length > 0) {
               rawValue = String(barcodes[0].rawValue || "").trim();
             }
           }
 
-          if (!rawValue && canvasCtx && videoRef.current.videoWidth > 0) {
+          if (!rawValue && canvasCtx && videoRef.current?.videoWidth > 0) {
             const vw = videoRef.current.videoWidth;
             const vh = videoRef.current.videoHeight;
             const maxDim = 640;
@@ -1342,6 +1517,8 @@ export default function Attendance({
             }
           }
 
+          if (currentSession !== cameraSessionRef.current) return;
+
           if (rawValue) {
             isProcessingScanRef.current = true;
             stopQrCamera();
@@ -1349,6 +1526,8 @@ export default function Attendance({
           }
         } catch {
           // Lanjutkan pemindaian frame berikutnya
+        } finally {
+          isFrameScanning = false;
         }
       }, 350);
     } catch {
@@ -1367,31 +1546,55 @@ export default function Attendance({
 
     try {
       const nowIso = new Date().toISOString();
+      const activeTodayStr = getLocalDateKey();
 
-      if (resolvedUid) {
-        if (todayAttendance.id && typeof todayAttendance.id === "number") {
-          await updateCheckoutInSupabase(
+      if (!resolvedUid) {
+        setFeedbackError("Sesi login tidak aktif. Silakan login ulang.");
+        return;
+      }
+
+      const isServerId =
+        todayAttendance.id &&
+        !String(todayAttendance.id).startsWith("local_") &&
+        !(typeof todayAttendance.id === "number" && todayAttendance.id > 1e12);
+
+      const res = isServerId
+        ? await updateCheckoutInSupabase(
             "id",
             todayAttendance.id,
             nowIso,
             "manual_checkout",
-          );
-        } else {
-          await updateCheckoutInSupabase(
+          )
+        : await updateCheckoutInSupabase(
             "user_id",
             resolvedUid,
             nowIso,
             "manual_checkout",
+            activeTodayStr,
           );
-        }
+
+      if (!res.ok) {
+        setFeedbackError(
+          "Gagal mencatat check-out ke server. Silakan coba lagi.",
+        );
+        return;
       }
 
+      if (res.alreadyCheckedOut) {
+        await loadAttendanceData();
+        setFeedbackSuccess(
+          "Sesi hari ini sudah tercatat check-out sebelumnya.",
+        );
+        return;
+      }
+
+      const resolvedOutIso = res.row?.checked_out_at || nowIso;
       const updatedLogs = attendanceLogs.map((log) =>
-        normalizeDateKey(log.date) === todayStr
+        normalizeDateKey(log.date) === activeTodayStr
           ? {
               ...log,
               status: "checked_out",
-              checkedOutAt: nowIso,
+              checkedOutAt: resolvedOutIso,
               exitReason: "manual_checkout",
             }
           : log,
@@ -1400,7 +1603,7 @@ export default function Attendance({
       setAttendanceLogs(updatedLogs);
       writeLocalAttendance(updatedLogs);
       setFeedbackSuccess(
-        `Check-out berhasil dicatat pada pukul ${formatTimeWIB(nowIso)}.`,
+        `Check-out berhasil dicatat pada pukul ${formatTimeWIB(resolvedOutIso)}.`,
       );
       window.dispatchEvent(new Event("storage"));
       window.dispatchEvent(new Event("gym_attendance_updated"));
@@ -1461,8 +1664,8 @@ export default function Attendance({
         </h1>
         <p className="text-xs text-stone-500 max-w-2xl leading-relaxed">
           {operationalStatus.isSunday
-            ? "Hari Minggu gedung gym libur operasional. Gunakan kode unik pribadi akunmu di bawah untuk mencatat absensi Home Workout agar menu Latihan terbuka."
-            : "Presensi reguler dibuka Senin–Sabtu pukul 07.00 – 23.00 WIB. Pindai kartu QR di meja kasir atau masukkan kode harian saat tiba di gym."}
+            ? "Hari Minggu gym tutup. Kamu tetap bisa latihan di rumah / gym lain—gunakan kode unik pribadi akunmu di bawah untuk mencatat absensi Home Workout agar menu Latihan terbuka."
+            : "Presensi reguler dibuka Senin–Sabtu sesuai jam sesi operasional (Sen–Kam 08.00–12.00 & 16.00–23.00, Jum 08.00–11.00 & 16.00–23.00, Sab 08.00–12.00 & 16.00–18.00 WIB). Pindai kartu QR di meja kasir atau masukkan kode harian saat tiba di gym."}
         </p>
       </div>
 
@@ -1486,7 +1689,7 @@ export default function Attendance({
 
             {operationalStatus.isSunday ? (
               <span className="inline-flex items-center px-3.5 py-1.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-extrabold self-start sm:self-auto">
-                GYM TUTUP · KHUSUS MINGGU
+                GYM TUTUP · LATIHAN DI RUMAH / GYM LAIN
               </span>
             ) : (
               /* TOMBOL TAB KAMERA QR & KODE HARIAN (SENIN - SABTU) */
@@ -1497,7 +1700,7 @@ export default function Attendance({
                     : !isVip
                       ? "Khusus Member VIP. Upgrade membership untuk membuka pemindai."
                       : operationalStatus.isClosedHours
-                        ? "Di luar jam operasional (buka Senin–Sabtu pukul 07.00 – 23.00 WIB)."
+                        ? "Di luar jam operasional sesi gym saat ini."
                         : hasCheckedInToday
                           ? "Kamu sudah absen hari ini. Pemindai & kode harian dinonaktifkan."
                           : "Pilih metode absen"
@@ -1557,7 +1760,7 @@ export default function Attendance({
             </div>
           )}
 
-          {feedbackSuccess && !hasCheckedInToday && (
+          {feedbackSuccess && (
             <div className="bg-emerald-50 border border-emerald-200 text-[#0e4d35] rounded-2xl px-4 py-3 text-xs font-bold">
               ✓ {feedbackSuccess}
             </div>
@@ -1672,7 +1875,7 @@ export default function Attendance({
               </p>
             </div>
           ) : operationalStatus.isClosedHours ? (
-            /* SENIN - SABTU DI LUAR JAM OPERASIONAL (23.00 - 07.00 WIB) */
+            /* SENIN - SABTU DI LUAR SESI OPERASIONAL (Sesi buka: Sen–Kam 08.00–12.00 & 16.00–23.00, Jum 08.00–11.00 & 16.00–23.00, Sab 08.00–12.00 & 16.00–18.00 WIB) */
             <div className="bg-stone-50 border border-stone-200/90 rounded-3xl p-6 sm:p-8 text-center space-y-4">
               <div className="w-16 h-16 rounded-2xl bg-stone-200/80 text-stone-700 flex items-center justify-center mx-auto">
                 <svg
@@ -1698,10 +1901,11 @@ export default function Attendance({
                   Absensi Gym Sedang Tutup
                 </h3>
                 <p className="text-xs text-stone-600 leading-relaxed">
-                  Layanan presensi QR dan kode harian hanya dibuka pada hari{" "}
-                  <strong>Senin – Sabtu pukul 07.00 – 23.00 WIB</strong>.
-                  Silakan lakukan check-in kembali saat gym dibuka pukul 07.00
-                  WIB.
+                  Layanan presensi QR dan kode harian dibuka pada sesi:{" "}
+                  <strong>Sen–Kam 08.00–12.00 &amp; 16.00–23.00</strong>,{" "}
+                  <strong>Jum 08.00–11.00 &amp; 16.00–23.00</strong>, dan{" "}
+                  <strong>Sab 08.00–12.00 &amp; 16.00–18.00 WIB</strong>.
+                  Silakan check-in kembali saat sesi buka berikutnya.
                 </p>
               </div>
             </div>
@@ -1713,16 +1917,17 @@ export default function Attendance({
             >
               <div className="space-y-1">
                 <span className="text-[10px] font-black text-amber-800 uppercase tracking-widest block">
-                  GYM TUTUP (HARI MINGGU) · TANPA LOKASI GPS
+                  GYM TUTUP (HARI MINGGU) · LATIHAN DI RUMAH / GYM LAIN
                 </span>
                 <h3 className="text-lg font-serif font-bold text-stone-900">
                   Absensi Mandiri &amp; Home Workout
                 </h3>
                 <p className="text-xs text-stone-600 leading-relaxed">
-                  Gedung gym libur setiap hari Minggu. Masukkan{" "}
+                  Gedung gym tutup setiap hari Minggu. Masukkan{" "}
                   <strong>Kode Unik Pribadi</strong> akunmu di bawah ini untuk
                   mencatat absensi mandiri dan membuka akses menu{" "}
-                  <strong>Latihan</strong> di rumah atau tempat latihan lain.
+                  <strong>Latihan</strong> di rumah / gym lain (tanpa lokasi
+                  GPS).
                 </p>
               </div>
 
@@ -2001,11 +2206,11 @@ export default function Attendance({
                 ) : !isVip ? (
                   "Upgrade ke Membership VIP untuk mulai check-in."
                 ) : operationalStatus.isSunday ? (
-                  "Masukkan kode unik Home Workout di samping untuk membuka menu Latihan."
+                  "Gym tutup (latihan di rumah / gym lain). Masukkan kode unik Home Workout di samping untuk membuka menu Latihan."
                 ) : operationalStatus.isClosedHours ? (
-                  "Absensi ditutup (23.00–07.00 WIB). Dibuka kembali pukul 07.00 WIB."
+                  "Absensi ditutup (di luar jam sesi operasional gym). Silakan kembali saat sesi buka berikutnya."
                 ) : (
-                  "Buka pukul 07.00–23.00 WIB. Scan QR atau masukkan kode harian."
+                  "Gym sedang buka (sesuai jadwal sesi hari ini). Scan QR atau masukkan kode harian."
                 )}
               </span>
               {!operationalStatus.isSunday && gpsStatus === "denied" && (
@@ -2036,11 +2241,11 @@ export default function Attendance({
                     1
                   </span>
                   <span>
-                    Setiap hari Minggu gedung gym tutup, sehingga{" "}
+                    Setiap hari Minggu gym tutup untuk{" "}
                     <strong className="text-stone-800">
-                      pengecekan lokasi GPS dinonaktifkan
+                      latihan di rumah / gym lain
                     </strong>
-                    .
+                    , sehingga pengecekan lokasi GPS dinonaktifkan.
                   </span>
                 </li>
                 <li className="flex items-start space-x-3">
@@ -2080,9 +2285,10 @@ export default function Attendance({
                     <strong className="text-stone-800">
                       lokasi gedung gym
                     </strong>{" "}
-                    pada jam operasional (
+                    pada jam sesi operasional (
                     <strong className="text-stone-800">
-                      07.00 – 23.00 WIB
+                      Sen–Kam 08.00–12.00 &amp; 16.00–23.00, Jum 08.00–11.00
+                      &amp; 16.00–23.00, Sab 08.00–12.00 &amp; 16.00–18.00 WIB
                     </strong>
                     ).
                   </span>

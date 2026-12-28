@@ -1,26 +1,37 @@
 import React, { useEffect, useRef, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 
-// Komponen helper untuk menghapus background putih pada logo-gym.jpg secara otomatis
-function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
-  const [cleanSrc, setCleanSrc] = useState("./logo-gym.jpg");
+// Cache hasil pemrosesan logo agar flood-fill canvas hanya berjalan satu kali
+let cachedCleanLogoSrc = null;
+let cleanLogoPromise = null;
 
-  useEffect(() => {
-    let isMounted = true;
+function loadCleanGymLogo() {
+  if (cachedCleanLogoSrc) return Promise.resolve(cachedCleanLogoSrc);
+  if (cleanLogoPromise) return cleanLogoPromise;
+
+  cleanLogoPromise = new Promise((resolve) => {
     const img = new Image();
-    img.src = "./logo-gym.jpg";
+    img.src = "/logo-gym.jpg";
 
     img.onload = () => {
       try {
         const w = img.naturalWidth;
         const h = img.naturalHeight;
-        if (!w || !h) return;
+        if (!w || !h) {
+          cleanLogoPromise = null;
+          resolve("/logo-gym.jpg");
+          return;
+        }
 
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext("2d");
-        if (!ctx) return;
+        if (!ctx) {
+          cleanLogoPromise = null;
+          resolve("/logo-gym.jpg");
+          return;
+        }
 
         ctx.drawImage(img, 0, 0);
         const imageData = ctx.getImageData(0, 0, w, h);
@@ -127,15 +138,45 @@ function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
               cropW,
               cropH,
             );
-            if (isMounted) {
-              setCleanSrc(croppedCanvas.toDataURL("image/png"));
-            }
+            const dataUrl = croppedCanvas.toDataURL("image/png");
+            cachedCleanLogoSrc = dataUrl;
+            resolve(dataUrl);
+            return;
           }
         }
       } catch {
         // Tetap gunakan gambar asli jika canvas gagal memproses
       }
+
+      cleanLogoPromise = null;
+      resolve("/logo-gym.jpg");
     };
+
+    img.onerror = () => {
+      cleanLogoPromise = null;
+      resolve("/logo-gym.jpg");
+    };
+  });
+
+  return cleanLogoPromise;
+}
+
+// Komponen helper untuk menghapus background putih pada logo-gym.jpg secara otomatis
+function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
+  const [cleanSrc, setCleanSrc] = useState(
+    () => cachedCleanLogoSrc || "/logo-gym.jpg",
+  );
+
+  useEffect(() => {
+    if (cachedCleanLogoSrc) {
+      setCleanSrc(cachedCleanLogoSrc);
+      return;
+    }
+
+    let isMounted = true;
+    loadCleanGymLogo().then((src) => {
+      if (isMounted && src) setCleanSrc(src);
+    });
 
     return () => {
       isMounted = false;
@@ -194,52 +235,91 @@ function RevealOnScroll({
 const GYM_GALLERY_ITEMS = [
   {
     id: "dumbbell-set",
-    src: "./Dumbbell Set.jpg",
+    src: "/Dumbbell Set.jpg",
     title: "Dumbbell Set Area",
     zone: "Free Weight Zone",
     desc: "Deretan dumbbell berbagai ukuran beban untuk latihan isolasi maupun compound tubuh bagian atas dan bawah.",
-    spanClass: "col-span-1 row-span-2",
+    spanClass: "col-span-1 row-span-1 md:col-span-1 md:row-span-2",
   },
   {
     id: "sepeda-statis",
-    src: "./Sepeda Statis.jpg",
+    src: "/Sepeda Statis.jpg",
     title: "Sepeda Statis",
     zone: "Cardio & Conditioning Zone",
     desc: "Unit sepeda statis untuk latihan kardiovaskular rendah benturan, daya tahan otot kaki, dan pembakaran kalori.",
-    spanClass: "col-span-2 row-span-1",
+    spanClass: "col-span-1 row-span-1 md:col-span-2 md:row-span-1",
   },
   {
     id: "latpull-down",
-    src: "./Latpull Down.jpg",
+    src: "/Latpull Down.jpg",
     title: "Latpull Down Machine",
     zone: "Back & Upper Body Zone",
     desc: "Mesin katrol beban terukur untuk melatih otot punggung (latissimus dorsi), bahu belakang, dan lengan secara terkontrol.",
-    spanClass: "col-span-1 row-span-2",
+    spanClass: "col-span-1 row-span-1 md:col-span-1 md:row-span-2",
   },
   {
     id: "incline-bench-press",
-    src: "./Incline Bench Press Rack.jpg",
+    src: "/Incline Bench Press Rack.jpg",
     title: "Incline Bench Press Rack",
     zone: "Chest & Strength Zone",
     desc: "Bangku sudut miring dengan penyangga barbell untuk memfokuskan pembentukan otot dada bagian atas dan bahu depan.",
-    spanClass: "col-span-2 row-span-1",
+    spanClass: "col-span-1 row-span-1 md:col-span-2 md:row-span-1",
   },
 ];
 
+function normalizeWaNumber(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("00")) return digits.slice(2);
+  if (digits.startsWith("0")) return `62${digits.slice(1)}`;
+  if (digits.startsWith("8")) return `62${digits}`;
+  return digits;
+}
+
+function filterActiveAnnouncements(list) {
+  const nowMs = Date.now();
+  return list.filter((item) => {
+    if (!item.expires_at) return true;
+    const expiryDate = new Date(item.expires_at);
+    return Number.isNaN(expiryDate.getTime())
+      ? true
+      : expiryDate.getTime() > nowMs;
+  });
+}
+
+// Memastikan lompatan awal/hash benar-benar instan meski CSS html memakai scroll-behavior: smooth
+function scrollInstantTo(scrollFn) {
+  const html = document.documentElement;
+  const prevBehavior = html.style.scrollBehavior;
+  html.style.scrollBehavior = "auto";
+  scrollFn();
+  requestAnimationFrame(() => {
+    html.style.scrollBehavior = prevBehavior;
+  });
+}
+
 export default function LandingPage({ onGoToLogin, onGoToRegister }) {
   const [announcements, setAnnouncements] = useState([]);
+  const [isAnnouncementsLoaded, setIsAnnouncementsLoaded] = useState(false);
   const [selectedAnnouncement, setSelectedAnnouncement] = useState(null);
   const [selectedPhoto, setSelectedPhoto] = useState(null);
-  const [adminWa, setAdminWa] = useState("6281234567890");
+  const [adminWa, setAdminWa] = useState("");
   const [gymLocation, setGymLocation] = useState({
     address: "Jl. A. Yani, Kota Jambi, Provinsi Jambi.",
     latitude: null,
     longitude: null,
+    operationalHours: "",
   });
   const [scrollProgress, setScrollProgress] = useState(0);
   const [isScrolled, setIsScrolled] = useState(false);
   const [activeSection, setActiveSection] = useState("beranda");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const initialHashRef = useRef(
+    typeof window !== "undefined" ? window.location.hash : "",
+  );
+  const hasRestoredHashRef = useRef(false);
+  const unmountClearTimerRef = useRef(null);
 
   // Hapus hash URL agar saat kembali dari Login/Register atau setelah Logout selalu mulai dari Beranda
   const clearSectionHash = () => {
@@ -280,34 +360,75 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
   };
 
   // Saat masuk dari Login/Register/Logout (tanpa hash), pastikan mulai di Beranda paling atas.
-  // Saat keluar dari komponen LandingPage (pindah ke Login/Register), bersihkan hash URL.
+  // Saat benar-benar keluar dari LandingPage, bersihkan hash URL (aman terhadap remount React StrictMode).
   useEffect(() => {
-    const currentHash = window.location.hash;
-    if (!currentHash || currentHash.length <= 1) {
+    if (unmountClearTimerRef.current) {
+      clearTimeout(unmountClearTimerRef.current);
+      unmountClearTimerRef.current = null;
+    }
+
+    const initialHash = initialHashRef.current;
+    if (!initialHash || initialHash.length <= 1) {
+      hasRestoredHashRef.current = true;
       setActiveSection("beranda");
-      window.scrollTo({ top: 0, behavior: "auto" });
+      scrollInstantTo(() => {
+        window.scrollTo({ top: 0, behavior: "auto" });
+      });
     }
 
     return () => {
-      clearSectionHash();
+      unmountClearTimerRef.current = setTimeout(() => {
+        clearSectionHash();
+        unmountClearTimerRef.current = null;
+      }, 0);
     };
   }, []);
 
-  // Pertahankan posisi section sesuai hash URL hanya ketika halaman di-refresh di Landing Page
+  // Pulihkan posisi section sesuai hash URL hanya sekali setelah pemuatan pengumuman awal selesai
   useEffect(() => {
-    const currentHash = window.location.hash;
-    if (currentHash && currentHash.length > 1) {
-      const cleanId = currentHash.replace("#", "");
-      const timer = setTimeout(() => {
-        const targetEl = document.getElementById(cleanId);
-        if (targetEl) {
-          setActiveSection(cleanId);
-          targetEl.scrollIntoView({ behavior: "auto", block: "start" });
-        }
-      }, 150);
-      return () => clearTimeout(timer);
+    if (!isAnnouncementsLoaded || hasRestoredHashRef.current) return;
+
+    const initialHash = initialHashRef.current;
+    if (!initialHash || initialHash.length <= 1) {
+      hasRestoredHashRef.current = true;
+      return;
     }
-  }, [announcements.length]);
+
+    const cleanId = initialHash.replace("#", "");
+    const timer = setTimeout(() => {
+      hasRestoredHashRef.current = true;
+      const targetEl = document.getElementById(cleanId);
+      if (targetEl) {
+        setActiveSection(cleanId);
+        scrollInstantTo(() => {
+          targetEl.scrollIntoView({ behavior: "auto", block: "start" });
+        });
+      }
+    }, 100);
+
+    return () => clearTimeout(timer);
+  }, [isAnnouncementsLoaded]);
+
+  // Tutup modal dengan tombol Escape dan kunci scroll halaman belakang saat modal terbuka
+  useEffect(() => {
+    if (!selectedAnnouncement && !selectedPhoto) return;
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setSelectedAnnouncement(null);
+        setSelectedPhoto(null);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [selectedAnnouncement, selectedPhoto]);
 
   // Tracking posisi scroll untuk progress bar, navbar, & active section indicator
   useEffect(() => {
@@ -331,6 +452,16 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
       setScrollProgress(progress);
       setIsScrolled(scrollTop > 30);
 
+      // Pastikan #lokasi ikut tersorot saat sudah mentok di dasar dokumen pada monitor tinggi
+      const isNearBottom =
+        docHeight > 0 &&
+        scrollTop + window.innerHeight >=
+          document.documentElement.scrollHeight - 24;
+      if (isNearBottom) {
+        setActiveSection("lokasi");
+        return;
+      }
+
       // Deteksi section yang sedang aktif di layar
       const scrollPosition = scrollTop + 180;
       for (let i = sectionIds.length - 1; i >= 0; i--) {
@@ -342,15 +473,19 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
       }
     };
 
+    handleScroll();
     window.addEventListener("scroll", handleScroll, { passive: true });
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  // Ambil Pengumuman Aktif, Nomor WA Admin, & Koordinat Lokasi Gym dari Supabase
+  // Ambil Pengumuman Aktif, Nomor WA Admin, Jam Operasional & Lokasi Gym (Realtime)
+  // Ambil Pengumuman Aktif, Nomor WA Admin, Jam Operasional & Lokasi Gym (Realtime)
   useEffect(() => {
     let isMounted = true;
+    let latestFetchId = 0;
 
     async function fetchLandingData() {
+      const fetchId = ++latestFetchId;
       try {
         const [annRes, settingsRes] = await Promise.all([
           supabase
@@ -360,57 +495,114 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
             )
             .eq("is_active", true)
             .in("target_page", ["landing", "both"])
-            .order("created_at", { ascending: false }),
-          supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
+            .order("created_at", { ascending: false })
+            .limit(30),
+          supabase
+            .from("gym_settings")
+            .select(
+              "whatsapp_number, gym_address, latitude, longitude, operational_hours",
+            )
+            .eq("id", 1)
+            .maybeSingle(),
         ]);
 
-        if (isMounted && annRes.data) {
-          const now = new Date();
-          const validAnnouncements = annRes.data.filter(
-            (item) => !item.expires_at || new Date(item.expires_at) > now,
+        if (!isMounted || fetchId !== latestFetchId) return;
+
+        if (annRes.error) {
+          console.error(
+            "Gagal memuat pengumuman landing page:",
+            annRes.error.message,
           );
-          setAnnouncements(validAnnouncements);
+        } else if (Array.isArray(annRes.data)) {
+          setAnnouncements(filterActiveAnnouncements(annRes.data));
         }
 
-        if (isMounted && settingsRes.data) {
+        if (settingsRes.error) {
+          console.error(
+            "Gagal memuat pengaturan gym landing page:",
+            settingsRes.error.message,
+          );
+        } else if (settingsRes.data) {
           const s = settingsRes.data;
 
-          if (s.whatsapp_number) {
-            const digits = String(s.whatsapp_number).replace(/\D/g, "");
-            if (digits.startsWith("0")) {
-              setAdminWa(`62${digits.slice(1)}`);
-            } else if (digits) {
-              setAdminWa(digits);
-            }
-          }
+          setAdminWa(normalizeWaNumber(s.whatsapp_number));
 
-          const parsedLat =
-            s.latitude !== null && s.latitude !== undefined && s.latitude !== ""
-              ? Number(s.latitude)
-              : null;
-          const parsedLng =
-            s.longitude !== null &&
-            s.longitude !== undefined &&
-            s.longitude !== ""
-              ? Number(s.longitude)
-              : null;
+          const rawLat =
+            s.latitude !== null && s.latitude !== undefined
+              ? String(s.latitude).trim()
+              : "";
+          const rawLng =
+            s.longitude !== null && s.longitude !== undefined
+              ? String(s.longitude).trim()
+              : "";
+          const parsedLat = rawLat !== "" ? Number(rawLat) : null;
+          const parsedLng = rawLng !== "" ? Number(rawLng) : null;
 
           setGymLocation({
             address:
               (s.gym_address && String(s.gym_address).trim()) ||
               "Jl. A. Yani, Kota Jambi, Provinsi Jambi.",
-            latitude: Number.isFinite(parsedLat) ? parsedLat : null,
-            longitude: Number.isFinite(parsedLng) ? parsedLng : null,
+            latitude:
+              Number.isFinite(parsedLat) && parsedLat >= -90 && parsedLat <= 90
+                ? parsedLat
+                : null,
+            longitude:
+              Number.isFinite(parsedLng) &&
+              parsedLng >= -180 &&
+              parsedLng <= 180
+                ? parsedLng
+                : null,
+            operationalHours:
+              (s.operational_hours && String(s.operational_hours).trim()) || "",
+          });
+        } else {
+          setAdminWa("");
+          setGymLocation({
+            address: "Jl. A. Yani, Kota Jambi, Provinsi Jambi.",
+            latitude: null,
+            longitude: null,
+            operationalHours: "",
           });
         }
       } catch (err) {
-        console.error("Gagal memuat data landing page:", err);
+        if (isMounted && fetchId === latestFetchId) {
+          console.error("Gagal memuat data landing page:", err);
+        }
+      } finally {
+        if (isMounted && fetchId === latestFetchId) {
+          setIsAnnouncementsLoaded(true);
+        }
       }
     }
 
     fetchLandingData();
+
+    const channel = supabase
+      .channel("landing-live-sync")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_announcements" },
+        () => fetchLandingData(),
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_settings" },
+        () => fetchLandingData(),
+      )
+      .subscribe();
+
+    // Otomatis sembunyikan pengumuman yang melewati expires_at tanpa perlu refresh
+    const expiryTimer = setInterval(() => {
+      setAnnouncements((prev) => {
+        const next = filterActiveAnnouncements(prev);
+        return next.length === prev.length ? prev : next;
+      });
+    }, 60000);
+
     return () => {
       isMounted = false;
+      clearInterval(expiryTimer);
+      supabase.removeChannel(channel);
     };
   }, []);
 
@@ -439,12 +631,48 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
   const formatDateId = (dateString) => {
     if (!dateString) return "";
-    return new Date(dateString).toLocaleDateString("id-ID", {
+    const date = new Date(dateString);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleDateString("id-ID", {
       day: "numeric",
       month: "short",
       year: "numeric",
+      timeZone: "Asia/Jakarta",
     });
   };
+
+  const singlePassChars = announcements.reduce(
+    (sum, item) =>
+      sum +
+      String(item.title || "").length +
+      Math.min(90, String(item.content || "").length) +
+      24,
+    0,
+  );
+  const marqueeRepeats =
+    announcements.length === 0
+      ? 1
+      : Math.min(
+          10,
+          Math.max(1, Math.ceil(280 / Math.max(1, singlePassChars))),
+        );
+  const marqueeItems = Array.from(
+    { length: marqueeRepeats },
+    () => announcements,
+  ).flat();
+  const marqueeDurationSec = Math.round(
+    Math.max(
+      20,
+      marqueeItems.reduce(
+        (sum, item) =>
+          sum +
+          String(item.title || "").length +
+          Math.min(90, String(item.content || "").length) +
+          24,
+        0,
+      ) * 0.14,
+    ),
+  );
 
   const navLinkClass = (id) =>
     `relative py-1 outline-none focus:outline-none transition-all duration-300 cursor-pointer ${
@@ -492,6 +720,28 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
         .animate-hero-2 { animation: fadeInUp 0.8s ease-out 0.15s both; }
         .animate-hero-3 { animation: fadeInUp 0.8s ease-out 0.3s both; }
         .animate-hero-4 { animation: fadeInUp 0.8s ease-out 0.45s both; }
+
+        @keyframes marqueeScroll {
+          0% { transform: translateX(0); }
+          100% { transform: translateX(-50%); }
+        }
+        .marquee-track {
+          animation-name: marqueeScroll;
+          animation-timing-function: linear;
+          animation-iteration-count: infinite;
+        }
+        .marquee-wrapper:hover .marquee-track,
+        .marquee-track:focus-within {
+          animation-play-state: paused;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .marquee-wrapper {
+            overflow-x: auto;
+          }
+          .marquee-track {
+            animation: none;
+          }
+        }
       `}</style>
 
       {/* ==================== TOP SCROLL PROGRESS BAR ==================== */}
@@ -504,13 +754,17 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
       {/* ==================== 1. NAVBAR FIXED ==================== */}
       <nav
-        className={`w-full px-4 sm:px-6 md:px-16 fixed top-0 left-0 right-0 z-50 transition-all duration-300 font-sans-clean border-b ${
+        className={`w-full fixed top-0 left-0 right-0 z-50 transition-all duration-300 font-sans-clean border-b ${
           isScrolled
-            ? "py-4 bg-[#0A0A0A]/95 backdrop-blur-lg border-stone-800 shadow-xl"
-            : "py-6 bg-[#0A0A0A]/85 backdrop-blur-md border-stone-800/60"
+            ? "bg-[#0A0A0A]/95 backdrop-blur-lg border-stone-800 shadow-xl"
+            : "bg-[#0A0A0A]/85 backdrop-blur-md border-stone-800/60"
         }`}
       >
-        <div className="flex items-center justify-between">
+        <div
+          className={`flex items-center justify-between px-4 sm:px-6 md:px-16 transition-all duration-300 ${
+            isScrolled ? "py-4" : "py-5"
+          }`}
+        >
           <a
             href="#beranda"
             onClick={(e) => handleSmoothNavigate(e, "#beranda")}
@@ -623,12 +877,82 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
               type="button"
               onClick={() => setMobileMenuOpen((prev) => !prev)}
               aria-label="Toggle Menu"
+              aria-expanded={mobileMenuOpen}
               className="lg:hidden w-9 h-9 rounded-xl bg-stone-900 border border-stone-800 text-stone-200 flex items-center justify-center active:scale-90 transition-transform cursor-pointer outline-none focus:outline-none"
             >
               {mobileMenuOpen ? "✕" : "☰"}
             </button>
           </div>
         </div>
+
+        {/* Running Text Pengumuman Resmi (tampil di atas, otomatis terlipat saat di-scroll) */}
+        {announcements.length > 0 && (
+          <div
+            aria-hidden={isScrolled}
+            className={`w-full overflow-hidden border-t border-stone-800/80 bg-[#070707]/95 transition-all duration-300 ${
+              isScrolled
+                ? "max-h-0 opacity-0 border-t-0 invisible pointer-events-none"
+                : "max-h-10 opacity-100 visible"
+            }`}
+          >
+            <div className="flex items-center h-9">
+              <div className="shrink-0 h-full px-3 sm:px-5 bg-emerald-500/15 border-r border-emerald-500/30 flex items-center gap-1.5 z-10">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="text-[10px] font-black uppercase tracking-[0.2em] text-emerald-300 whitespace-nowrap">
+                  INFO
+                </span>
+              </div>
+
+              <div className="marquee-wrapper flex-1 overflow-hidden relative">
+                <div
+                  className="marquee-track flex items-center whitespace-nowrap w-max"
+                  style={{ animationDuration: `${marqueeDurationSec}s` }}
+                >
+                  {[0, 1].map((dupIdx) => (
+                    <div
+                      key={dupIdx}
+                      aria-hidden={dupIdx === 1}
+                      className="flex items-center shrink-0 pr-12"
+                    >
+                      {marqueeItems.map((item, idx) => {
+                        const previewText = String(item.content || "")
+                          .replace(/\s+/g, " ")
+                          .trim();
+                        return (
+                          <button
+                            key={`${dupIdx}_${item.id}_${idx}`}
+                            type="button"
+                            tabIndex={isScrolled || dupIdx === 1 ? -1 : 0}
+                            onClick={() => setSelectedAnnouncement(item)}
+                            className="inline-flex items-center gap-2.5 mx-6 text-xs text-stone-200 hover:text-emerald-300 transition-colors cursor-pointer"
+                          >
+                            <span
+                              className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full border ${getTagBadgeStyle(
+                                item.tag,
+                              )}`}
+                            >
+                              {item.tag || "INFO"}
+                            </span>
+                            <span className="font-bold">{item.title}</span>
+                            {previewText && (
+                              <span className="text-stone-400 font-normal">
+                                —{" "}
+                                {previewText.length > 90
+                                  ? `${previewText.slice(0, 90)}...`
+                                  : previewText}
+                              </span>
+                            )}
+                            <span className="text-emerald-500/60 ml-4">✦</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Mobile Dropdown Navigation */}
         {mobileMenuOpen && (
@@ -691,13 +1015,15 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
       {/* ==================== 2. HERO SECTION ==================== */}
       <section
         id="beranda"
-        className="relative min-h-screen w-full flex flex-col justify-between items-center text-center bg-[#0A0A0A] text-[#F9F8F3] pt-28 pb-8 px-6 md:px-12 overflow-hidden scroll-mt-20"
+        className={`relative min-h-screen w-full flex flex-col justify-between items-center text-center bg-[#0A0A0A] text-[#F9F8F3] pb-8 px-6 md:px-12 overflow-hidden scroll-mt-20 ${
+          announcements.length > 0 ? "pt-36" : "pt-28"
+        }`}
       >
         {/* Background Image dengan Slow Zoom */}
         <div
           className="absolute inset-0 bg-cover bg-center opacity-70 brightness-110 animate-slow-zoom"
           style={{
-            backgroundImage: "url(./GymLandingPage.png)",
+            backgroundImage: "url(/GymLandingPage.png)",
           }}
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0A] via-[#0A0A0A]/65 to-[#0A0A0A]/80 z-0" />
@@ -1289,7 +1615,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
         <RevealOnScroll
           delay={100}
-          className="grid grid-cols-2 md:grid-cols-4 gap-4 h-80 sm:h-96"
+          className="grid grid-cols-2 md:grid-cols-4 md:grid-rows-2 gap-4 h-auto auto-rows-[160px] sm:auto-rows-[180px] md:auto-rows-fr md:h-96"
         >
           {GYM_GALLERY_ITEMS.map((item) => (
             <div
@@ -1348,28 +1674,47 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
             <h4 className="font-serif-luxury text-2xl text-[#0A0A0A]">
               Jam Operasional
             </h4>
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between border-b border-stone-300/60 pb-2">
-                <span className="text-stone-600">Senin – Jumat</span>
-                <span className="font-bold text-[#0A0A0A] flex items-center gap-2">
-                  <span>08:00 – 12:00</span>
-                  <span className="text-stone-400 font-normal">|</span>
-                  <span>16:00 – 22:00 WIB</span>
-                </span>
+            {gymLocation.operationalHours ? (
+              <div className="space-y-2 text-xs">
+                <div className="flex justify-between items-start gap-4 border-b border-stone-300/60 pb-2">
+                  <span className="text-stone-600 shrink-0">Jadwal Buka</span>
+                  <span className="font-bold text-[#0A0A0A] text-right whitespace-pre-line">
+                    {gymLocation.operationalHours}
+                  </span>
+                </div>
+                {!gymLocation.operationalHours
+                  .toLowerCase()
+                  .includes("minggu") && (
+                  <div className="flex justify-between border-b border-stone-300/60 pb-2">
+                    <span className="text-stone-600">Minggu</span>
+                    <span className="font-bold text-red-700">Tutup</span>
+                  </div>
+                )}
               </div>
-              <div className="flex justify-between border-b border-stone-300/60 pb-2">
-                <span className="text-stone-600">Sabtu</span>
-                <span className="font-bold text-[#0A0A0A] flex items-center gap-2">
-                  <span>08:00 – 12:00</span>
-                  <span className="text-stone-400 font-normal">|</span>
-                  <span>16:00 – 22:00 WIB</span>
-                </span>
+            ) : (
+              <div className="space-y-2 text-xs">
+                <div className="flex justify-between border-b border-stone-300/60 pb-2">
+                  <span className="text-stone-600">Senin – Jumat</span>
+                  <span className="font-bold text-[#0A0A0A] flex items-center gap-2">
+                    <span>08:00 – 12:00</span>
+                    <span className="text-stone-400 font-normal">|</span>
+                    <span>16:00 – 22:00 WIB</span>
+                  </span>
+                </div>
+                <div className="flex justify-between border-b border-stone-300/60 pb-2">
+                  <span className="text-stone-600">Sabtu</span>
+                  <span className="font-bold text-[#0A0A0A] flex items-center gap-2">
+                    <span>08:00 – 12:00</span>
+                    <span className="text-stone-400 font-normal">|</span>
+                    <span>16:00 – 22:00 WIB</span>
+                  </span>
+                </div>
+                <div className="flex justify-between border-b border-stone-300/60 pb-2">
+                  <span className="text-stone-600">Minggu</span>
+                  <span className="font-bold text-red-700">Tutup</span>
+                </div>
               </div>
-              <div className="flex justify-between border-b border-stone-300/60 pb-2">
-                <span className="text-stone-600">Minggu</span>
-                <span className="font-bold text-red-700">Close</span>
-              </div>
-            </div>
+            )}
           </div>
         </RevealOnScroll>
       </section>
@@ -1516,22 +1861,34 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
                 </a>
 
                 {/* WhatsApp Dinamis dari Supabase */}
-                <a
-                  href={`https://wa.me/${adminWa}?text=${encodeURIComponent(
-                    "Halo Admin GYM., saya ingin bertanya seputar pendaftaran member dan fasilitas gym.",
-                  )}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label="WhatsApp"
-                  className="w-10 h-10 rounded-full bg-stone-900 border border-stone-800 hover:border-emerald-400 hover:bg-emerald-500/10 text-stone-300 hover:text-emerald-400 flex items-center justify-center transition-all shadow-md group active:scale-90"
-                >
-                  <svg
-                    className="w-4 h-4 fill-current group-hover:scale-110 transition-transform"
-                    viewBox="0 0 24 24"
+                {adminWa ? (
+                  <a
+                    href={`https://wa.me/${adminWa}?text=${encodeURIComponent(
+                      "Halo Admin GYM., saya ingin bertanya seputar pendaftaran member dan fasilitas gym.",
+                    )}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="WhatsApp"
+                    className="w-10 h-10 rounded-full bg-stone-900 border border-stone-800 hover:border-emerald-400 hover:bg-emerald-500/10 text-stone-300 hover:text-emerald-400 flex items-center justify-center transition-all shadow-md group active:scale-90"
                   >
-                    <path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99 0-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z" />
-                  </svg>
-                </a>
+                    <svg
+                      className="w-4 h-4 fill-current group-hover:scale-110 transition-transform"
+                      viewBox="0 0 24 24"
+                    >
+                      <path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99 0-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z" />
+                    </svg>
+                  </a>
+                ) : (
+                  <span
+                    aria-label="WhatsApp belum tersedia"
+                    title="Nomor WhatsApp belum diatur"
+                    className="w-10 h-10 rounded-full bg-stone-900 border border-stone-800 text-stone-600 flex items-center justify-center shadow-md cursor-not-allowed"
+                  >
+                    <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24">
+                      <path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99 0-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z" />
+                    </svg>
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -1565,6 +1922,9 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 font-sans-clean animate-hero-1"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={selectedAnnouncement.title}
             onClick={(e) => e.stopPropagation()}
             className="bg-[#161616] text-[#F9F8F3] border border-stone-700 rounded-3xl max-w-lg w-full p-6 sm:p-7 space-y-5 shadow-2xl"
           >
@@ -1578,6 +1938,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
               </span>
               <button
                 type="button"
+                aria-label="Tutup pengumuman"
                 onClick={() => setSelectedAnnouncement(null)}
                 className="w-8 h-8 rounded-full bg-stone-800 hover:bg-stone-700 text-stone-300 flex items-center justify-center text-xs cursor-pointer active:scale-90 transition-transform"
               >
@@ -1633,6 +1994,9 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 font-sans-clean animate-hero-1"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={selectedPhoto.title}
             onClick={(e) => e.stopPropagation()}
             className="bg-white text-[#0A0A0A] rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl border border-stone-200"
           >
@@ -1644,6 +2008,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
               />
               <button
                 type="button"
+                aria-label="Tutup preview foto"
                 onClick={() => setSelectedPhoto(null)}
                 className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/65 hover:bg-black text-white flex items-center justify-center text-xs cursor-pointer active:scale-90 transition-transform"
               >

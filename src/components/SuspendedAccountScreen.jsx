@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+const normalizeWhatsappNumber = (rawValue) => {
+  const digits = String(rawValue ?? "").replace(/\D/g, "");
+  if (!digits) return "";
+  const normalized = digits.startsWith("0") ? `62${digits.slice(1)}` : digits;
+  return normalized.length >= 8 && normalized.length <= 15 ? normalized : "";
+};
+
 export default function SuspendedAccountScreen({
   memberName,
   userName,
@@ -9,35 +16,53 @@ export default function SuspendedAccountScreen({
   onLogout,
 }) {
   const [adminWa, setAdminWa] = useState("");
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  const displayName = userName || memberName || "Member";
+  const displayName =
+    String(userName ?? "").trim() ||
+    String(memberName ?? "").trim() ||
+    "Member";
   const displayReason =
-    (reason && reason.trim()) ||
-    (suspendedReason && suspendedReason.trim()) ||
+    String(reason ?? "").trim() ||
+    String(suspendedReason ?? "").trim() ||
     "Pelanggaran tata tertib gym";
 
   useEffect(() => {
     let isMounted = true;
-    supabase
-      .from("gym_settings")
-      .select("whatsapp_number")
-      .eq("id", 1)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (isMounted && data?.whatsapp_number) {
-          const digits = String(data.whatsapp_number).replace(/\D/g, "");
-          if (digits.startsWith("0")) {
-            setAdminWa(`62${digits.slice(1)}`);
-          } else {
-            setAdminWa(digits);
-          }
-        }
-      });
+
+    const loadAdminWhatsapp = async () => {
+      try {
+        const { data, error } = await supabase
+          .from("gym_settings")
+          .select("whatsapp_number")
+          .eq("id", 1)
+          .maybeSingle();
+
+        if (!isMounted || error || !data?.whatsapp_number) return;
+        setAdminWa(normalizeWhatsappNumber(data.whatsapp_number));
+      } catch {
+        // Biarkan tombol WhatsApp tersembunyi bila koneksi gagal
+      }
+    };
+
+    loadAdminWhatsapp();
 
     return () => {
       isMounted = false;
     };
   }, []);
+
+  const handleLogoutClick = async () => {
+    if (typeof onLogout !== "function" || isLoggingOut) return;
+    setIsLoggingOut(true);
+    try {
+      await onLogout();
+    } catch {
+      // Abaikan agar tombol bisa dicoba ulang
+    } finally {
+      setIsLoggingOut(false);
+    }
+  };
 
   const waUrl = adminWa
     ? `https://wa.me/${adminWa}?text=${encodeURIComponent(
@@ -80,20 +105,21 @@ export default function SuspendedAccountScreen({
             <a
               href={waUrl}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="w-full block bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl transition-colors"
             >
               Hubungi Admin via WhatsApp
             </a>
           )}
 
-          {onLogout && (
+          {typeof onLogout === "function" && (
             <button
               type="button"
-              onClick={onLogout}
-              className="w-full bg-[#F4F2EC] hover:bg-stone-200 text-stone-800 font-bold text-xs py-3.5 rounded-2xl transition-colors cursor-pointer"
+              disabled={isLoggingOut}
+              onClick={handleLogoutClick}
+              className="w-full bg-[#F4F2EC] hover:bg-stone-200 disabled:opacity-60 disabled:cursor-not-allowed text-stone-800 font-bold text-xs py-3.5 rounded-2xl transition-colors cursor-pointer"
             >
-              Keluar dari Akun
+              {isLoggingOut ? "Keluar..." : "Keluar dari Akun"}
             </button>
           )}
         </div>

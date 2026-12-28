@@ -125,11 +125,41 @@ const safeParseJson = (raw, fallback) => {
 };
 
 // ==================== HELPER TANGGAL & STREAK API ====================
-function toLocalDateStr(date) {
+const APP_TIMEZONE = "Asia/Jakarta";
+
+function formatLocalCalendarDate(date) {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
   const d = String(date.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+function toLocalDateStr(date = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: APP_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function getWibWeekdayIndex(date = new Date()) {
+  const dayShort = new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIMEZONE,
+    weekday: "short",
+  }).format(date);
+  const map = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return map[dayShort] ?? date.getDay();
+}
+
+function getWibHour(date = new Date()) {
+  const hourStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIMEZONE,
+    hour: "2-digit",
+    hour12: false,
+  }).format(date);
+  const h = Number(hourStr);
+  return Number.isFinite(h) ? h % 24 : date.getHours();
 }
 
 function normalizeToLocalDateStr(rawValue) {
@@ -150,7 +180,7 @@ function normalizeToLocalDateStr(rawValue) {
 
 function parseLocalDateStr(dateStr) {
   const [y, m, d] = dateStr.split("-").map(Number);
-  return new Date(y, m - 1, d);
+  return new Date(y, m - 1, d, 12, 0, 0);
 }
 
 // Selisih hari kalender antara earlierDateStr dan laterDateStr (0 = hari ini, 1 = 1 hari lalu, dst.)
@@ -172,11 +202,11 @@ function getCalendarDaysDiff(earlierDateStr, laterDateStr) {
 
 // Mengambil tanggal hari Senin ("YYYY-MM-DD") sebagai penanda minggu aktif (Senin - Minggu)
 function getMondayWeekId(date = new Date()) {
-  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const d = parseLocalDateStr(toLocalDateStr(date));
   const day = d.getDay(); // 0 = Minggu, 1 = Senin ... 6 = Sabtu
   const diffToMonday = day === 0 ? -6 : 1 - day;
   d.setDate(d.getDate() + diffToMonday);
-  return toLocalDateStr(d);
+  return formatLocalCalendarDate(d);
 }
 
 // Mengambil tanggal "YYYY-MM-DD" untuk masing-masing kotak hari ("Sen".."Sab") pada minggu berjalan
@@ -185,7 +215,7 @@ function getDateStrForWeekDay(dayKey, refDate = new Date()) {
   if (idx === -1) return toLocalDateStr(refDate);
   const monday = parseLocalDateStr(getMondayWeekId(refDate));
   monday.setDate(monday.getDate() + idx);
-  return toLocalDateStr(monday);
+  return formatLocalCalendarDate(monday);
 }
 
 // Menurunkan status centang Sen–Sab langsung dari tanggal kalender minggu aktif (otomatis reset tiap Senin)
@@ -205,13 +235,24 @@ function deriveWeekStreakFromDates(workoutDates, refDate = new Date()) {
   return result;
 }
 
-// Menghitung jumlah hari penuh berturut-turut tanpa latihan di antara 2 tanggal
-function countMissedCalendarDaysBetween(earlierDateStr, laterDateStr) {
-  const diff = getCalendarDaysDiff(earlierDateStr, laterDateStr);
-  return Math.max(0, diff - 1);
+function isSundayDateStr(dateStr) {
+  return parseLocalDateStr(dateStr).getDay() === 0;
 }
 
-// Hitung skor api beruntun; reset ke 0 jika tidak latihan >= 3 hari penuh berturut-turut
+// Menghitung hari latihan (Senin–Sabtu) tanpa latihan di antara 2 tanggal
+function countMissedWorkoutDaysBetween(earlierDateStr, laterDateStr) {
+  const cursor = parseLocalDateStr(earlierDateStr);
+  const end = parseLocalDateStr(laterDateStr);
+  cursor.setDate(cursor.getDate() + 1);
+  let missed = 0;
+  while (cursor < end) {
+    if (cursor.getDay() !== 0) missed++;
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return missed;
+}
+
+// Hitung skor api beruntun (Minggu tidak dihitung); reset ke 0 jika tidak latihan >= 3 hari Senin–Sabtu
 function calculateFireStreak(
   workoutDates,
   todayDate = new Date(),
@@ -225,14 +266,20 @@ function calculateFireStreak(
     new Set(
       workoutDates
         .map(normalizeToLocalDateStr)
-        .filter((d) => d && d <= todayStr && (!normFloor || d >= normFloor)),
+        .filter(
+          (d) =>
+            d &&
+            d <= todayStr &&
+            !isSundayDateStr(d) &&
+            (!normFloor || d >= normFloor),
+        ),
     ),
   ).sort();
 
   if (uniqueSorted.length === 0) return 0;
 
   const latestDateStr = uniqueSorted[uniqueSorted.length - 1];
-  const missedSinceLast = countMissedCalendarDaysBetween(
+  const missedSinceLast = countMissedWorkoutDaysBetween(
     latestDateStr,
     todayStr,
   );
@@ -244,7 +291,7 @@ function calculateFireStreak(
   for (let i = uniqueSorted.length - 1; i > 0; i--) {
     const currStr = uniqueSorted[i];
     const prevStr = uniqueSorted[i - 1];
-    const gap = countMissedCalendarDaysBetween(prevStr, currStr);
+    const gap = countMissedWorkoutDaysBetween(prevStr, currStr);
     if (gap < MAX_ALLOWED_MISSED_DAYS) {
       streak++;
     } else {
@@ -260,6 +307,7 @@ function formatAnnouncementDate(rawDate) {
   const parsed = new Date(rawDate);
   if (Number.isNaN(parsed.getTime())) return "";
   return parsed.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     day: "numeric",
     month: "short",
     year: "numeric",
@@ -290,14 +338,14 @@ export default function Home({
     "Sabtu",
   ];
   const todayDateObj = useMemo(() => new Date(), [dateTick]);
-  const todayIndex = todayDateObj.getDay();
+  const todayIndex = getWibWeekdayIndex(todayDateObj);
   const todayKey = daysMap[todayIndex];
   const todayFullName = fullDaysMap[todayIndex];
   const isSunday = todayIndex === 0;
   const isWorkoutDayOfWeek = STREAK_DAYS.includes(todayKey);
 
   const getGreeting = () => {
-    const hour = new Date().getHours();
+    const hour = getWibHour(new Date());
     if (hour < 11) return "Selamat Pagi";
     if (hour < 15) return "Selamat Siang";
     if (hour < 18) return "Selamat Sore";
@@ -357,13 +405,16 @@ export default function Home({
   const parsedInputMl = Math.max(0, parseInt(inputWaterMl, 10) || 0);
   const isCloudHydratedRef = useRef(false);
   const isTogglingStreakRef = useRef(false);
+  const togglingCountRef = useRef(0);
   const isUpdatingWaterRef = useRef(false);
   const waterSyncTimerRef = useRef(null);
+  const waterUnlockTimerRef = useRef(null);
   const manualUncheckedDatesRef = useRef(new Set());
   const prevTodayCompletedPropRef = useRef(Boolean(todayWorkout?.completed));
   const workoutDatesRef = useRef([]);
   const streakFloorDateRef = useRef(null);
   const fetchVersionRef = useRef(0);
+  const lastDateRef = useRef(toLocalDateStr(new Date()));
 
   useEffect(() => {
     workoutDatesRef.current = workoutDates;
@@ -398,22 +449,35 @@ export default function Home({
     };
   }, [userId, accountKey]);
 
+  const effectiveKey = (resolvedUserId || accountKey || "guest").toLowerCase();
+
   useEffect(() => {
     return () => {
       if (waterSyncTimerRef.current) {
         clearTimeout(waterSyncTimerRef.current);
+        waterSyncTimerRef.current = null;
       }
+      if (waterUnlockTimerRef.current) {
+        clearTimeout(waterUnlockTimerRef.current);
+        waterUnlockTimerRef.current = null;
+      }
+      isUpdatingWaterRef.current = false;
     };
-  }, []);
-
-  const effectiveKey = (resolvedUserId || accountKey || "guest").toLowerCase();
+  }, [effectiveKey]);
 
   const getStorageKeyVariants = useCallback(
     (uidOverride = resolvedUserId) => {
+      const hasAccount = Boolean(
+        uidOverride ||
+        resolvedUserId ||
+        userId ||
+        (accountKey && accountKey !== "guest"),
+      );
       const variants = new Set();
       [uidOverride, resolvedUserId, userId, accountKey, effectiveKey].forEach(
         (k) => {
           if (k && typeof k === "string") {
+            if (hasAccount && k.toLowerCase() === "guest") return;
             variants.add(k);
             variants.add(k.toLowerCase());
           }
@@ -470,46 +534,135 @@ export default function Home({
     [getStorageKeyVariants, resolvedUserId],
   );
 
+  // ==================== CEK STATUS ABSENSI HARI INI (REAL-TIME) ====================
+  const [hasCheckedInToday, setHasCheckedInToday] = useState(false);
+
+  const attendanceReqRef = useRef(0);
+
+  const checkTodayAttendance = useCallback(async () => {
+    const reqId = ++attendanceReqRef.current;
+    const nowStr = toLocalDateStr(new Date());
+
+    const localAtt = safeParseJson(
+      localStorage.getItem(`gym_attendance_${effectiveKey}`),
+      [],
+    );
+    const foundLocal =
+      Array.isArray(localAtt) &&
+      localAtt.some(
+        (log) => log?.date === nowStr || log?.check_in_date === nowStr,
+      );
+
+    if (!resolvedUserId) {
+      setHasCheckedInToday(foundLocal);
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from("gym_attendance_logs")
+      .select("id, status")
+      .eq("user_id", resolvedUserId)
+      .eq("check_in_date", nowStr)
+      .limit(1);
+
+    if (reqId !== attendanceReqRef.current) return;
+
+    if (error) {
+      console.error("Gagal mengecek status absensi hari ini:", error.message);
+      setHasCheckedInToday(foundLocal);
+      return;
+    }
+
+    setHasCheckedInToday(Array.isArray(data) && data.length > 0);
+  }, [resolvedUserId, effectiveKey]);
+
+  useEffect(() => {
+    checkTodayAttendance();
+
+    if (!resolvedUserId) return undefined;
+
+    const channel = supabase
+      .channel(`home-attendance-${resolvedUserId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "gym_attendance_logs",
+          filter: `user_id=eq.${resolvedUserId}`,
+        },
+        () => checkTodayAttendance(),
+      )
+      .subscribe();
+
+    const onSync = () => checkTodayAttendance();
+    window.addEventListener("gym_home_sync", onSync);
+    window.addEventListener("focus", onSync);
+
+    return () => {
+      supabase.removeChannel(channel);
+      window.removeEventListener("gym_home_sync", onSync);
+      window.removeEventListener("focus", onSync);
+    };
+  }, [resolvedUserId, dateTick, checkTodayAttendance]);
+
   // ==================== MUAT PENGUMUMAN ADMIN (REAL-TIME) ====================
+  const annReqRef = useRef(0);
+
   const fetchAnnouncements = useCallback(async () => {
+    const reqId = ++annReqRef.current;
     try {
-      const nowIso = new Date().toISOString();
-      let { data, error } = await supabase
+      const nowMs = Date.now();
+      const { data, error } = await supabase
         .from("gym_announcements")
         .select("*")
+        .eq("is_active", true)
+        .in("target_page", ["home", "both"])
         .order("created_at", { ascending: false })
-        .limit(10);
+        .limit(30);
 
-      // Fallback jika nama tabel di database adalah `announcements`
+      if (reqId !== annReqRef.current) return;
       if (error) {
-        const fallbackRes = await supabase
-          .from("announcements")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .limit(10);
-        data = fallbackRes.data;
-        error = fallbackRes.error;
+        console.error("Gagal memuat pengumuman Home:", error.message);
+        return;
       }
+      if (!Array.isArray(data)) return;
 
-      if (error || !Array.isArray(data)) return;
-
-      const activeList = data.filter((item) => {
-        if (item.is_active === false || item.status === "inactive")
-          return false;
-        const expiryField =
-          item.expires_at || item.expired_at || item.valid_until || null;
-        if (expiryField && new Date(expiryField).toISOString() < nowIso) {
-          return false;
-        }
-        return Boolean(
-          item.title || item.judul || item.content || item.message || item.isi,
-        );
-      });
+      const activeList = data
+        .filter((item) => {
+          if (item.is_active === false || item.status === "inactive")
+            return false;
+          const targetPage = String(item.target_page || "home")
+            .toLowerCase()
+            .trim();
+          if (targetPage !== "home" && targetPage !== "both") return false;
+          const expiryField =
+            item.expires_at || item.expired_at || item.valid_until || null;
+          if (expiryField) {
+            const expiryDate = new Date(expiryField);
+            if (
+              !Number.isNaN(expiryDate.getTime()) &&
+              expiryDate.getTime() < nowMs
+            ) {
+              return false;
+            }
+          }
+          return Boolean(
+            item.title ||
+            item.judul ||
+            item.content ||
+            item.message ||
+            item.isi,
+          );
+        })
+        .slice(0, 10);
 
       setAnnouncements(activeList);
       setActiveAnnouncementIdx(0);
     } catch (err) {
-      console.error("Gagal memuat pengumuman:", err);
+      if (reqId === annReqRef.current) {
+        console.error("Gagal memuat pengumuman:", err);
+      }
     }
   }, []);
 
@@ -525,16 +678,27 @@ export default function Home({
           fetchAnnouncements();
         },
       )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "announcements" },
-        () => {
-          fetchAnnouncements();
-        },
-      )
       .subscribe();
 
+    const expiryTimer = setInterval(() => {
+      const nowMs = Date.now();
+      setAnnouncements((prev) => {
+        const next = prev.filter((item) => {
+          const expiryField =
+            item.expires_at || item.expired_at || item.valid_until || null;
+          if (!expiryField) return true;
+          const expiryDate = new Date(expiryField);
+          return Number.isNaN(expiryDate.getTime())
+            ? true
+            : expiryDate.getTime() >= nowMs;
+        });
+        return next.length === prev.length ? prev : next;
+      });
+    }, 60000);
+
     return () => {
+      annReqRef.current += 1;
+      clearInterval(expiryTimer);
       supabase.removeChannel(channel);
     };
   }, [fetchAnnouncements]);
@@ -634,18 +798,28 @@ export default function Home({
           : nextVip
             ? Math.ceil(computedFire / DAYS_PER_FIRE_COLOR)
             : 0;
+      const safeVipStreak = Math.max(0, Number(nextVipStreak) || 0);
+      getStorageKeyVariants(activeUid).forEach((k) => {
+        localStorage.setItem(`gym_vip_streak_${k}`, String(safeVipStreak));
+      });
+
+      const nextWaterDate =
+        overrides.water_date !== undefined
+          ? overrides.water_date
+          : localStorage.getItem(`gym_water_date_${effectiveKey}`) || todayStr;
 
       const { error } = await supabase.from("user_home_states").upsert(
         {
           user_id: activeUid,
           water_intake: Math.max(0, Number(nextWater) || 0),
+          water_date: nextWaterDate,
           target_water: Math.max(100, Number(nextTargetWater) || 2500),
           week_streak: nextWeekStreak,
           week_streak_id: currentWeekId,
           workout_dates: cleanDates,
           user_schedule: nextSchedule,
           is_vip: nextVip,
-          vip_streak: Math.max(0, Number(nextVipStreak) || 0),
+          vip_streak: safeVipStreak,
           updated_at: new Date().toISOString(),
         },
         { onConflict: "user_id" },
@@ -669,7 +843,15 @@ export default function Home({
         );
       }
     },
-    [resolvedUserId, waterIntake, targetWater, scheduleByDay, isVip],
+    [
+      resolvedUserId,
+      effectiveKey,
+      waterIntake,
+      targetWater,
+      scheduleByDay,
+      isVip,
+      getStorageKeyVariants,
+    ],
   );
 
   // Muat riwayat tanggal latihan dari localStorage cache akun aktif (terkunci per YYYY-MM-DD)
@@ -809,12 +991,12 @@ export default function Home({
   const fetchCloudHomeState = useCallback(async () => {
     if (isTogglingStreakRef.current) return;
 
+    const requestVersion = ++fetchVersionRef.current;
+
     if (!resolvedUserId) {
       isCloudHydratedRef.current = false;
       return;
     }
-
-    const requestVersion = ++fetchVersionRef.current;
     const now = new Date();
     const todayStr = toLocalDateStr(now);
     const currentWeekId = getMondayWeekId(now);
@@ -841,10 +1023,18 @@ export default function Home({
       return;
     }
 
-    const data = homeRes.data;
     if (homeRes.error) {
       console.error("Gagal memuat user_home_states:", homeRes.error.message);
+      isCloudHydratedRef.current = false;
+      return;
     }
+    if (progressRes.error) {
+      console.error(
+        "Gagal memuat workout_progress_logs:",
+        progressRes.error.message,
+      );
+    }
+    const data = homeRes.data;
 
     let resolvedWater =
       Number(localStorage.getItem(`gym_water_intake_${effectiveKey}`)) || 0;
@@ -856,13 +1046,15 @@ export default function Home({
     );
 
     if (data) {
-      const updatedDateStr = normalizeToLocalDateStr(data.updated_at);
+      const waterDateStr = normalizeToLocalDateStr(
+        data.water_date || data.updated_at,
+      );
       if (
         typeof data.water_intake === "number" &&
         !isUpdatingWaterRef.current
       ) {
         resolvedWater =
-          updatedDateStr && updatedDateStr !== todayStr
+          waterDateStr && waterDateStr !== todayStr
             ? 0
             : Math.max(0, data.water_intake);
         setWaterIntake(resolvedWater);
@@ -972,38 +1164,72 @@ export default function Home({
     setWorkoutDates(mergedDates);
     writeStreakLocalCache(mergedDates, derivedStreak, currentWeekId);
 
-    const prevCloudCount = Array.isArray(data?.workout_dates)
-      ? data.workout_dates.length
-      : 0;
+    const prevCloudDates = Array.isArray(data?.workout_dates)
+      ? Array.from(
+          new Set(
+            data.workout_dates
+              .map(normalizeToLocalDateStr)
+              .filter((d) => d && d <= todayStr),
+          ),
+        ).sort()
+      : [];
+    const cloudWaterDate = normalizeToLocalDateStr(
+      data?.water_date || data?.updated_at,
+    );
+    const needsWaterReset = Boolean(
+      data && cloudWaterDate && cloudWaterDate !== todayStr,
+    );
     if (
       !data ||
-      mergedDates.length !== prevCloudCount ||
-      data?.week_streak_id !== currentWeekId
+      mergedDates.join(",") !== prevCloudDates.join(",") ||
+      (data?.workout_dates?.length || 0) !== mergedDates.length ||
+      data?.week_streak_id !== currentWeekId ||
+      needsWaterReset
     ) {
       const fireDays = calculateFireStreak(
         mergedDates,
         now,
         streakFloorDateRef.current,
       );
-      await supabase.from("user_home_states").upsert(
+      const nextVipStreak = isVip
+        ? Math.ceil(fireDays / DAYS_PER_FIRE_COLOR)
+        : 0;
+      getStorageKeyVariants(resolvedUserId).forEach((k) => {
+        localStorage.setItem(`gym_vip_streak_${k}`, String(nextVipStreak));
+      });
+      const { error: syncErr } = await supabase.from("user_home_states").upsert(
         {
           user_id: resolvedUserId,
           water_intake: resolvedWater,
+          water_date: todayStr,
           target_water: resolvedTarget,
           week_streak: derivedStreak,
           week_streak_id: currentWeekId,
           workout_dates: mergedDates,
           user_schedule: resolvedSchedule,
           is_vip: Boolean(isVip),
-          vip_streak: isVip ? Math.ceil(fireDays / DAYS_PER_FIRE_COLOR) : 0,
+          vip_streak: nextVipStreak,
           updated_at: new Date().toISOString(),
         },
         { onConflict: "user_id" },
       );
+
+      if (syncErr) {
+        console.error(
+          "Gagal menyinkronkan awal user_home_states:",
+          syncErr.message,
+        );
+      }
     }
 
     isCloudHydratedRef.current = true;
-  }, [resolvedUserId, effectiveKey, isVip, writeStreakLocalCache]);
+  }, [
+    resolvedUserId,
+    effectiveKey,
+    isVip,
+    writeStreakLocalCache,
+    getStorageKeyVariants,
+  ]);
 
   useEffect(() => {
     fetchCloudHomeState();
@@ -1039,9 +1265,14 @@ export default function Home({
     window.addEventListener("focus", handleFullSync);
     const midnightWatcher = setInterval(() => {
       const latestDateStr = toLocalDateStr(new Date());
-      setDateTick((prev) => (prev !== latestDateStr ? latestDateStr : prev));
-      loadStreakFromStorage();
-      fetchCloudHomeState();
+      if (latestDateStr !== lastDateRef.current) {
+        lastDateRef.current = latestDateStr;
+        setDateTick(latestDateStr);
+        loadStreakFromStorage();
+        loadHydrationFromStorage();
+        fetchCloudHomeState();
+        checkTodayAttendance();
+      }
     }, 60000);
 
     return () => {
@@ -1059,6 +1290,7 @@ export default function Home({
     loadScheduleFromStorage,
     loadStreakFromStorage,
     fetchCloudHomeState,
+    checkTodayAttendance,
     persistManualUncheckedCache,
   ]);
 
@@ -1076,8 +1308,13 @@ export default function Home({
       if (waterSyncTimerRef.current) {
         clearTimeout(waterSyncTimerRef.current);
       }
+      if (waterUnlockTimerRef.current) {
+        clearTimeout(waterUnlockTimerRef.current);
+        waterUnlockTimerRef.current = null;
+      }
 
       waterSyncTimerRef.current = setTimeout(async () => {
+        waterSyncTimerRef.current = null;
         try {
           await persistHomeToSupabase({
             water_intake: nextValue,
@@ -1089,8 +1326,11 @@ export default function Home({
             }),
           );
         } finally {
-          setTimeout(() => {
-            isUpdatingWaterRef.current = false;
+          waterUnlockTimerRef.current = setTimeout(() => {
+            waterUnlockTimerRef.current = null;
+            if (!waterSyncTimerRef.current) {
+              isUpdatingWaterRef.current = false;
+            }
           }, 300);
         }
       }, 350);
@@ -1101,6 +1341,7 @@ export default function Home({
   const handleAddWater = (amount) => {
     const validAmount = Number(amount);
     if (!Number.isFinite(validAmount) || validAmount <= 0) return;
+    if (waterIntake >= targetWater) return;
     const next = Math.min(targetWater, waterIntake + validAmount);
     syncWaterValue(next);
   };
@@ -1114,12 +1355,26 @@ export default function Home({
 
   const handleSaveWaterTarget = (e) => {
     e.preventDefault();
+    if (waterSyncTimerRef.current) {
+      clearTimeout(waterSyncTimerRef.current);
+      waterSyncTimerRef.current = null;
+    }
+    if (waterUnlockTimerRef.current) {
+      clearTimeout(waterUnlockTimerRef.current);
+      waterUnlockTimerRef.current = null;
+    }
+    isUpdatingWaterRef.current = false;
     const newTarget = Math.max(100, parseInt(tempWaterTarget, 10) || 2500);
+    const todayStr = toLocalDateStr(new Date());
     setTargetWater(newTarget);
     getStorageKeyVariants().forEach((k) => {
       localStorage.setItem(`gym_target_water_${k}`, newTarget.toString());
     });
-    persistHomeToSupabase({ target_water: newTarget });
+    persistHomeToSupabase({
+      target_water: newTarget,
+      water_intake: waterIntake,
+      water_date: todayStr,
+    });
     setShowWaterModal(false);
   };
 
@@ -1190,6 +1445,7 @@ export default function Home({
 
     // Batalkan semua fetch cloud yang sedang berjalan agar tidak menimpa klik ini
     fetchVersionRef.current += 1;
+    togglingCountRef.current += 1;
     isTogglingStreakRef.current = true;
 
     // 1. UPDATE OPTIMISTIS SEKETIKA (0ms) MENGGUNAKAN REF TERBARU
@@ -1202,9 +1458,15 @@ export default function Home({
     const currentWeekStatus = deriveWeekStreakFromDates(currentDates, now);
     const willBeCompleted = !currentWeekStatus[dayKey];
 
-    // Jika api sudah padam (0) sebelum klik dan user mencentang kemarin, mulai hitungan baru dari tanggal tersebut (1),
-    // tidak menyambung riwayat lama sebelum jeda 3 hari
-    if (willBeCompleted && prevStreakBeforeClick === 0) {
+    // Jika api padam (0) sebelum klik, mulai hitungan baru dari tanggal tersebut.
+    // Jika hari ini sudah dicentang lalu menyusul kemarin, geser batas bawah ke kemarin
+    // agar keduanya terhitung (2) tanpa menyambung riwayat lama sebelum jeda 3 hari.
+    if (
+      willBeCompleted &&
+      (prevStreakBeforeClick === 0 ||
+        (streakFloorDateRef.current &&
+          targetDateStr < streakFloorDateRef.current))
+    ) {
       updateStreakFloorDate(targetDateStr);
     }
 
@@ -1255,20 +1517,28 @@ export default function Home({
       // Sinkronkan ke Progres pada tanggal yang diubah (hari ini / kompensasi 1 hari sebelum) & Absensi jika hari ini
       if (activeUid) {
         const progressStorageKey = `gym_progress_logs_${(activeUid || effectiveKey).toLowerCase()}`;
-        const existingProgressLocal = safeParseJson(
+        const rawProgressLocal = safeParseJson(
           localStorage.getItem(progressStorageKey),
           [],
         );
+        const existingProgressLocal = Array.isArray(rawProgressLocal)
+          ? rawProgressLocal
+          : [];
 
         if (willBeCompleted) {
-          const { data: existingDateLogs } = await supabase
+          const { data: existingDateLogs, error: checkLogErr } = await supabase
             .from("workout_progress_logs")
             .select("id")
             .eq("user_id", activeUid)
             .eq("workout_date", targetDateStr)
             .limit(1);
 
-          if (!existingDateLogs || existingDateLogs.length === 0) {
+          if (checkLogErr) {
+            console.error(
+              "Gagal memeriksa log latihan tanggal tersebut:",
+              checkLogErr.message,
+            );
+          } else if (!existingDateLogs || existingDateLogs.length === 0) {
             const summaryLog = {
               id: Date.now(),
               date: targetDateStr,
@@ -1281,27 +1551,42 @@ export default function Home({
               duration: 30,
             };
 
-            localStorage.setItem(
-              progressStorageKey,
-              JSON.stringify([summaryLog, ...existingProgressLocal]),
-            );
+            const { data: insertedSummary, error: insertSummaryErr } =
+              await supabase
+                .from("workout_progress_logs")
+                .insert({
+                  user_id: activeUid,
+                  workout_date: targetDateStr,
+                  category: summaryLog.category,
+                  exercise: summaryLog.exercise,
+                  weight: 0,
+                  sets: 1,
+                  reps: 1,
+                  total_volume: 0,
+                  duration_minutes: 30,
+                })
+                .select("id")
+                .maybeSingle();
 
-            await supabase.from("workout_progress_logs").insert({
-              user_id: activeUid,
-              workout_date: targetDateStr,
-              category: summaryLog.category,
-              exercise: summaryLog.exercise,
-              weight: 0,
-              sets: 1,
-              reps: 1,
-              total_volume: 0,
-              duration_minutes: 30,
-            });
+            if (!insertSummaryErr) {
+              if (insertedSummary?.id) {
+                summaryLog.id = insertedSummary.id;
+              }
+              localStorage.setItem(
+                progressStorageKey,
+                JSON.stringify([summaryLog, ...existingProgressLocal]),
+              );
+            } else {
+              console.error(
+                "Gagal menyimpan ringkasan sesi harian:",
+                insertSummaryErr.message,
+              );
+            }
           }
 
           if (targetDateStr === todayStr) {
             const nowIso = new Date().toISOString();
-            await supabase
+            const { error: attUpdateErr } = await supabase
               .from("gym_attendance_logs")
               .update({
                 status: "checked_out",
@@ -1312,42 +1597,61 @@ export default function Home({
               .eq("check_in_date", todayStr)
               .eq("status", "inside");
 
-            const attStorageKey = `gym_attendance_${(activeUid || effectiveKey).toLowerCase()}`;
-            const cachedAttendance = safeParseJson(
-              localStorage.getItem(attStorageKey),
-              [],
-            );
-            if (
-              Array.isArray(cachedAttendance) &&
-              cachedAttendance.length > 0
-            ) {
-              const updatedAtt = cachedAttendance.map((log) =>
-                log.date === todayStr && log.status !== "checked_out"
-                  ? { ...log, status: "checked_out", checkedOutAt: nowIso }
-                  : log,
+            if (attUpdateErr) {
+              console.error(
+                "Gagal memperbarui status check-out absensi:",
+                attUpdateErr.message,
               );
-              localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
+            } else {
+              const attStorageKey = `gym_attendance_${(activeUid || effectiveKey).toLowerCase()}`;
+              const cachedAttendance = safeParseJson(
+                localStorage.getItem(attStorageKey),
+                [],
+              );
+              if (
+                Array.isArray(cachedAttendance) &&
+                cachedAttendance.length > 0
+              ) {
+                const updatedAtt = cachedAttendance.map((log) =>
+                  log.date === todayStr && log.status !== "checked_out"
+                    ? {
+                        ...log,
+                        status: "checked_out",
+                        checkedOutAt: nowIso,
+                        exitReason: "workout_completed",
+                      }
+                    : log,
+                );
+                localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
+              }
             }
           }
         } else {
-          const filteredProgress = existingProgressLocal.filter(
-            (item) =>
-              !(
-                item.date === targetDateStr &&
-                item.exercise === "Sesi Latihan Harian Selesai"
-              ),
-          );
-          localStorage.setItem(
-            progressStorageKey,
-            JSON.stringify(filteredProgress),
-          );
-
-          await supabase
+          const { error: delSummaryErr } = await supabase
             .from("workout_progress_logs")
             .delete()
             .eq("user_id", activeUid)
             .eq("workout_date", targetDateStr)
             .eq("exercise", "Sesi Latihan Harian Selesai");
+
+          if (delSummaryErr) {
+            console.error(
+              "Gagal menghapus ringkasan sesi harian:",
+              delSummaryErr.message,
+            );
+          } else {
+            const filteredProgress = existingProgressLocal.filter(
+              (item) =>
+                !(
+                  item.date === targetDateStr &&
+                  item.exercise === "Sesi Latihan Harian Selesai"
+                ),
+            );
+            localStorage.setItem(
+              progressStorageKey,
+              JSON.stringify(filteredProgress),
+            );
+          }
         }
       }
 
@@ -1364,8 +1668,11 @@ export default function Home({
       window.dispatchEvent(
         new CustomEvent("gym_home_sync", { detail: { source: "home" } }),
       );
+    } catch (err) {
+      console.error("Gagal menyinkronkan streak latihan:", err);
     } finally {
-      isTogglingStreakRef.current = false;
+      togglingCountRef.current = Math.max(0, togglingCountRef.current - 1);
+      isTogglingStreakRef.current = togglingCountRef.current > 0;
     }
   };
 
@@ -1379,9 +1686,8 @@ export default function Home({
   const targetProtein = Number(nutritionData?.targetProtein) || 0;
   const foodLogs = nutritionData?.foodLogs || [];
 
-  const totalCalories = foodLogs.reduce(
-    (acc, item) => acc + (Number(item.cal) || 0),
-    0,
+  const totalCalories = Math.round(
+    foodLogs.reduce((acc, item) => acc + (Number(item.cal) || 0), 0),
   );
   const totalProtein = foodLogs.reduce(
     (acc, item) => acc + (Number(item.protein) || 0),
@@ -1483,6 +1789,7 @@ export default function Home({
           <div className="flex items-center space-x-3 text-xs text-stone-500 font-medium">
             <span>
               {todayDateObj.toLocaleDateString("id-ID", {
+                timeZone: APP_TIMEZONE,
                 weekday: "long",
                 day: "numeric",
                 month: "long",
@@ -1507,22 +1814,31 @@ export default function Home({
         </div>
 
         <div>
-          <button
-            onClick={() => {
-              if (!isVip) {
-                if (onRestrictedClick) onRestrictedClick();
-                else if (setActiveMenu) setActiveMenu("Membership");
-                return;
-              }
-              if (setActiveMenu) setActiveMenu("Attendance");
-            }}
-            className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3.5 rounded-2xl shadow-sm transition-all flex items-center space-x-2 cursor-pointer"
-          >
-            <span className="text-sm">{isSunday ? "🏠" : "📷"}</span>
-            <span>
-              {isSunday ? "Kode absensi Home Workout" : "Scan QR absensi gym"}
-            </span>
-          </button>
+          {hasCheckedInToday ? (
+            <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-bold px-5 py-3.5 rounded-2xl shadow-2xs flex items-center space-x-2">
+              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center text-[11px] font-black">
+                ✓
+              </span>
+              <span>Sudah Absen Hari Ini</span>
+            </div>
+          ) : (
+            <button
+              onClick={() => {
+                if (!isVip) {
+                  if (onRestrictedClick) onRestrictedClick();
+                  else if (setActiveMenu) setActiveMenu("Membership");
+                  return;
+                }
+                if (setActiveMenu) setActiveMenu("Attendance");
+              }}
+              className="bg-[#112217] hover:bg-black text-white text-xs font-bold px-5 py-3.5 rounded-2xl shadow-sm transition-all flex items-center space-x-2 cursor-pointer"
+            >
+              <span className="text-sm">{isSunday ? "🏠" : "📷"}</span>
+              <span>
+                {isSunday ? "Kode absensi Home Workout" : "Scan QR absensi gym"}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1540,7 +1856,8 @@ export default function Home({
             currentAnnouncement.isi ||
             "";
           const annType = String(
-            currentAnnouncement.type ||
+            currentAnnouncement.tag ||
+              currentAnnouncement.type ||
               currentAnnouncement.category ||
               currentAnnouncement.priority ||
               "INFO GYM",

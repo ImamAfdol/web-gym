@@ -1,38 +1,82 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { supabase } from "../lib/supabaseClient";
 
+// ==================== KONFIGURASI AI NUTRISI ====================
+const EDGE_FUNCTION_NAME = "gym-ai-nutrition";
+const LOGO_SRC = "/logo-gym.jpg";
+const MAX_INPUT_LENGTH = 500;
+const MAX_SAVED_MESSAGES = 60;
+const MAX_CONTEXT_MESSAGES = 8;
+const FOOD_LOGS_PAGE_SIZE = 1000;
+const FOOD_LOGS_MAX_PAGES = 50;
+const APP_TIMEZONE = "Asia/Jakarta";
+
+const isLocalErrorMessage = (msg) => Boolean(msg?.isError);
+
 const stripHiddenNutritionTag = (text = "") =>
-  text
+  String(text)
     .replace(
-      /(?:```(?:json)?\s*)?(?:\x60)?\s*\[NUTRITION_DATA\](?:\x60)?[\s\S]*?(?:\x60)?\[\/NUTRITION_DATA\](?:\x60)?(?:\s*```)?/gi,
+      /(?:\x60{3}(?:json)?\s*)?(?:\x60)?\s*\[NUTRITION_DATA\](?:\x60)?[\s\S]*?(?:\x60)?\[\/NUTRITION_DATA\](?:\x60)?(?:\s*\x60{3})?/gi,
       "",
     )
     .replace(
-      /(?:```(?:json)?\s*)?(?:\x60)?\s*<!--NUTRITION_JSON:(?:\x60)?[\s\S]*?(?:\x60)?-->(?:\x60)?(?:\s*```)?/gi,
+      /(?:\x60{3}(?:json)?\s*)?(?:\x60)?\s*<!--NUTRITION_JSON:(?:\x60)?[\s\S]*?(?:\x60)?-->(?:\x60)?(?:\s*\x60{3})?/gi,
+      "",
+    )
+    .replace(
+      /(?:\x60{3}(?:json)?\s*)?(?:\x60)?\s*(?:\[NUTRITION_DATA\]|<!--NUTRITION_JSON:)[\s\S]*$/gi,
       "",
     )
     .trim();
 
-const FormatChatMessage = ({ text }) => {
+const FormatChatMessage = ({ text, isUser = false }) => {
   const cleanText = stripHiddenNutritionTag(text);
   if (!cleanText) return null;
 
-  return (
-    <div className="whitespace-pre-wrap leading-relaxed space-y-1">
-      {cleanText.split("\n").map((line, index) => {
-        const parts = line.split(/(\*\*.*?\*\*)/g);
+  const formatInline = (line) =>
+    line.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, i) => {
+      if (part.startsWith("**") && part.endsWith("**")) {
         return (
-          <p key={index} className="min-h-[1em]">
-            {parts.map((part, i) => {
-              if (part.startsWith("**") && part.endsWith("**")) {
-                return (
-                  <strong key={i} className="font-extrabold text-stone-900">
-                    {part.slice(2, -2)}
-                  </strong>
-                );
-              }
-              return part;
-            })}
+          <strong
+            key={i}
+            className={
+              isUser
+                ? "font-extrabold text-white"
+                : "font-extrabold text-stone-900"
+            }
+          >
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (part.startsWith("*") && part.endsWith("*")) {
+        return <em key={i}>{part.slice(1, -1)}</em>;
+      }
+      return part;
+    });
+
+  return (
+    <div className="break-words leading-relaxed space-y-1">
+      {cleanText.split("\n").map((line, index) => {
+        const trimmedLine = line.trim();
+        if (!trimmedLine) {
+          return <div key={index} className="h-1" />;
+        }
+
+        const bulletMatch = !isUser ? trimmedLine.match(/^[*-]\s+(.+)$/) : null;
+
+        if (bulletMatch) {
+          return (
+            <div key={index} className="flex items-start gap-2">
+              <span className="shrink-0 mt-0.5">•</span>
+              <span>{formatInline(bulletMatch[1])}</span>
+            </div>
+          );
+        }
+
+        return (
+          <p key={index} className="min-h-[1em] whitespace-pre-wrap">
+            {formatInline(trimmedLine)}
           </p>
         );
       })}
@@ -40,49 +84,92 @@ const FormatChatMessage = ({ text }) => {
   );
 };
 
+const VALID_MEAL_TIMES = ["Sarapan", "Makan Siang", "Makan Malam", "Camilan"];
+
+const normalizeAiMealTime = (rawMealTime = "") => {
+  const matched = VALID_MEAL_TIMES.find(
+    (opt) =>
+      opt.toLowerCase() ===
+      String(rawMealTime || "")
+        .trim()
+        .toLowerCase(),
+  );
+  return matched || "";
+};
+
 // Mengekstrak data nutrisi hanya dari tag JSON tersembunyi balasan AI
-const extractNutritionItemsFromAiReply = (rawText = "") => {
+const extractNutritionPayloadFromAiReply = (rawText = "") => {
   const tagMatch =
-    rawText.match(/\[NUTRITION_DATA\]([\s\S]*?)\[\/NUTRITION_DATA\]/i) ||
-    rawText.match(/<!--NUTRITION_JSON:([\s\S]*?)-->/i);
-  if (!tagMatch?.[1]) return [];
+    String(rawText).match(
+      /\[NUTRITION_DATA\]([\s\S]*?)\[\/NUTRITION_DATA\]/i,
+    ) || String(rawText).match(/<!--NUTRITION_JSON:([\s\S]*?)-->/i);
+  if (!tagMatch?.[1]) return { items: [], mealTime: "Sarapan" };
 
   try {
-    const parsed = JSON.parse(tagMatch[1].trim());
+    const cleanedJson = tagMatch[1]
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .replace(/^`|`$/g, "")
+      .trim();
+
+    const parsed = JSON.parse(cleanedJson);
+    if (!parsed || typeof parsed !== "object") {
+      return { items: [], mealTime: "Sarapan" };
+    }
+
     const rawItems = Array.isArray(parsed.items)
       ? parsed.items
-      : parsed && typeof parsed === "object"
+      : !Array.isArray(parsed)
         ? [parsed]
         : [];
-    if (rawItems.length === 0) return [];
+    if (rawItems.length === 0) return { items: [], mealTime: "Sarapan" };
+
+    const isNumberValue = (value) =>
+      value !== null &&
+      value !== undefined &&
+      typeof value !== "boolean" &&
+      !Array.isArray(value) &&
+      String(value).trim() !== "" &&
+      Number.isFinite(Number(value)) &&
+      Number(value) >= 0;
+
+    let detectedMealTime = normalizeAiMealTime(parsed?.mealTime);
+
     const items = rawItems.map((item, idx) => {
-      const name = String(item.name || "").trim();
-      const isNumberValue = (value) =>
-        String(value).trim() !== "" &&
-        value !== null &&
-        value !== undefined &&
-        Number.isFinite(Number(value));
-      const cal = Number(item.cal);
-      const protein = Number(item.protein);
-      const carbs = Number(item.carbs);
-      const fat = Number(item.fat);
+      const name = String(item?.name || "")
+        .trim()
+        .slice(0, 160);
+      const cal = Number(item?.cal);
+      const protein = Number(item?.protein);
+      const carbs = Number(item?.carbs);
+      const fat = Number(item?.fat);
 
       if (
         !name ||
         /^(kalori|nutrisi)$/i.test(name) ||
-        !isNumberValue(item.cal) ||
-        !isNumberValue(item.protein) ||
-        !isNumberValue(item.carbs) ||
-        !isNumberValue(item.fat)
+        !isNumberValue(item?.cal) ||
+        !isNumberValue(item?.protein) ||
+        !isNumberValue(item?.carbs) ||
+        !isNumberValue(item?.fat)
       ) {
         return null;
+      }
+
+      if (!detectedMealTime) {
+        detectedMealTime = normalizeAiMealTime(item?.mealTime);
       }
 
       return {
         tempId: `${Date.now()}-${idx}`,
         selected: true,
         name,
-        type: item.type === "minuman" ? "minuman" : "makanan",
+        type:
+          String(item?.type || "")
+            .trim()
+            .toLowerCase() === "minuman"
+            ? "minuman"
+            : "makanan",
         cal: String(Math.round(cal)),
         protein: String(Math.round(protein * 10) / 10),
         carbs: String(Math.round(carbs * 10) / 10),
@@ -90,11 +177,16 @@ const extractNutritionItemsFromAiReply = (rawText = "") => {
       };
     });
 
-    return items.every(Boolean) ? items : [];
+    return items.every(Boolean)
+      ? { items, mealTime: detectedMealTime || "Sarapan" }
+      : { items: [], mealTime: "Sarapan" };
   } catch {
-    return [];
+    return { items: [], mealTime: "Sarapan" };
   }
 };
+
+const extractNutritionItemsFromAiReply = (rawText = "") =>
+  extractNutritionPayloadFromAiReply(rawText).items;
 
 const CustomSelect = ({
   value,
@@ -108,8 +200,8 @@ const CustomSelect = ({
   const containerRef = useRef(null);
 
   useEffect(() => {
-    if (disabled) {
-      setIsOpen(false);
+    if (disabled || !isOpen) {
+      if (disabled) setIsOpen(false);
       return;
     }
     const handleClickOutside = (event) => {
@@ -122,16 +214,19 @@ const CustomSelect = ({
     };
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
+        // Tutup dropdown terlebih dahulu tanpa ikut menutup modal induk
+        event.preventDefault();
+        event.stopPropagation();
         setIsOpen(false);
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("keydown", handleKeyDown, true);
     return () => {
       document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [disabled]);
+  }, [disabled, isOpen]);
 
   const selectedOption = options.find((opt) => opt.value === value);
   const paddingClass = size === "lg" ? "px-4 py-3" : "px-4 py-2.5";
@@ -162,7 +257,7 @@ const CustomSelect = ({
       </button>
 
       {isOpen && !disabled && (
-        <div className="absolute left-0 right-0 mt-1.5 z-50 bg-white border border-emerald-200/90 rounded-2xl shadow-xl p-1.5 max-h-48 overflow-y-auto space-y-0.5">
+        <div className="nutri-dropdown-in absolute left-0 right-0 mt-1.5 z-50 bg-white border border-emerald-200/90 rounded-2xl shadow-xl p-1.5 max-h-48 overflow-y-auto overscroll-contain space-y-0.5">
           {options.map((opt) => {
             const isSelected = opt.value === value;
             return (
@@ -252,29 +347,43 @@ const isPackagedFoodName = (foodLabel = "") => {
   );
 };
 
-const getTodayDateString = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
+// Seluruh tanggal & jam disamakan ke zona waktu WIB (Asia/Jakarta) agar konsisten dengan backend
+const getTodayDateString = () =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: APP_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+
+const getCurrentTimeWIB = () =>
+  new Date().toLocaleTimeString("id-ID", {
+    timeZone: APP_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 
 const getPastDateString = (daysAgo) => {
-  const d = new Date();
-  d.setDate(d.getDate() - daysAgo);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  const todayWib = getTodayDateString();
+  const [y, m, d] = todayWib.split("-").map(Number);
+  const utcDate = new Date(Date.UTC(y, m - 1, d));
+  utcDate.setUTCDate(utcDate.getUTCDate() - daysAgo);
+  return utcDate.toISOString().slice(0, 10);
+};
+
+const parseCalendarDateToNoonUTC = (dateStr) => {
+  const [y, m, d] = String(dateStr || "")
+    .split("-")
+    .map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
 };
 
 const formatReadableDate = (dateStr) => {
-  if (!dateStr) return "-";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  if (!y || !m || !d) return dateStr;
-  const dateObj = new Date(y, m - 1, d);
+  const dateObj = parseCalendarDateToNoonUTC(dateStr);
+  if (!dateObj) return dateStr || "-";
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     weekday: "short",
     day: "numeric",
     month: "short",
@@ -283,11 +392,10 @@ const formatReadableDate = (dateStr) => {
 };
 
 const formatFullDayDateYear = (dateStr) => {
-  if (!dateStr) return "-";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  if (!y || !m || !d) return dateStr;
-  const dateObj = new Date(y, m - 1, d);
+  const dateObj = parseCalendarDateToNoonUTC(dateStr);
+  if (!dateObj) return dateStr || "-";
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     weekday: "long",
     day: "numeric",
     month: "short",
@@ -296,11 +404,10 @@ const formatFullDayDateYear = (dateStr) => {
 };
 
 const formatDayNameOnly = (dateStr) => {
-  if (!dateStr) return "";
-  const [y, m, d] = dateStr.split("-").map(Number);
-  if (!y || !m || !d) return dateStr;
-  const dateObj = new Date(y, m - 1, d);
+  const dateObj = parseCalendarDateToNoonUTC(dateStr);
+  if (!dateObj) return dateStr || "";
   return dateObj.toLocaleDateString("id-ID", {
+    timeZone: APP_TIMEZONE,
     weekday: "long",
   });
 };
@@ -423,7 +530,8 @@ const getUnitGrams = (unit, foodLabel = "", type = "makanan") => {
 };
 
 const computeNutritionFromBase100 = (baseItem, qty, unit, type) => {
-  const safeQty = Math.max(0.1, parseFloat(qty) || 1);
+  const parsedQty = parseFloat(qty);
+  const safeQty = Number.isFinite(parsedQty) ? Math.max(0.1, parsedQty) : 1;
   const unitGrams = getUnitGrams(unit, baseItem.name, type);
   const totalGrams = safeQty * unitGrams;
   const multiplier = totalGrams / 100;
@@ -438,47 +546,62 @@ const computeNutritionFromBase100 = (baseItem, qty, unit, type) => {
   };
 };
 
-const sortSearchMatches = (items, rawQuery) => {
-  const q = rawQuery.toLowerCase().trim();
-  return [...items].sort((a, b) => {
-    const aName = (a.name || "").toLowerCase();
-    const bName = (b.name || "").toLowerCase();
+// ==================== PENCARIAN DATASET TERURUT & PRIORITAS AWALAN ====================
+const escapeLikePattern = (str = "") => String(str).replace(/[\\%_]/g, "\\$&");
 
+const escapeRegExp = (str = "") =>
+  String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const getSearchMatchTier = (nameLower, fullQuery, tokens) => {
+  if (nameLower === fullQuery) return 0;
+  if (nameLower === `${fullQuery} biasa`) return 1;
+  if (nameLower.startsWith(fullQuery)) return 2;
+
+  const escapedFull = escapeRegExp(fullQuery);
+  const wordStartPhraseRegex = new RegExp(
+    `(?:^|\\s|[^\\p{L}\\p{N}])${escapedFull}`,
+    "u",
+  );
+  if (wordStartPhraseRegex.test(nameLower)) return 3;
+
+  if (tokens.length > 1) {
+    if (nameLower.startsWith(tokens[0])) return 4;
+    const words = nameLower.split(/[^a-z0-9]+/i).filter(Boolean);
+    const allTokensStartWords = tokens.every((t) =>
+      words.some((w) => w.startsWith(t)),
+    );
+    if (allTokensStartWords) return 5;
+  }
+
+  if (nameLower.includes(fullQuery)) return 6;
+  return 7;
+};
+
+const sortSearchMatches = (items, rawQuery) => {
+  const q = String(rawQuery || "")
+    .toLowerCase()
+    .trim();
+  const tokens = q.split(/\s+/).filter(Boolean);
+
+  return [...items].sort((a, b) => {
+    const aName = (a.name || "").toLowerCase().trim();
+    const bName = (b.name || "").toLowerCase().trim();
+
+    const aTier = getSearchMatchTier(aName, q, tokens);
+    const bTier = getSearchMatchTier(bName, q, tokens);
+    if (aTier !== bTier) return aTier - bTier;
+
+    // Menu tunggal diprioritaskan di dalam tingkat relevansi yang sama
     const aSingle = aName.includes("+") ? 1 : 0;
     const bSingle = bName.includes("+") ? 1 : 0;
     if (aSingle !== bSingle) return aSingle - bSingle;
-
-    const aExact = aName === q ? 0 : 1;
-    const bExact = bName === q ? 0 : 1;
-    if (aExact !== bExact) return aExact - bExact;
-
-    const aBiasa = aName === `${q} biasa` ? 0 : 1;
-    const bBiasa = bName === `${q} biasa` ? 0 : 1;
-    if (aBiasa !== bBiasa) return aBiasa - bBiasa;
-
-    const aStarts = aName.startsWith(q) ? 0 : 1;
-    const bStarts = bName.startsWith(q) ? 0 : 1;
-    if (aStarts !== bStarts) return aStarts - bStarts;
-
-    const aIncludesPhrase = aName.includes(q) ? 0 : 1;
-    const bIncludesPhrase = bName.includes(q) ? 0 : 1;
-    if (aIncludesPhrase !== bIncludesPhrase)
-      return aIncludesPhrase - bIncludesPhrase;
 
     return aName.localeCompare(bName, "id");
   });
 };
 
-const searchFoodsDataset = async (tokens, limit = 50) => {
-  const runQuery = async () => {
-    let q = supabase.from("foods").select("*").limit(limit);
-    tokens.forEach((t) => {
-      q = q.ilike("name", `%${t}%`);
-    });
-    return await q;
-  };
-
-  let res = await runQuery();
+const runWithSessionRetry = async (queryFn) => {
+  let res = await queryFn();
 
   if (
     res.error &&
@@ -486,11 +609,148 @@ const searchFoodsDataset = async (tokens, limit = 50) => {
   ) {
     const { error: refreshErr } = await supabase.auth.refreshSession();
     if (!refreshErr) {
-      res = await runQuery();
+      res = await queryFn();
     }
   }
 
   return res;
+};
+
+// Ambil seluruh riwayat user_food_logs melewati batas default 1.000 baris PostgREST
+const fetchAllUserFoodLogs = async (targetUserId) => {
+  const allRows = [];
+  for (let page = 0; page < FOOD_LOGS_MAX_PAGES; page++) {
+    const from = page * FOOD_LOGS_PAGE_SIZE;
+    const to = from + FOOD_LOGS_PAGE_SIZE - 1;
+    const { data, error } = await runWithSessionRetry(() =>
+      supabase
+        .from("user_food_logs")
+        .select("*")
+        .eq("user_id", targetUserId)
+        .order("log_date", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, to),
+    );
+    if (error) {
+      return { data: allRows, error };
+    }
+    const batch = Array.isArray(data) ? data : [];
+    allRows.push(...batch);
+    if (batch.length < FOOD_LOGS_PAGE_SIZE) {
+      break;
+    }
+  }
+  return { data: allRows, error: null };
+};
+
+const searchFoodsDataset = async (rawQuery, limit = 100) => {
+  const cleanQuery = String(rawQuery || "")
+    .trim()
+    .toLowerCase();
+  const tokens = cleanQuery.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { data: [], error: null };
+  }
+
+  const escapedFull = escapeLikePattern(cleanQuery);
+  const escapedFirst = escapeLikePattern(tokens[0]);
+
+  const executeSearch = async () => {
+    const dedupeMap = new Map();
+    const addRows = (rows) => {
+      (rows || []).forEach((row) => {
+        const key =
+          row.code ||
+          row.id ||
+          String(row.name || "")
+            .toLowerCase()
+            .trim();
+        if (!dedupeMap.has(key)) {
+          dedupeMap.set(key, row);
+        }
+      });
+    };
+
+    if (tokens.length === 1) {
+      // Lapis 1 & 2: prioritaskan yang diawali frasa pencarian lalu awal kata lain
+      const [prefixRes, wordStartRes] = await Promise.all([
+        supabase
+          .from("foods")
+          .select("*")
+          .ilike("name", `${escapedFull}%`)
+          .order("name", { ascending: true })
+          .limit(limit),
+        supabase
+          .from("foods")
+          .select("*")
+          .ilike("name", `% ${escapedFull}%`)
+          .order("name", { ascending: true })
+          .limit(limit),
+      ]);
+
+      if (prefixRes.error) return prefixRes;
+      if (wordStartRes.error) return wordStartRes;
+
+      addRows(prefixRes.data);
+      addRows(wordStartRes.data);
+
+      // Untuk kata pendek 2 huruf (mis. "in"), hanya cari tengah kata jika hasil awalan kosong
+      const shouldFetchSubstring =
+        cleanQuery.length >= 3 || dedupeMap.size === 0;
+
+      if (shouldFetchSubstring && dedupeMap.size < limit) {
+        const remainingLimit = Math.max(20, limit - dedupeMap.size);
+        const subRes = await supabase
+          .from("foods")
+          .select("*")
+          .ilike("name", `%${escapedFull}%`)
+          .order("name", { ascending: true })
+          .limit(remainingLimit);
+
+        if (subRes.error) return subRes;
+        addRows(subRes.data);
+      }
+
+      return {
+        data: sortSearchMatches(Array.from(dedupeMap.values()), cleanQuery),
+        error: null,
+      };
+    }
+
+    // Multi-kata: prioritaskan yang diawali kata pertama, lalu seluruh kecocokan AND
+    const [prefixMultiRes, allMultiRes] = await Promise.all([
+      (() => {
+        let q = supabase
+          .from("foods")
+          .select("*")
+          .ilike("name", `${escapedFirst}%`);
+        tokens.slice(1).forEach((t) => {
+          q = q.ilike("name", `%${escapeLikePattern(t)}%`);
+        });
+        return q.order("name", { ascending: true }).limit(limit);
+      })(),
+      (() => {
+        let q = supabase.from("foods").select("*");
+        tokens.forEach((t) => {
+          q = q.ilike("name", `%${escapeLikePattern(t)}%`);
+        });
+        return q.order("name", { ascending: true }).limit(limit);
+      })(),
+    ]);
+
+    if (prefixMultiRes.error) return prefixMultiRes;
+    if (allMultiRes.error) return allMultiRes;
+
+    addRows(prefixMultiRes.data);
+    addRows(allMultiRes.data);
+
+    return {
+      data: sortSearchMatches(Array.from(dedupeMap.values()), cleanQuery),
+      error: null,
+    };
+  };
+
+  return await runWithSessionRetry(executeSearch);
 };
 
 export default function Nutrition({
@@ -501,12 +761,25 @@ export default function Nutrition({
   nutritionData,
   setNutritionData,
 }) {
-  const N8N_WEBHOOK_URL =
-    "https://webgym-n8n.onrender.com/webhook/dd739d25-420f-4f13-9d31-6f3cd31ccf98/chat";
-
   const [authUserId, setAuthUserId] = useState("");
   const effectiveUserId = userId || authUserId;
   const localPacksStorageKey = `gym_favorite_meal_packs_${effectiveUserId || accountKey}`;
+
+  const isMountedRef = useRef(true);
+  const isChatLoadingRef = useRef(false);
+  const accountEpochRef = useRef(0);
+  const chatRequestVersionRef = useRef(0);
+  const chatPersistEpochRef = useRef(0);
+  const chatPersistQueueRef = useRef(Promise.resolve());
+  const prevEffectiveUserIdRef = useRef(effectiveUserId);
+  const isLoggingPackRef = useRef(false);
+  const isUpdatingPackRef = useRef(false);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -537,41 +810,112 @@ export default function Nutrition({
   );
   const [formError, setFormError] = useState("");
   const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
+  const [remainingQuota, setRemainingQuota] = useState(null);
+  const [journalActionError, setJournalActionError] = useState("");
 
   const [allHistoricalLogs, setAllHistoricalLogs] = useState([]);
   const loadedPacksKeyRef = useRef(localPacksStorageKey);
-  const [favoritePacks, setFavoritePacks] = useState(() => {
+  const readLocalPacks = (key) => {
     try {
-      const saved = localStorage.getItem(localPacksStorageKey);
-      return saved ? JSON.parse(saved) : [];
+      const saved = localStorage.getItem(key);
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
-  });
+  };
+
+  const [favoritePacks, setFavoritePacks] = useState(() =>
+    readLocalPacks(localPacksStorageKey),
+  );
 
   useEffect(() => {
     if (loadedPacksKeyRef.current !== localPacksStorageKey) {
       loadedPacksKeyRef.current = localPacksStorageKey;
-      try {
-        const saved = localStorage.getItem(localPacksStorageKey);
-        setFavoritePacks(saved ? JSON.parse(saved) : []);
-      } catch {
-        setFavoritePacks([]);
-      }
+      setFavoritePacks(readLocalPacks(localPacksStorageKey));
       return;
     }
 
     try {
-      localStorage.setItem(localPacksStorageKey, JSON.stringify(favoritePacks));
+      if (favoritePacks.length === 0) {
+        localStorage.removeItem(localPacksStorageKey);
+      } else {
+        localStorage.setItem(
+          localPacksStorageKey,
+          JSON.stringify(favoritePacks),
+        );
+      }
     } catch {
       // Abaikan jika storage penuh
     }
   }, [favoritePacks, localPacksStorageKey]);
 
+  // ==================== 2. STATE TAB RIWAYAT & TREN PERMANEN + MODAL RINCIAN (VIP) ====================
+  const [activeRightTab, setActiveRightTab] = useState("today");
+  const [showRincianModal, setShowRincianModal] = useState(false);
+  const [rincianSearchQuery, setRincianSearchQuery] = useState("");
+  const [expandedHistoryDate, setExpandedHistoryDate] = useState(null);
+  const [collapsedSearchDates, setCollapsedSearchDates] = useState({});
+
+  // ==================== 3. STATE PAKET MENU FAVORIT 1-KLIK PER KATEGORI (VIP) ====================
+  const [activePackCategory, setActivePackCategory] = useState("Sarapan");
+  const [showPackModal, setShowPackModal] = useState(false);
+  const [packNameInput, setPackNameInput] = useState("Sarapan");
+  const [packItemsDraft, setPackItemsDraft] = useState([]);
+  const [packSearchQuery, setPackSearchQuery] = useState("");
+  const [packSearchResults, setPackSearchResults] = useState([]);
+  const [isSearchingPackFood, setIsSearchingPackFood] = useState(false);
+  const [packSearchError, setPackSearchError] = useState("");
+  const [hasSearchedPackDb, setHasSearchedPackDb] = useState(false);
+  const [isSavingPack, setIsSavingPack] = useState(false);
+  const [packFeedback, setPackFeedback] = useState("");
+  const [packActionError, setPackActionError] = useState("");
+  const [isLoggingPackCategory, setIsLoggingPackCategory] = useState(false);
+  const [loggedPackNotice, setLoggedPackNotice] = useState("");
+
+  // ==================== 4. STATE CATATAN MAKANAN (WAJIB PILIH DARI DATASET & TERKUNCI) ====================
+  const [showLogModal, setShowLogModal] = useState(false);
+  const [foodName, setFoodName] = useState("");
+  const [selectedFoodItem, setSelectedFoodItem] = useState(null);
+  const [foodSuggestions, setFoodSuggestions] = useState([]);
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [isSearchingFoods, setIsSearchingFoods] = useState(false);
+  const [hasSearchedDb, setHasSearchedDb] = useState(false);
+  const [dbSearchError, setDbSearchError] = useState("");
+  const searchBoxRef = useRef(null);
+
+  const [portionQty, setPortionQty] = useState(1);
+  const [portionUnit, setPortionUnit] = useState("porsi");
+  const [logType, setLogType] = useState("makanan");
+  const [mealTime, setMealTime] = useState("Sarapan");
+  const [isSavingLog, setIsSavingLog] = useState(false);
+  const [datasetError, setDatasetError] = useState("");
+  const [sourceInfo, setSourceInfo] = useState("");
+
+  const [logCal, setLogCal] = useState(0);
+  const [logProtein, setLogProtein] = useState(0);
+  const [logCarbs, setLogCarbs] = useState(0);
+  const [logFat, setLogFat] = useState(0);
+
+  // ==================== 5. STATE CHATBOT AI ====================
+  const [chatInput, setChatInput] = useState("");
+  const [isChatLoading, setIsChatLoading] = useState(false);
+  const [confirmClearChat, setConfirmClearChat] = useState(false);
+  const [chatActionError, setChatActionError] = useState("");
+  const [aiIntakeDraft, setAiIntakeDraft] = useState(null);
+  const [aiDraftError, setAiDraftError] = useState("");
+  const [isSavingAiIntake, setIsSavingAiIntake] = useState(false);
+  const [aiIntakeNotice, setAiIntakeNotice] = useState("");
+  const chatScrollRef = useRef(null);
+  const shouldScrollChatRef = useRef(false);
+
   const syncAllFromSupabase = useCallback(async () => {
     if (!effectiveUserId) return;
+    const requestEpoch = accountEpochRef.current;
     setIsSyncingCloud(true);
 
     try {
@@ -581,12 +925,7 @@ export default function Nutrition({
           .select("*")
           .eq("user_id", effectiveUserId)
           .maybeSingle(),
-        supabase
-          .from("user_food_logs")
-          .select("*")
-          .eq("user_id", effectiveUserId)
-          .order("log_date", { ascending: false })
-          .order("id", { ascending: false }),
+        fetchAllUserFoodLogs(effectiveUserId),
         supabase
           .from("user_favorite_meal_packs")
           .select("*")
@@ -599,6 +938,18 @@ export default function Nutrition({
           .maybeSingle(),
       ]);
 
+      if (!isMountedRef.current || requestEpoch !== accountEpochRef.current) {
+        return;
+      }
+
+      if (logsRes.error) {
+        console.error(
+          "Gagal memuat seluruh riwayat makanan:",
+          logsRes.error.message,
+        );
+      }
+
+      const profileResolvedFromCloud = !profileRes.error;
       let loadedProfile = null;
       if (!profileRes.error && profileRes.data) {
         const p = profileRes.data;
@@ -612,10 +963,13 @@ export default function Nutrition({
         };
         setFormData(loadedProfile);
         setCalculatedData(loadedProfile);
+      } else if (profileResolvedFromCloud) {
+        setFormData(EMPTY_FORM);
+        setCalculatedData(null);
       }
 
       const todayStr = getTodayDateString();
-      let mappedAllLogs = [];
+      let mappedAllLogs = null;
       if (!logsRes.error && Array.isArray(logsRes.data)) {
         mappedAllLogs = logsRes.data.map((row) => ({
           id: row.id,
@@ -632,10 +986,6 @@ export default function Nutrition({
         setAllHistoricalLogs(mappedAllLogs);
       }
 
-      const todayOnlyLogs = mappedAllLogs.filter(
-        (item) => item.logDate === todayStr,
-      );
-
       if (setNutritionData) {
         const targets = loadedProfile
           ? computeTargetsFromProfile(loadedProfile)
@@ -650,42 +1000,151 @@ export default function Nutrition({
           ...prev,
           targetCalories: loadedProfile
             ? targets.targetCalories
-            : prev?.targetCalories || 0,
+            : profileResolvedFromCloud
+              ? 0
+              : prev?.targetCalories || 0,
           targetProtein: loadedProfile
             ? targets.targetProtein
-            : prev?.targetProtein || 0,
+            : profileResolvedFromCloud
+              ? 0
+              : prev?.targetProtein || 0,
           targetCarbs: loadedProfile
             ? targets.targetCarbs
-            : prev?.targetCarbs || 0,
-          targetFat: loadedProfile ? targets.targetFat : prev?.targetFat || 0,
-          profile: loadedProfile || prev?.profile || null,
-          foodLogs: todayOnlyLogs,
+            : profileResolvedFromCloud
+              ? 0
+              : prev?.targetCarbs || 0,
+          targetFat: loadedProfile
+            ? targets.targetFat
+            : profileResolvedFromCloud
+              ? 0
+              : prev?.targetFat || 0,
+          profile: profileResolvedFromCloud
+            ? loadedProfile
+            : prev?.profile || null,
+          foodLogs: mappedAllLogs
+            ? mappedAllLogs.filter((item) => item.logDate === todayStr)
+            : prev?.foodLogs || [],
         }));
       }
 
       if (!packsRes.error && Array.isArray(packsRes.data)) {
         setFavoritePacks(packsRes.data);
+      } else if (packsRes.error) {
+        console.error("Gagal memuat paket favorit:", packsRes.error.message);
       }
 
       if (
+        !isChatLoadingRef.current &&
         !homeRes.error &&
-        Array.isArray(homeRes.data?.nutrition_chat_messages) &&
-        homeRes.data.nutrition_chat_messages.length > 0
+        Array.isArray(homeRes.data?.nutrition_chat_messages)
       ) {
-        setChatMessages(homeRes.data.nutrition_chat_messages);
+        setChatMessages(
+          homeRes.data.nutrition_chat_messages
+            .filter((msg) => !isLocalErrorMessage(msg))
+            .slice(-MAX_SAVED_MESSAGES),
+        );
       }
     } catch (err) {
-      console.error("Gagal menyinkronkan data nutrisi dari Supabase:", err);
+      if (isMountedRef.current && requestEpoch === accountEpochRef.current) {
+        console.error("Gagal menyinkronkan data nutrisi dari Supabase:", err);
+      }
     } finally {
-      setIsSyncingCloud(false);
+      if (isMountedRef.current && requestEpoch === accountEpochRef.current) {
+        setIsSyncingCloud(false);
+      }
     }
   }, [effectiveUserId, setNutritionData]);
 
+  // Reset state saat logout / ganti akun lalu muat data akun aktif
   useEffect(() => {
-    if (effectiveUserId) {
-      syncAllFromSupabase();
+    const accountChanged = prevEffectiveUserIdRef.current !== effectiveUserId;
+    prevEffectiveUserIdRef.current = effectiveUserId;
+
+    accountEpochRef.current += 1;
+    chatRequestVersionRef.current += 1;
+    chatPersistEpochRef.current += 1;
+    isChatLoadingRef.current = false;
+    isLoggingPackRef.current = false;
+    isUpdatingPackRef.current = false;
+
+    setIsChatLoading(false);
+    setIsLoggingPackCategory(false);
+    setIsSavingLog(false);
+    setIsSavingPack(false);
+    setIsSavingAiIntake(false);
+    setIsSavingProfile(false);
+    setIsResetting(false);
+    setChatMessages([]);
+    setChatInput("");
+    setConfirmClearChat(false);
+    setConfirmReset(false);
+    setChatActionError("");
+    setJournalActionError("");
+    setPackActionError("");
+    setPackFeedback("");
+    setRemainingQuota(null);
+    setAiIntakeDraft(null);
+    setAiDraftError("");
+    setAiIntakeNotice("");
+    setLoggedPackNotice("");
+    setExpandedHistoryDate(null);
+    setCollapsedSearchDates({});
+    setAllHistoricalLogs([]);
+
+    if (!effectiveUserId || accountChanged) {
+      setFormData(EMPTY_FORM);
+      setCalculatedData(null);
     }
+
+    if (!effectiveUserId) {
+      setIsSyncingCloud(false);
+      return;
+    }
+
+    syncAllFromSupabase();
   }, [effectiveUserId, syncAllFromSupabase]);
+
+  // Ambil sisa kuota AI harian saat halaman dibuka (khusus member VIP)
+  useEffect(() => {
+    if (!isVip || !effectiveUserId) {
+      setRemainingQuota(null);
+      return;
+    }
+
+    const requestEpoch = accountEpochRef.current;
+    let active = true;
+
+    supabase.functions
+      .invoke(EDGE_FUNCTION_NAME, { body: { action: "quota" } })
+      .then(({ data, error }) => {
+        if (
+          !active ||
+          !isMountedRef.current ||
+          requestEpoch !== accountEpochRef.current
+        ) {
+          return;
+        }
+        if (error) {
+          console.warn(
+            "Gagal memuat sisa kuota awal AI Nutrisi:",
+            error.message,
+          );
+          return;
+        }
+        if (typeof data?.remaining === "number") {
+          setRemainingQuota(data.remaining);
+        } else {
+          setRemainingQuota(null);
+        }
+      })
+      .catch((err) => {
+        console.warn("Gagal memeriksa sisa kuota AI Nutrisi:", err);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isVip, effectiveUserId]);
 
   useEffect(() => {
     if (nutritionData?.profile) {
@@ -699,53 +1158,103 @@ export default function Nutrition({
       setActiveRightTab("today");
       setShowRincianModal(false);
       setShowPackModal(false);
+      setConfirmClearChat(false);
+      setChatActionError("");
+      setPackActionError("");
       setAiIntakeDraft(null);
     }
   }, [isVip]);
 
+  // Tutup seluruh modal dengan tombol Escape
+  useEffect(() => {
+    const anyModalOpen =
+      confirmClearChat ||
+      confirmReset ||
+      showLogModal ||
+      showPackModal ||
+      showRincianModal;
+    if (!anyModalOpen) return;
+
+    const handleKeyDown = (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+
+      if (confirmClearChat) {
+        if (!isChatLoading) setConfirmClearChat(false);
+      } else if (confirmReset) {
+        if (!isResetting) setConfirmReset(false);
+      } else if (showLogModal) {
+        if (
+          isDropdownOpen &&
+          !selectedFoodItem &&
+          foodName.trim().length >= 2
+        ) {
+          setIsDropdownOpen(false);
+        } else if (!isSavingLog) {
+          setShowLogModal(false);
+        }
+      } else if (showPackModal) {
+        if (packSearchResults.length > 0) {
+          setPackSearchResults([]);
+        } else if (!isSavingPack) {
+          setShowPackModal(false);
+        }
+      } else if (showRincianModal) {
+        setShowRincianModal(false);
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [
+    confirmClearChat,
+    confirmReset,
+    showLogModal,
+    showPackModal,
+    showRincianModal,
+    isChatLoading,
+    isResetting,
+    isSavingLog,
+    isSavingPack,
+    isDropdownOpen,
+    selectedFoodItem,
+    foodName,
+    packSearchResults.length,
+  ]);
+
   const todayStr = getTodayDateString();
-  const foodLogs =
-    nutritionData?.foodLogs ||
-    allHistoricalLogs.filter((item) => item.logDate === todayStr);
-
-  // ==================== 2. STATE TAB RIWAYAT & TREN PERMANEN + MODAL RINCIAN (VIP) ====================
-  const [activeRightTab, setActiveRightTab] = useState("today");
-  const [showRincianModal, setShowRincianModal] = useState(false);
-  const [rincianSearchQuery, setRincianSearchQuery] = useState("");
-  const [expandedHistoryDate, setExpandedHistoryDate] = useState(null);
-
-  // ==================== 3. STATE PAKET MENU FAVORIT 1-KLIK PER KATEGORI (VIP) ====================
-  const [activePackCategory, setActivePackCategory] = useState("Sarapan");
-  const [showPackModal, setShowPackModal] = useState(false);
-  const [packNameInput, setPackNameInput] = useState("Sarapan");
-  const [packItemsDraft, setPackItemsDraft] = useState([]);
-  const [packSearchQuery, setPackSearchQuery] = useState("");
-  const [packSearchResults, setPackSearchResults] = useState([]);
-  const [isSearchingPackFood, setIsSearchingPackFood] = useState(false);
-  const [isSavingPack, setIsSavingPack] = useState(false);
-  const [packFeedback, setPackFeedback] = useState("");
-  const [isLoggingPackCategory, setIsLoggingPackCategory] = useState(false);
-  const [loggedPackNotice, setLoggedPackNotice] = useState("");
+  const foodLogs = nutritionData?.foodLogs
+    ? nutritionData.foodLogs.filter(
+        (item) => !item.logDate || item.logDate === todayStr,
+      )
+    : allHistoricalLogs.filter((item) => item.logDate === todayStr);
 
   useEffect(() => {
-    if (!showPackModal) return;
+    if (!showPackModal) {
+      setIsSearchingPackFood(false);
+      return;
+    }
     const q = packSearchQuery.trim();
     if (q.length < 2) {
       setPackSearchResults([]);
+      setIsSearchingPackFood(false);
+      setPackSearchError("");
+      setHasSearchedPackDb(false);
       return;
     }
 
     let active = true;
     const timer = setTimeout(async () => {
       setIsSearchingPackFood(true);
-      const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
-      const { data, error } = await searchFoodsDataset(tokens, 40);
+      setPackSearchError("");
+      const { data, error } = await searchFoodsDataset(q, 100);
       if (active) {
         if (!error && Array.isArray(data)) {
-          setPackSearchResults(sortSearchMatches(data, q));
+          setPackSearchResults(data);
         } else {
           setPackSearchResults([]);
+          setPackSearchError(error ? `Error database: ${error.message}` : "");
         }
+        setHasSearchedPackDb(true);
         setIsSearchingPackFood(false);
       }
     }, 180);
@@ -769,6 +1278,7 @@ export default function Nutrition({
       itemType,
     );
 
+    setPackFeedback("");
     setPackItemsDraft((prev) => [
       ...prev,
       {
@@ -787,6 +1297,8 @@ export default function Nutrition({
 
     setPackSearchQuery("");
     setPackSearchResults([]);
+    setPackSearchError("");
+    setHasSearchedPackDb(false);
   };
 
   const handleUpdatePackDraftItem = (tempId, field, value) => {
@@ -827,26 +1339,46 @@ export default function Nutrition({
       return;
     }
 
+    const reqEpoch = accountEpochRef.current;
     setIsSavingPack(true);
     setPackFeedback("");
-
+    setPackActionError("");
     const selectedCategory = normalizePackCategory(packNameInput);
     const sanitizedNewItems = packItemsDraft.map(
-      ({ tempId, baseFood, ...rest }) => rest,
+      ({ tempId, baseFood, ...rest }) => {
+        const parsedQty = parseFloat(rest.qty);
+        const safeQty = Number.isFinite(parsedQty)
+          ? Math.max(0.1, parsedQty)
+          : 1;
+        const recalculated = baseFood
+          ? computeNutritionFromBase100(baseFood, safeQty, rest.unit, rest.type)
+          : null;
+        return {
+          ...rest,
+          qty: safeQty,
+          ...(recalculated
+            ? {
+                cal: recalculated.cal,
+                protein: recalculated.protein,
+                carbs: recalculated.carbs,
+                fat: recalculated.fat,
+              }
+            : {}),
+        };
+      },
     );
 
-    const existingPackForCategory = favoritePacks.find(
+    const existingPacksForCategory = favoritePacks.filter(
       (p) => normalizePackCategory(p.pack_name) === selectedCategory,
     );
+    const existingPackForCategory = existingPacksForCategory[0] || null;
 
-    const mergedItems = existingPackForCategory
-      ? [
-          ...(Array.isArray(existingPackForCategory.items)
-            ? existingPackForCategory.items
-            : []),
-          ...sanitizedNewItems,
-        ]
-      : sanitizedNewItems;
+    const mergedItems = [
+      ...existingPacksForCategory.flatMap((p) =>
+        Array.isArray(p.items) ? p.items : [],
+      ),
+      ...sanitizedNewItems,
+    ];
 
     const totals = mergedItems.reduce(
       (acc, item) => ({
@@ -858,16 +1390,13 @@ export default function Nutrition({
       { cal: 0, protein: 0, carbs: 0, fat: 0 },
     );
 
-    const fallbackPackObj = {
-      id: existingPackForCategory?.id || `local-${Date.now()}`,
-      user_id: effectiveUserId || accountKey,
+    const packPayload = {
       pack_name: selectedCategory,
       items: mergedItems,
       total_cal: Math.round(totals.cal),
       total_protein: Math.round(totals.protein * 10) / 10,
       total_carbs: Math.round(totals.carbs * 10) / 10,
       total_fat: Math.round(totals.fat * 10) / 10,
-      created_at: new Date().toISOString(),
     };
 
     try {
@@ -878,70 +1407,97 @@ export default function Nutrition({
         ) {
           const { data: updatedPack, error } = await supabase
             .from("user_favorite_meal_packs")
-            .update({
-              pack_name: selectedCategory,
-              items: mergedItems,
-              total_cal: fallbackPackObj.total_cal,
-              total_protein: fallbackPackObj.total_protein,
-              total_carbs: fallbackPackObj.total_carbs,
-              total_fat: fallbackPackObj.total_fat,
-            })
+            .update(packPayload)
             .eq("id", existingPackForCategory.id)
             .eq("user_id", effectiveUserId)
             .select()
             .single();
 
-          if (!error && updatedPack) {
-            setFavoritePacks((prev) =>
-              prev.map((p) => (p.id === updatedPack.id ? updatedPack : p)),
-            );
-            setActivePackCategory(selectedCategory);
-            setPackItemsDraft([]);
-            setShowPackModal(false);
-            setLoggedPackNotice(
-              `Menu berhasil ditambahkan ke paket "${selectedCategory}".`,
-            );
-            setIsSavingPack(false);
+          if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
             return;
           }
-        } else {
-          const { data: insertedPack, error } = await supabase
-            .from("user_favorite_meal_packs")
-            .insert([
-              {
-                user_id: effectiveUserId,
-                pack_name: selectedCategory,
-                items: mergedItems,
-                total_cal: fallbackPackObj.total_cal,
-                total_protein: fallbackPackObj.total_protein,
-                total_carbs: fallbackPackObj.total_carbs,
-                total_fat: fallbackPackObj.total_fat,
-              },
-            ])
-            .select()
-            .single();
+          if (error || !updatedPack) {
+            const msg = error?.message || "Respons server tidak valid.";
+            console.error("Gagal memperbarui paket favorit:", msg);
+            setPackFeedback(
+              `Gagal menyimpan paket ke server: ${msg}. Periksa koneksi lalu coba lagi.`,
+            );
+            return;
+          }
 
-          if (!error && insertedPack) {
-            setFavoritePacks((prev) => [
-              insertedPack,
-              ...prev.filter(
-                (p) => normalizePackCategory(p.pack_name) !== selectedCategory,
-              ),
-            ]);
-            setActivePackCategory(selectedCategory);
-            setPackItemsDraft([]);
-            setShowPackModal(false);
-            setLoggedPackNotice(
-              `Paket "${selectedCategory}" tersimpan. Klik "Catat ke Asupan" untuk memasukkan semua menu ke Jurnal Harian.`,
-            );
-            setIsSavingPack(false);
+          const failedDuplicates = [];
+          for (const extraPack of existingPacksForCategory.slice(1)) {
+            if (!String(extraPack.id).startsWith("local-")) {
+              const { error: delErr } = await supabase
+                .from("user_favorite_meal_packs")
+                .delete()
+                .eq("id", extraPack.id)
+                .eq("user_id", effectiveUserId);
+              if (delErr) failedDuplicates.push(extraPack);
+            }
+          }
+          if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
             return;
           }
+
+          setFavoritePacks((prev) => [
+            updatedPack,
+            ...failedDuplicates,
+            ...prev.filter(
+              (p) => normalizePackCategory(p.pack_name) !== selectedCategory,
+            ),
+          ]);
+          setActivePackCategory(selectedCategory);
+          setPackItemsDraft([]);
+          setShowPackModal(false);
+          setLoggedPackNotice(
+            `Menu berhasil ditambahkan ke paket "${selectedCategory}".`,
+          );
+          return;
         }
+
+        const { data: insertedPack, error } = await supabase
+          .from("user_favorite_meal_packs")
+          .insert([{ user_id: effectiveUserId, ...packPayload }])
+          .select()
+          .single();
+
+        if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
+          return;
+        }
+        if (error || !insertedPack) {
+          const msg = error?.message || "Respons server tidak valid.";
+          console.error("Gagal menyimpan paket favorit:", msg);
+          setPackFeedback(
+            `Gagal menyimpan paket ke server: ${msg}. Periksa koneksi lalu coba lagi.`,
+          );
+          return;
+        }
+
+        setFavoritePacks((prev) => [
+          insertedPack,
+          ...prev.filter(
+            (p) => normalizePackCategory(p.pack_name) !== selectedCategory,
+          ),
+        ]);
+        setActivePackCategory(selectedCategory);
+        setPackItemsDraft([]);
+        setShowPackModal(false);
+        setLoggedPackNotice(
+          `Paket "${selectedCategory}" tersimpan. Klik "Catat ke Asupan" untuk memasukkan semua menu ke Jurnal Harian.`,
+        );
+        return;
       }
 
+      // Mode lokal hanya digunakan bila tidak ada sesi login aktif
+      const localPackObj = {
+        id: existingPackForCategory?.id || `local-${Date.now()}`,
+        user_id: accountKey,
+        ...packPayload,
+        created_at: new Date().toISOString(),
+      };
       setFavoritePacks((prev) => [
-        fallbackPackObj,
+        localPackObj,
         ...prev.filter(
           (p) => normalizePackCategory(p.pack_name) !== selectedCategory,
         ),
@@ -950,21 +1506,19 @@ export default function Nutrition({
       setPackItemsDraft([]);
       setShowPackModal(false);
       setLoggedPackNotice(
-        `Paket "${selectedCategory}" tersimpan. Klik "Catat ke Asupan" untuk memasukkan semua menu ke Jurnal Harian.`,
+        `Paket "${selectedCategory}" tersimpan di perangkat ini.`,
       );
     } catch (err) {
-      console.error("Error simpan paket favorit:", err);
-      setFavoritePacks((prev) => [
-        fallbackPackObj,
-        ...prev.filter(
-          (p) => normalizePackCategory(p.pack_name) !== selectedCategory,
-        ),
-      ]);
-      setActivePackCategory(selectedCategory);
-      setPackItemsDraft([]);
-      setShowPackModal(false);
+      if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+        console.error("Error simpan paket favorit:", err);
+        setPackFeedback(
+          "Terjadi gangguan koneksi saat menyimpan paket ke server. Silakan coba lagi.",
+        );
+      }
     } finally {
-      setIsSavingPack(false);
+      if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+        setIsSavingPack(false);
+      }
     }
   };
 
@@ -972,77 +1526,174 @@ export default function Nutrition({
     categoryName,
     itemIndexToRemove,
   ) => {
-    const categoryPacks = favoritePacks.filter(
-      (p) => normalizePackCategory(p.pack_name) === categoryName,
-    );
-    if (categoryPacks.length === 0) return;
+    if (isUpdatingPackRef.current) return;
+    isUpdatingPackRef.current = true;
+    const reqEpoch = accountEpochRef.current;
+    setPackActionError("");
+    setLoggedPackNotice("");
 
-    const combinedItems = categoryPacks.flatMap((p) =>
-      Array.isArray(p.items) ? p.items : [],
-    );
-    const remainingItems = combinedItems.filter(
-      (_, idx) => idx !== itemIndexToRemove,
-    );
-
-    const primaryPack = categoryPacks[0];
-
-    if (remainingItems.length === 0) {
-      setFavoritePacks((prev) =>
-        prev.filter((p) => normalizePackCategory(p.pack_name) !== categoryName),
+    try {
+      const categoryPacks = favoritePacks.filter(
+        (p) => normalizePackCategory(p.pack_name) === categoryName,
       );
-      if (effectiveUserId) {
-        for (const p of categoryPacks) {
-          if (!String(p.id).startsWith("local-")) {
-            await supabase
-              .from("user_favorite_meal_packs")
-              .delete()
-              .eq("id", p.id)
-              .eq("user_id", effectiveUserId);
+      if (categoryPacks.length === 0) return;
+
+      const combinedItems = categoryPacks.flatMap((p) =>
+        Array.isArray(p.items) ? p.items : [],
+      );
+      const remainingItems = combinedItems.filter(
+        (_, idx) => idx !== itemIndexToRemove,
+      );
+
+      const primaryPack = categoryPacks[0];
+
+      if (remainingItems.length === 0) {
+        if (effectiveUserId) {
+          const failedIds = new Set();
+          let lastErrMsg = "";
+
+          for (const p of categoryPacks) {
+            if (!String(p.id).startsWith("local-")) {
+              const { error } = await supabase
+                .from("user_favorite_meal_packs")
+                .delete()
+                .eq("id", p.id)
+                .eq("user_id", effectiveUserId);
+              if (
+                !isMountedRef.current ||
+                reqEpoch !== accountEpochRef.current
+              ) {
+                return;
+              }
+              if (error) {
+                failedIds.add(p.id);
+                lastErrMsg = error.message;
+                console.error("Gagal menghapus paket favorit:", error.message);
+              }
+            }
+          }
+
+          if (failedIds.size > 0) {
+            setFavoritePacks((prev) =>
+              prev.filter(
+                (p) =>
+                  normalizePackCategory(p.pack_name) !== categoryName ||
+                  failedIds.has(p.id),
+              ),
+            );
+            setPackActionError(
+              `Gagal menghapus paket di server: ${lastErrMsg}. Silakan coba lagi.`,
+            );
+            return;
           }
         }
+
+        setFavoritePacks((prev) =>
+          prev.filter(
+            (p) => normalizePackCategory(p.pack_name) !== categoryName,
+          ),
+        );
+        return;
       }
-      return;
-    }
 
-    const totals = remainingItems.reduce(
-      (acc, item) => ({
-        cal: acc.cal + (Number(item.cal) || 0),
-        protein: acc.protein + (Number(item.protein) || 0),
-        carbs: acc.carbs + (Number(item.carbs) || 0),
-        fat: acc.fat + (Number(item.fat) || 0),
-      }),
-      { cal: 0, protein: 0, carbs: 0, fat: 0 },
-    );
+      const totals = remainingItems.reduce(
+        (acc, item) => ({
+          cal: acc.cal + (Number(item.cal) || 0),
+          protein: acc.protein + (Number(item.protein) || 0),
+          carbs: acc.carbs + (Number(item.carbs) || 0),
+          fat: acc.fat + (Number(item.fat) || 0),
+        }),
+        { cal: 0, protein: 0, carbs: 0, fat: 0 },
+      );
 
-    const updatedPrimary = {
-      ...primaryPack,
-      pack_name: categoryName,
-      items: remainingItems,
-      total_cal: Math.round(totals.cal),
-      total_protein: Math.round(totals.protein * 10) / 10,
-      total_carbs: Math.round(totals.carbs * 10) / 10,
-      total_fat: Math.round(totals.fat * 10) / 10,
-    };
+      const updatedPrimary = {
+        ...primaryPack,
+        pack_name: categoryName,
+        items: remainingItems,
+        total_cal: Math.round(totals.cal),
+        total_protein: Math.round(totals.protein * 10) / 10,
+        total_carbs: Math.round(totals.carbs * 10) / 10,
+        total_fat: Math.round(totals.fat * 10) / 10,
+      };
 
-    setFavoritePacks((prev) => [
-      updatedPrimary,
-      ...prev.filter(
-        (p) => normalizePackCategory(p.pack_name) !== categoryName,
-      ),
-    ]);
+      if (effectiveUserId) {
+        if (!String(primaryPack.id).startsWith("local-")) {
+          const { data: updatedRow, error } = await supabase
+            .from("user_favorite_meal_packs")
+            .update({
+              items: remainingItems,
+              total_cal: updatedPrimary.total_cal,
+              total_protein: updatedPrimary.total_protein,
+              total_carbs: updatedPrimary.total_carbs,
+              total_fat: updatedPrimary.total_fat,
+            })
+            .eq("id", primaryPack.id)
+            .eq("user_id", effectiveUserId)
+            .select("id")
+            .maybeSingle();
 
-    if (effectiveUserId && !String(primaryPack.id).startsWith("local-")) {
-      await supabase
-        .from("user_favorite_meal_packs")
-        .update({
-          items: remainingItems,
-          total_cal: updatedPrimary.total_cal,
-          total_protein: updatedPrimary.total_protein,
-          total_carbs: updatedPrimary.total_carbs,
-          total_fat: updatedPrimary.total_fat,
-        })
-        .eq("id", primaryPack.id)
-        .eq("user_id", effectiveUserId);
+          if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
+            return;
+          }
+          if (error || !updatedRow) {
+            console.error(
+              "Gagal memperbarui item paket favorit:",
+              error.message,
+            );
+            setPackActionError(
+              `Gagal memperbarui paket di server: ${error.message}. Data tetap dipertahankan.`,
+            );
+            return;
+          }
+        }
+
+        const failedDuplicatePacks = [];
+        for (const extraPack of categoryPacks.slice(1)) {
+          if (!String(extraPack.id).startsWith("local-")) {
+            const { error } = await supabase
+              .from("user_favorite_meal_packs")
+              .delete()
+              .eq("id", extraPack.id)
+              .eq("user_id", effectiveUserId);
+            if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
+              return;
+            }
+            if (error) {
+              console.error(
+                "Gagal membersihkan paket duplikat:",
+                error.message,
+              );
+              failedDuplicatePacks.push(extraPack);
+            }
+          }
+        }
+
+        setFavoritePacks((prev) => [
+          updatedPrimary,
+          ...failedDuplicatePacks,
+          ...prev.filter(
+            (p) => normalizePackCategory(p.pack_name) !== categoryName,
+          ),
+        ]);
+
+        if (failedDuplicatePacks.length > 0) {
+          setPackActionError(
+            "Item utama terhapus, tetapi sebagian baris duplikat di server belum terbersihkan.",
+          );
+        }
+        return;
+      }
+
+      setFavoritePacks((prev) => [
+        updatedPrimary,
+        ...prev.filter(
+          (p) => normalizePackCategory(p.pack_name) !== categoryName,
+        ),
+      ]);
+    } finally {
+      if (reqEpoch === accountEpochRef.current) {
+        isUpdatingPackRef.current = false;
+      }
     }
   };
 
@@ -1051,14 +1702,22 @@ export default function Nutrition({
       if (onRestrictedClick) onRestrictedClick();
       return;
     }
-    if (!Array.isArray(itemsList) || itemsList.length === 0) return;
+    if (
+      isLoggingPackRef.current ||
+      !Array.isArray(itemsList) ||
+      itemsList.length === 0
+    ) {
+      return;
+    }
 
+    isLoggingPackRef.current = true;
+    const reqEpoch = accountEpochRef.current;
     setIsLoggingPackCategory(true);
+    setPackActionError("");
+    setLoggedPackNotice("");
+
     const currentDate = getTodayDateString();
-    const timeString = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const timeString = getCurrentTimeWIB();
 
     const rowsToInsert = itemsList.map((item) => {
       const label =
@@ -1099,7 +1758,19 @@ export default function Nutrition({
           .insert(rowsToInsert)
           .select();
 
-        if (!error && Array.isArray(data)) {
+        if (error) {
+          console.error("Gagal mencatat paket ke Supabase:", error.message);
+          if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+            setPackActionError(
+              "Gagal menyimpan paket ke server. Silakan coba lagi.",
+            );
+            setIsLoggingPackCategory(false);
+            isLoggingPackRef.current = false;
+          }
+          return;
+        }
+
+        if (Array.isArray(data)) {
           insertedLogs = data.map((row) => ({
             id: row.id,
             logDate: row.log_date || currentDate,
@@ -1115,48 +1786,40 @@ export default function Nutrition({
         }
       } catch (err) {
         console.error("Gagal mencatat paket ke Supabase:", err);
+        if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+          setPackActionError(
+            "Terjadi gangguan koneksi saat menyimpan paket. Silakan coba lagi.",
+          );
+          setIsLoggingPackCategory(false);
+          isLoggingPackRef.current = false;
+        }
+        return;
       }
     }
+
+    if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) return;
 
     setAllHistoricalLogs((prev) => [...insertedLogs, ...prev]);
     if (setNutritionData) {
       setNutritionData((prev) => ({
         ...prev,
-        foodLogs: [...insertedLogs, ...(prev?.foodLogs || [])],
+        foodLogs: [
+          ...insertedLogs,
+          ...(prev?.foodLogs || []).filter(
+            (it) => !it.logDate || it.logDate === currentDate,
+          ),
+        ],
       }));
     }
 
     window.dispatchEvent(new Event("gym_home_sync"));
+    isLoggingPackRef.current = false;
     setIsLoggingPackCategory(false);
     setActiveRightTab("today");
     setLoggedPackNotice(
       `Paket "${categoryName}" (${insertedLogs.length} item) berhasil masuk semua ke Asupan makanan & minuman.`,
     );
   };
-
-  // ==================== 4. STATE CATATAN MAKANAN (WAJIB PILIH DARI DATASET & TERKUNCI) ====================
-  const [showLogModal, setShowLogModal] = useState(false);
-  const [foodName, setFoodName] = useState("");
-  const [selectedFoodItem, setSelectedFoodItem] = useState(null);
-  const [foodSuggestions, setFoodSuggestions] = useState([]);
-  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
-  const [isSearchingFoods, setIsSearchingFoods] = useState(false);
-  const [hasSearchedDb, setHasSearchedDb] = useState(false);
-  const [dbSearchError, setDbSearchError] = useState("");
-  const searchBoxRef = useRef(null);
-
-  const [portionQty, setPortionQty] = useState(1);
-  const [portionUnit, setPortionUnit] = useState("porsi");
-  const [logType, setLogType] = useState("makanan");
-  const [mealTime, setMealTime] = useState("Sarapan");
-  const [isSavingLog, setIsSavingLog] = useState(false);
-  const [datasetError, setDatasetError] = useState("");
-  const [sourceInfo, setSourceInfo] = useState("");
-
-  const [logCal, setLogCal] = useState(0);
-  const [logProtein, setLogProtein] = useState(0);
-  const [logCarbs, setLogCarbs] = useState(0);
-  const [logFat, setLogFat] = useState(0);
 
   useEffect(() => {
     const handleOutsideClick = (e) => {
@@ -1168,27 +1831,30 @@ export default function Nutrition({
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
 
-  // ==================== 5. STATE & HANDLER CHATBOT AI ====================
-  const [chatInput, setChatInput] = useState("");
-  const [isChatLoading, setIsChatLoading] = useState(false);
-  const [aiIntakeDraft, setAiIntakeDraft] = useState(null);
-  const [aiDraftError, setAiDraftError] = useState("");
-  const [isSavingAiIntake, setIsSavingAiIntake] = useState(false);
-  const [aiIntakeNotice, setAiIntakeNotice] = useState("");
-  const chatEndRef = useRef(null);
-
+  // Auto-scroll hanya di dalam box percakapan AI (tidak menarik halaman utama)
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!shouldScrollChatRef.current) return;
+    shouldScrollChatRef.current = false;
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTo({
+        top: chatScrollRef.current.scrollHeight,
+        behavior: "smooth",
+      });
+    }
   }, [chatMessages, isChatLoading]);
 
   useEffect(() => {
-    if (!showLogModal || selectedFoodItem) return;
+    if (!showLogModal || selectedFoodItem) {
+      setIsSearchingFoods(false);
+      return;
+    }
 
     const query = foodName.trim();
     if (query.length < 2) {
       setFoodSuggestions([]);
       setHasSearchedDb(false);
       setDbSearchError("");
+      setIsSearchingFoods(false);
       return;
     }
 
@@ -1197,20 +1863,14 @@ export default function Nutrition({
       setIsSearchingFoods(true);
       setDbSearchError("");
 
-      const tokens = query
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((word) => word.length >= 1);
-
-      const { data, error } = await searchFoodsDataset(tokens, 50);
+      const { data, error } = await searchFoodsDataset(query, 100);
 
       if (active) {
         if (error) {
           setDbSearchError(`Error database: ${error.message}`);
           setFoodSuggestions([]);
         } else {
-          const sorted = sortSearchMatches(data || [], query);
-          setFoodSuggestions(sorted);
+          setFoodSuggestions(Array.isArray(data) ? data : []);
         }
         setHasSearchedDb(true);
         setIsDropdownOpen(true);
@@ -1299,13 +1959,18 @@ export default function Nutrition({
   };
 
   // ==================== RUMUS KALKULASI KEBUTUHAN ====================
+  const isPositiveFinite = (val) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0;
+  };
+
   const hasCalculated =
     calculatedData !== null &&
     Boolean(calculatedData.gender) &&
-    Number(calculatedData.weight) > 0 &&
-    Number(calculatedData.height) > 0 &&
-    Number(calculatedData.age) > 0 &&
-    Number(calculatedData.activity) > 0 &&
+    isPositiveFinite(calculatedData.weight) &&
+    isPositiveFinite(calculatedData.height) &&
+    isPositiveFinite(calculatedData.age) &&
+    isPositiveFinite(calculatedData.activity) &&
     Boolean(calculatedData.goal);
 
   const computedTargets = hasCalculated
@@ -1328,7 +1993,7 @@ export default function Nutrition({
     targetFat: targetFatGrams,
   } = computedTargets;
 
-  const totalConsumed = foodLogs.reduce(
+  const rawTotalConsumed = foodLogs.reduce(
     (acc, item) => ({
       cal: acc.cal + (Number(item.cal) || 0),
       protein: acc.protein + (Number(item.protein) || 0),
@@ -1337,114 +2002,259 @@ export default function Nutrition({
     }),
     { cal: 0, protein: 0, carbs: 0, fat: 0 },
   );
+  const totalConsumed = {
+    ...rawTotalConsumed,
+    cal: Math.round(rawTotalConsumed.cal),
+  };
 
   const remainingCalories = hasCalculated
     ? targetCalories - totalConsumed.cal
     : 0;
 
   const persistNutritionChatMessages = useCallback(
-    async (messages) => {
-      if (!effectiveUserId) return;
+    (messages, expectedEpoch) => {
+      if (!effectiveUserId) return Promise.resolve({ error: null });
+      const epoch = expectedEpoch ?? chatPersistEpochRef.current;
+      const targetUserId = effectiveUserId;
+      const cleanMessages = (Array.isArray(messages) ? messages : []).filter(
+        (msg) => !isLocalErrorMessage(msg),
+      );
+      const trimmedMessages = cleanMessages.slice(-MAX_SAVED_MESSAGES);
 
-      const { error } = await supabase
-        .from("user_home_states")
-        .upsert(
+      const runPersist = async () => {
+        if (epoch !== chatPersistEpochRef.current) {
+          return { error: null };
+        }
+        const { error } = await supabase.from("user_home_states").upsert(
           {
-            user_id: effectiveUserId,
-            nutrition_chat_messages: messages,
+            user_id: targetUserId,
+            nutrition_chat_messages: trimmedMessages,
             updated_at: new Date().toISOString(),
           },
           { onConflict: "user_id" },
         );
 
-      if (error) {
-        console.error(
-          "Gagal menyimpan riwayat chatbot nutrisi ke Supabase:",
-          error.message,
-        );
-      }
+        if (error) {
+          console.error(
+            "Gagal menyimpan riwayat chatbot nutrisi ke Supabase:",
+            error.message,
+          );
+        }
+
+        return { error };
+      };
+
+      const nextTask = chatPersistQueueRef.current.then(runPersist, runPersist);
+      chatPersistQueueRef.current = nextTask.catch(() => ({ error: null }));
+      return nextTask;
     },
     [effectiveUserId],
   );
 
-  // ==================== KIRIM PESAN KE CHATBOT N8N (KHUSUS VIP) ====================
+  // ==================== HAPUS SEMUA RIWAYAT CHAT ====================
+  const handleClearAllChatMessages = async () => {
+    if (isChatLoadingRef.current || isChatLoading) return;
+
+    const previousMessages = chatMessages;
+    const clearVersion = ++chatRequestVersionRef.current;
+    const clearAccountEpoch = accountEpochRef.current;
+    const clearEpoch = ++chatPersistEpochRef.current;
+
+    setChatActionError("");
+    setConfirmClearChat(false);
+    setAiIntakeDraft(null);
+    setAiDraftError("");
+    setAiIntakeNotice("");
+    setChatMessages([]);
+
+    const { error } = await persistNutritionChatMessages([], clearEpoch);
+    if (
+      error &&
+      isMountedRef.current &&
+      clearVersion === chatRequestVersionRef.current &&
+      clearAccountEpoch === accountEpochRef.current
+    ) {
+      setChatMessages(previousMessages);
+      setChatActionError(
+        "Gagal menghapus riwayat chat di server. Periksa koneksi lalu coba lagi.",
+      );
+    }
+  };
+
+  // ==================== KIRIM PESAN KE SUPABASE EDGE FUNCTION (KHUSUS VIP) ====================
   const sendMessageToAI = async (messageText) => {
     if (!isVip) {
       if (onRestrictedClick) onRestrictedClick();
       return;
     }
     if (!effectiveUserId) return;
-    if (!messageText.trim() || isChatLoading) return;
+    if (!messageText.trim() || isChatLoadingRef.current) return;
 
-    const userText = messageText.trim();
+    const userText = messageText.trim().slice(0, MAX_INPUT_LENGTH);
     setChatInput("");
+    setConfirmClearChat(false);
+    setChatActionError("");
     setAiIntakeNotice("");
-    setChatMessages((prev) => {
-      const next = [...prev, { sender: "user", text: userText }];
-      persistNutritionChatMessages(next);
-      return next;
-    });
+
+    const sendVersion = ++chatRequestVersionRef.current;
+    const sendAccountEpoch = accountEpochRef.current;
+    const persistEpoch = chatPersistEpochRef.current;
+    isChatLoadingRef.current = true;
     setIsChatLoading(true);
 
-    const nutritionOutputRule =
-      '[ATURAN OUTPUT: Jika pertanyaan ini menanyakan kalori atau gizi makanan/minuman spesifik yang dikonsumsi, WAJIB akhiri jawaban dengan 1 baris tag: [NUTRITION_DATA]{"name":"Nama Makanan (Porsi)","cal":0,"protein":0,"carbs":0,"fat":0,"mealTime":"Makan Siang","type":"makanan"}[/NUTRITION_DATA] menggunakan angka bulat murni tanpa markdown. Jika hanya meal plan, tips diet, atau di luar nutrisi, JANGAN sertakan tag tersebut.]';
-    let enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}`;
-    if (hasCalculated) {
-      const remCal = Math.max(0, targetCalories - totalConsumed.cal);
-      const remPro = Math.max(
-        0,
-        Math.round((targetProteinGrams - totalConsumed.protein) * 10) / 10,
-      );
-      const remCarb = Math.max(
-        0,
-        Math.round((targetCarbsGrams - totalConsumed.carbs) * 10) / 10,
-      );
-      const remFat = Math.max(
-        0,
-        Math.round((targetFatGrams - totalConsumed.fat) * 10) / 10,
-      );
-      enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}\n\n[Konteks Nutrisi Pengguna Hari Ini - Target: ${targetCalories} kkal (Protein ${targetProteinGrams}g, Karbo ${targetCarbsGrams}g, Lemak ${targetFatGrams}g) | Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g) | Sisa: ${remCal} kkal (Protein ${remPro}g, Karbo ${remCarb}g, Lemak ${remFat}g)]`;
-    } else if (foodLogs.length > 0) {
-      enrichedInput = `[KONTEKS: NUTRISI] ${userText}\n\n${nutritionOutputRule}\n\n[Konteks Asupan Pengguna Hari Ini - Terkonsumsi: ${totalConsumed.cal} kkal (Protein ${Math.round(totalConsumed.protein)}g, Karbo ${Math.round(totalConsumed.carbs)}g, Lemak ${Math.round(totalConsumed.fat)}g); target harian belum dihitung]`;
-    }
+    const historyPayload = chatMessages
+      .filter((msg) => !isLocalErrorMessage(msg))
+      .map((msg) => {
+        if (msg.sender !== "ai") return msg;
+        const cleanText = stripHiddenNutritionTag(msg.text);
+        const items = extractNutritionItemsFromAiReply(msg.text);
+        if (items.length === 0) return { ...msg, text: cleanText };
+        const summary = items
+          .map(
+            (it) =>
+              `${it.name}: ${it.cal} kkal, P ${it.protein}g, K ${it.carbs}g, L ${it.fat}g`,
+          )
+          .join("; ");
+        return {
+          ...msg,
+          text: cleanText ? `${cleanText}\n(${summary})` : summary,
+        };
+      })
+      .filter((msg) => String(msg.text || "").trim().length > 0)
+      .slice(-MAX_CONTEXT_MESSAGES);
+
+    const messagesWithUser = [
+      ...chatMessages,
+      { sender: "user", text: userText },
+    ];
+
+    shouldScrollChatRef.current = true;
+    setChatMessages(messagesWithUser);
+    void persistNutritionChatMessages(messagesWithUser, persistEpoch);
+
+    // Kirim selisih bertanda (negatif = surplus/melebihi target) agar konteks AI akurat
+    const nutritionContext = hasCalculated
+      ? {
+          hasCalculated: true,
+          targetCalories,
+          targetProtein: targetProteinGrams,
+          targetCarbs: targetCarbsGrams,
+          targetFat: targetFatGrams,
+          consumedCalories: Math.round(totalConsumed.cal),
+          consumedProtein: Math.round(totalConsumed.protein * 10) / 10,
+          consumedCarbs: Math.round(totalConsumed.carbs * 10) / 10,
+          consumedFat: Math.round(totalConsumed.fat * 10) / 10,
+          remainingCalories:
+            Math.round((targetCalories - totalConsumed.cal) * 10) / 10,
+          remainingProtein:
+            Math.round((targetProteinGrams - totalConsumed.protein) * 10) / 10,
+          remainingCarbs:
+            Math.round((targetCarbsGrams - totalConsumed.carbs) * 10) / 10,
+          remainingFat:
+            Math.round((targetFatGrams - totalConsumed.fat) * 10) / 10,
+        }
+      : foodLogs.length > 0
+        ? {
+            hasCalculated: false,
+            consumedCalories: Math.round(totalConsumed.cal),
+            consumedProtein: Math.round(totalConsumed.protein * 10) / 10,
+            consumedCarbs: Math.round(totalConsumed.carbs * 10) / 10,
+            consumedFat: Math.round(totalConsumed.fat * 10) / 10,
+          }
+        : null;
 
     try {
-      const response = await fetch(N8N_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chatInput: enrichedInput,
-          sessionId: `nutrition_chat_${effectiveUserId}`,
-        }),
-      });
-
-      const data = await response.json();
-      const aiReply =
-        data.output ||
-        data.text ||
-        data[0]?.output ||
-        "Maaf, tidak dapat memproses jawaban saat ini.";
-
-      setChatMessages((prev) => {
-        const next = [...prev, { sender: "ai", text: aiReply }];
-        persistNutritionChatMessages(next);
-        return next;
-      });
-    } catch (error) {
-      console.error("Chatbot Error:", error);
-      setChatMessages((prev) => {
-        const next = [
-          ...prev,
-          {
-            sender: "ai",
-            text: "Maaf, terjadi kendala koneksi ke server AI.",
+      const { data, error } = await supabase.functions.invoke(
+        EDGE_FUNCTION_NAME,
+        {
+          body: {
+            message: userText,
+            history: historyPayload,
+            nutritionContext,
           },
-        ];
-        persistNutritionChatMessages(next);
-        return next;
-      });
+        },
+      );
+
+      if (
+        !isMountedRef.current ||
+        sendVersion !== chatRequestVersionRef.current ||
+        sendAccountEpoch !== accountEpochRef.current
+      ) {
+        return;
+      }
+
+      if (error) {
+        let serverMessage = null;
+        try {
+          const errBody = await error.context?.json?.();
+          serverMessage = errBody?.error || null;
+          if (typeof errBody?.remaining === "number") {
+            setRemainingQuota(errBody.remaining);
+          }
+        } catch {
+          serverMessage = null;
+        }
+        throw new Error(serverMessage || error.message || "Request gagal.");
+      }
+
+      if (data?.error) {
+        if (typeof data?.remaining === "number") {
+          setRemainingQuota(data.remaining);
+        }
+        throw new Error(data.error);
+      }
+
+      if (typeof data?.remaining === "number") {
+        setRemainingQuota(data.remaining);
+      }
+
+      const trimmedReply = String(data?.reply || "").trim();
+      const aiIsError = Boolean(data?.isError) || !trimmedReply;
+      const aiReply =
+        trimmedReply || "Maaf, tidak dapat memproses jawaban saat ini.";
+
+      const nextMessages = [
+        ...messagesWithUser,
+        {
+          sender: "ai",
+          text: aiReply,
+          ...(aiIsError ? { isError: true } : {}),
+        },
+      ];
+      shouldScrollChatRef.current = true;
+      setChatMessages(nextMessages);
+      if (!aiIsError) {
+        void persistNutritionChatMessages(nextMessages, persistEpoch);
+      }
+    } catch (error) {
+      if (
+        !isMountedRef.current ||
+        sendVersion !== chatRequestVersionRef.current ||
+        sendAccountEpoch !== accountEpochRef.current
+      ) {
+        return;
+      }
+      console.error("Nutrition Chatbot Error:", error);
+      const errorMsg =
+        error?.message && !/failed to send|edge function/i.test(error.message)
+          ? error.message
+          : "Maaf, terjadi kendala koneksi ke server AI. Silakan coba beberapa saat lagi.";
+
+      // Ditandai isError: true agar tidak ikut disimpan ke Supabase maupun history AI
+      shouldScrollChatRef.current = true;
+      setChatMessages((prev) => [
+        ...prev,
+        { sender: "ai", text: errorMsg, isError: true },
+      ]);
     } finally {
-      setIsChatLoading(false);
+      if (
+        isMountedRef.current &&
+        sendVersion === chatRequestVersionRef.current &&
+        sendAccountEpoch === accountEpochRef.current
+      ) {
+        isChatLoadingRef.current = false;
+        setIsChatLoading(false);
+      }
     }
   };
 
@@ -1458,11 +2268,11 @@ export default function Nutrition({
     if (!isVip) return;
     setAiDraftError("");
     setAiIntakeNotice("");
-    const extracted = extractNutritionItemsFromAiReply(aiReplyText);
-    if (extracted.length === 0) return;
+    const extracted = extractNutritionPayloadFromAiReply(aiReplyText);
+    if (extracted.items.length === 0) return;
     setAiIntakeDraft({
-      mealTime: "Sarapan",
-      items: extracted,
+      mealTime: extracted.mealTime || "Sarapan",
+      items: extracted.items,
     });
   };
 
@@ -1471,44 +2281,44 @@ export default function Nutrition({
     const chosenItems = aiIntakeDraft.items.filter((it) => it.selected);
     if (chosenItems.length === 0) return;
 
+    const isValidNonNeg = (val) =>
+      String(val ?? "").trim() !== "" &&
+      Number.isFinite(Number(val)) &&
+      Number(val) >= 0;
+
     const hasInvalidField = chosenItems.some(
       (it) =>
         !String(it.name || "").trim() ||
-        String(it.cal).trim() === "" ||
-        String(it.protein).trim() === "" ||
-        String(it.carbs).trim() === "" ||
-        String(it.fat).trim() === "" ||
-        Number.isNaN(Number(it.cal)) ||
-        Number.isNaN(Number(it.protein)) ||
-        Number.isNaN(Number(it.carbs)) ||
-        Number.isNaN(Number(it.fat)),
+        !isValidNonNeg(it.cal) ||
+        !isValidNonNeg(it.protein) ||
+        !isValidNonNeg(it.carbs) ||
+        !isValidNonNeg(it.fat),
     );
 
     if (hasInvalidField) {
       setAiDraftError(
-        "Wajib mengisi Nama Makanan serta angka Kalori, Protein, Karbohidrat, dan Lemak sebelum memasukkan ke asupan harian.",
+        "Wajib mengisi Nama Makanan serta angka non-negatif untuk Kalori, Protein, Karbohidrat, dan Lemak sebelum memasukkan ke asupan harian.",
       );
       return;
     }
 
+    const reqEpoch = accountEpochRef.current;
     setAiDraftError("");
     setIsSavingAiIntake(true);
+    const chosenMealTime = aiIntakeDraft.mealTime;
     const currentDate = getTodayDateString();
-    const timeString = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const timeString = getCurrentTimeWIB();
 
     const rowsToInsert = chosenItems.map((item) => ({
       user_id: effectiveUserId,
       log_date: currentDate,
       name: String(item.name).trim(),
-      meal_time: aiIntakeDraft.mealTime,
+      meal_time: chosenMealTime,
       type: item.type || "makanan",
       cal: Math.round(Number(item.cal) || 0),
-      protein: parseFloat(item.protein) || 0,
-      carbs: parseFloat(item.carbs) || 0,
-      fat: parseFloat(item.fat) || 0,
+      protein: Math.round((Number(item.protein) || 0) * 10) / 10,
+      carbs: Math.round((Number(item.carbs) || 0) * 10) / 10,
+      fat: Math.round((Number(item.fat) || 0) * 10) / 10,
       logged_time: timeString,
     }));
 
@@ -1532,7 +2342,18 @@ export default function Nutrition({
           .insert(rowsToInsert)
           .select();
 
-        if (!error && Array.isArray(data)) {
+        if (error) {
+          console.error("Gagal menyimpan hasil AI ke Supabase:", error.message);
+          if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+            setAiDraftError(
+              "Gagal menyimpan ke server. Periksa koneksi lalu coba lagi.",
+            );
+            setIsSavingAiIntake(false);
+          }
+          return;
+        }
+
+        if (Array.isArray(data)) {
           savedItems = data.map((row) => ({
             id: row.id,
             logDate: row.log_date || currentDate,
@@ -1548,14 +2369,26 @@ export default function Nutrition({
         }
       } catch (err) {
         console.error("Gagal menyimpan hasil AI ke Supabase:", err);
+        if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+          setAiDraftError("Terjadi kendala koneksi. Silakan coba lagi.");
+          setIsSavingAiIntake(false);
+        }
+        return;
       }
     }
+
+    if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) return;
 
     setAllHistoricalLogs((prev) => [...savedItems, ...prev]);
     if (setNutritionData) {
       setNutritionData((prev) => ({
         ...prev,
-        foodLogs: [...savedItems, ...(prev?.foodLogs || [])],
+        foodLogs: [
+          ...savedItems,
+          ...(prev?.foodLogs || []).filter(
+            (it) => !it.logDate || it.logDate === currentDate,
+          ),
+        ],
       }));
     }
 
@@ -1564,7 +2397,7 @@ export default function Nutrition({
     setAiIntakeDraft(null);
     setActiveRightTab("today");
     setAiIntakeNotice(
-      `${savedItems.length} menu dari AI berhasil masuk ke Asupan makanan & minuman (${aiIntakeDraft.mealTime}).`,
+      `${savedItems.length} menu dari AI berhasil masuk ke Asupan makanan & minuman (${chosenMealTime}).`,
     );
   };
 
@@ -1574,10 +2407,10 @@ export default function Nutrition({
 
     if (
       !formData.gender ||
-      Number(formData.weight) <= 0 ||
-      Number(formData.height) <= 0 ||
-      Number(formData.age) <= 0 ||
-      !formData.activity ||
+      !isPositiveFinite(formData.weight) ||
+      !isPositiveFinite(formData.height) ||
+      !isPositiveFinite(formData.age) ||
+      !isPositiveFinite(formData.activity) ||
       !formData.goal
     ) {
       setFormError(
@@ -1603,9 +2436,8 @@ export default function Nutrition({
       }));
     }
 
-    window.dispatchEvent(new Event("gym_home_sync"));
-
     if (effectiveUserId) {
+      const reqEpoch = accountEpochRef.current;
       setIsSavingProfile(true);
       try {
         const { error } = await supabase.from("user_nutrition_profiles").upsert(
@@ -1625,46 +2457,47 @@ export default function Nutrition({
           },
           { onConflict: "user_id" },
         );
+        if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
+          return;
+        }
         if (error) {
           setFormError(
             `Target terhitung, tetapi gagal tersinkron ke cloud: ${error.message}`,
           );
         }
       } catch (err) {
+        if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) {
+          return;
+        }
         console.error("Gagal menyimpan profil nutrisi ke Supabase:", err);
+        setFormError(
+          "Target terhitung, tetapi gagal tersinkron ke cloud karena kendala koneksi.",
+        );
       } finally {
-        setIsSavingProfile(false);
+        if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+          setIsSavingProfile(false);
+        }
       }
-    }
-  };
-
-  // ==================== HANDLER RESET ====================
-  const handleReset = async () => {
-    setFormData(EMPTY_FORM);
-    setFormError("");
-    setCalculatedData(null);
-    const currentDate = getTodayDateString();
-
-    setAllHistoricalLogs((prev) =>
-      prev.filter((item) => item.logDate !== currentDate),
-    );
-
-    if (setNutritionData) {
-      setNutritionData({
-        targetCalories: 0,
-        targetProtein: 0,
-        targetCarbs: 0,
-        targetFat: 0,
-        foodLogs: [],
-        profile: null,
-      });
     }
 
     window.dispatchEvent(new Event("gym_home_sync"));
+  };
+
+  // ==================== HANDLER RESET (DENGAN KONFIRMASI & CEK ERROR SUPABASE) ====================
+  const handleReset = async () => {
+    if (isResetting) return;
+
+    const currentDate = getTodayDateString();
+    setFormError("");
+    setJournalActionError("");
+
+    let profileCleared = true;
+    let logsCleared = true;
 
     if (effectiveUserId) {
+      setIsResetting(true);
       try {
-        await Promise.all([
+        const [profileRes, logsRes] = await Promise.all([
           supabase
             .from("user_nutrition_profiles")
             .delete()
@@ -1675,9 +2508,74 @@ export default function Nutrition({
             .eq("user_id", effectiveUserId)
             .eq("log_date", currentDate),
         ]);
+
+        profileCleared = !profileRes.error;
+        logsCleared = !logsRes.error;
+
+        if (!profileCleared || !logsCleared) {
+          const errParts = [];
+          if (profileRes.error) {
+            errParts.push(`profil (${profileRes.error.message})`);
+            console.error(
+              "Gagal menghapus profil nutrisi:",
+              profileRes.error.message,
+            );
+          }
+          if (logsRes.error) {
+            errParts.push(`asupan hari ini (${logsRes.error.message})`);
+            console.error(
+              "Gagal menghapus log makanan hari ini:",
+              logsRes.error.message,
+            );
+          }
+          setFormError(
+            `Gagal mereset ${errParts.join(" dan ")} di server. Silakan coba lagi.`,
+          );
+        }
       } catch (err) {
         console.error("Gagal menghapus data nutrisi di Supabase:", err);
+        setFormError(
+          "Terjadi gangguan koneksi saat mereset data. Silakan coba lagi.",
+        );
+        setConfirmReset(false);
+        setIsResetting(false);
+        return;
+      } finally {
+        if (isMountedRef.current) {
+          setIsResetting(false);
+        }
       }
+    }
+
+    if (profileCleared) {
+      setFormData(EMPTY_FORM);
+      setCalculatedData(null);
+    }
+    if (logsCleared) {
+      setAllHistoricalLogs((prev) =>
+        prev.filter((item) => item.logDate !== currentDate),
+      );
+    }
+
+    if (setNutritionData && (profileCleared || logsCleared)) {
+      setNutritionData((prev) => ({
+        ...prev,
+        ...(profileCleared
+          ? {
+              targetCalories: 0,
+              targetProtein: 0,
+              targetCarbs: 0,
+              targetFat: 0,
+              profile: null,
+            }
+          : {}),
+        ...(logsCleared ? { foodLogs: [] } : {}),
+      }));
+    }
+
+    setConfirmReset(false);
+    if (profileCleared || logsCleared) {
+      window.dispatchEvent(new Event("gym_home_sync"));
     }
   };
 
@@ -1694,21 +2592,25 @@ export default function Nutrition({
       return;
     }
 
-    const currentDate = getTodayDateString();
-    const timeString = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const parsedQty = parseFloat(portionQty);
+    if (!Number.isFinite(parsedQty) || parsedQty < 0.1) {
+      setDatasetError("Jumlah porsi wajib berupa angka minimal 0.1.");
+      return;
+    }
 
-    // Hitung ulang langsung dari dataset agar 100% terkunci sesuai dataset
+    const reqEpoch = accountEpochRef.current;
+    setJournalActionError("");
+    const currentDate = getTodayDateString();
+    const timeString = getCurrentTimeWIB();
+
     const lockedNutrition = computeNutritionFromBase100(
       selectedFoodItem,
-      portionQty,
+      parsedQty,
       portionUnit,
       logType,
     );
 
-    const safeQty = Math.max(0.1, parseFloat(portionQty) || 1);
+    const safeQty = parsedQty;
     const displayName =
       portionUnit === "porsi" && safeQty === 1
         ? selectedFoodItem.name.trim()
@@ -1749,7 +2651,19 @@ export default function Nutrition({
           .select()
           .single();
 
-        if (!error && insertedRow) {
+        if (error) {
+          console.error(
+            "Gagal menyimpan catatan makanan ke Supabase:",
+            error.message,
+          );
+          if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+            setDatasetError("Gagal menyimpan ke server. Silakan coba lagi.");
+            setIsSavingLog(false);
+          }
+          return;
+        }
+
+        if (insertedRow) {
           savedLog = {
             ...savedLog,
             id: insertedRow.id,
@@ -1757,16 +2671,30 @@ export default function Nutrition({
         }
       } catch (err) {
         console.error("Gagal menyimpan catatan makanan ke Supabase:", err);
+        if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+          setDatasetError("Terjadi gangguan koneksi. Silakan coba lagi.");
+          setIsSavingLog(false);
+        }
+        return;
       } finally {
-        setIsSavingLog(false);
+        if (isMountedRef.current && reqEpoch === accountEpochRef.current) {
+          setIsSavingLog(false);
+        }
       }
     }
+
+    if (!isMountedRef.current || reqEpoch !== accountEpochRef.current) return;
 
     setAllHistoricalLogs((prev) => [savedLog, ...prev]);
     if (setNutritionData) {
       setNutritionData((prev) => ({
         ...prev,
-        foodLogs: [savedLog, ...(prev?.foodLogs || [])],
+        foodLogs: [
+          savedLog,
+          ...(prev?.foodLogs || []).filter(
+            (it) => !it.logDate || it.logDate === currentDate,
+          ),
+        ],
       }));
     }
 
@@ -1776,6 +2704,12 @@ export default function Nutrition({
   };
 
   const handleDeleteLog = async (id) => {
+    const reqEpoch = accountEpochRef.current;
+    setJournalActionError("");
+    const removedLog =
+      allHistoricalLogs.find((item) => item.id === id) ||
+      foodLogs.find((item) => item.id === id);
+
     setAllHistoricalLogs((prev) => prev.filter((item) => item.id !== id));
     if (setNutritionData) {
       setNutritionData((prev) => ({
@@ -1784,19 +2718,48 @@ export default function Nutrition({
       }));
     }
 
-    window.dispatchEvent(new Event("gym_home_sync"));
-
     if (effectiveUserId) {
       try {
-        await supabase
+        const { data: deletedRow, error } = await supabase
           .from("user_food_logs")
           .delete()
           .eq("id", id)
-          .eq("user_id", effectiveUserId);
+          .eq("user_id", effectiveUserId)
+          .select("id")
+          .maybeSingle();
+
+        if (error) throw error;
+        if (!deletedRow) {
+          throw new Error("Data tidak ditemukan atau akses ditolak.");
+        }
       } catch (err) {
         console.error("Gagal menghapus catatan makanan di Supabase:", err);
+        if (
+          removedLog &&
+          isMountedRef.current &&
+          reqEpoch === accountEpochRef.current
+        ) {
+          setAllHistoricalLogs((prev) =>
+            prev.some((item) => item.id === id) ? prev : [removedLog, ...prev],
+          );
+          if (setNutritionData && removedLog.logDate === getTodayDateString()) {
+            setNutritionData((prev) => {
+              const currentLogs = prev?.foodLogs || [];
+              return currentLogs.some((item) => item.id === id)
+                ? prev
+                : { ...prev, foodLogs: [removedLog, ...currentLogs] };
+            });
+          }
+          setJournalActionError(
+            "Gagal menghapus catatan di server. Data dikembalikan, silakan coba lagi.",
+          );
+        }
+        return;
       }
     }
+
+    if (reqEpoch !== accountEpochRef.current) return; // <-- taruh di sini
+    window.dispatchEvent(new Event("gym_home_sync"));
   };
 
   const resetLogForm = () => {
@@ -1922,8 +2885,55 @@ export default function Nutrition({
 
   return (
     <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
+      {/* Animasi ringan per bagian tanpa mengubah layout/warna UI */}
+      <style>{`
+        @keyframes nutriFadeUp {
+          from { opacity: 0; transform: translateY(14px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes nutriTabIn {
+          from { opacity: 0; transform: translateY(8px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes nutriMsgIn {
+          from { opacity: 0; transform: translateY(6px) scale(0.985); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes nutriFadeIn {
+          from { opacity: 0; }
+          to { opacity: 1; }
+        }
+        @keyframes nutriModalPop {
+          from { opacity: 0; transform: translateY(12px) scale(0.96); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes nutriDropIn {
+          from { opacity: 0; transform: translateY(-4px) scale(0.99); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        @keyframes nutriBarGrow {
+          from { transform: scaleY(0); }
+          to { transform: scaleY(1); }
+        }
+        .nutri-fade-up { animation: nutriFadeUp 0.45s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+        .nutri-tab-in { animation: nutriTabIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+        .nutri-msg-in { animation: nutriMsgIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+        .nutri-modal-backdrop { animation: nutriFadeIn 0.2s ease-out backwards; }
+        .nutri-modal-card { animation: nutriModalPop 0.26s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+        .nutri-dropdown-in { animation: nutriDropIn 0.16s ease-out backwards; }
+        .nutri-bar-grow { transform-origin: bottom; animation: nutriBarGrow 0.55s cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+        @media (prefers-reduced-motion: reduce) {
+          .nutri-fade-up, .nutri-tab-in, .nutri-msg-in, .nutri-modal-backdrop, .nutri-modal-card, .nutri-dropdown-in, .nutri-bar-grow {
+            animation: none !important;
+          }
+        }
+      `}</style>
+
       {/* HEADER SECTION */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+      <div
+        className="nutri-fade-up flex flex-col sm:flex-row sm:items-end justify-between gap-4"
+        style={{ animationDelay: "0ms" }}
+      >
         <div className="space-y-1">
           <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
             KALKULATOR NUTRISI PERSONAL
@@ -1946,14 +2956,16 @@ export default function Nutrition({
           {(hasCalculated || foodLogs.length > 0) && (
             <button
               type="button"
-              onClick={handleReset}
-              className="bg-white hover:bg-stone-100 border border-stone-200/80 text-stone-600 px-3.5 py-2 rounded-full text-xs font-bold shadow-2xs transition-all cursor-pointer"
+              disabled={isResetting}
+              onClick={() => setConfirmReset(true)}
+              className="bg-white hover:bg-stone-100 border border-stone-200/80 text-stone-600 px-3.5 py-2 rounded-full text-xs font-bold shadow-2xs transition-all cursor-pointer active:scale-95 disabled:opacity-50"
             >
               Reset
             </button>
           )}
           <div className="bg-white border border-stone-200/80 text-stone-700 px-4 py-2 rounded-full text-xs font-bold shadow-2xs">
             {new Date().toLocaleDateString("id-ID", {
+              timeZone: APP_TIMEZONE,
               weekday: "long",
               day: "numeric",
               month: "long",
@@ -1966,7 +2978,10 @@ export default function Nutrition({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* ==================== KOLOM KIRI (PROFIL & PAKET FAVORIT / VIP) ==================== */}
         <div className="lg:col-span-5 space-y-6">
-          <div className="bg-white rounded-3xl p-6 sm:p-7 shadow-xs border border-stone-200/80 space-y-5">
+          <div
+            className="nutri-fade-up relative z-20 bg-white rounded-3xl p-6 sm:p-7 shadow-xs border border-stone-200/80 space-y-5"
+            style={{ animationDelay: "60ms" }}
+          >
             <div>
               <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                 DATA TUBUH
@@ -1981,7 +2996,7 @@ export default function Nutrition({
                 <button
                   type="button"
                   onClick={() => handleInputChange("gender", "female")}
-                  className={`py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  className={`py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer active:scale-[0.98] ${
                     formData.gender === "female"
                       ? "bg-[#0e4d35] text-white shadow-2xs"
                       : "text-stone-600 hover:text-stone-900"
@@ -1992,7 +3007,7 @@ export default function Nutrition({
                 <button
                   type="button"
                   onClick={() => handleInputChange("gender", "male")}
-                  className={`py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  className={`py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer active:scale-[0.98] ${
                     formData.gender === "male"
                       ? "bg-[#0e4d35] text-white shadow-2xs"
                       : "text-stone-600 hover:text-stone-900"
@@ -2081,7 +3096,7 @@ export default function Nutrition({
                         key={item.id}
                         type="button"
                         onClick={() => handleInputChange("goal", item.id)}
-                        className={`py-2.5 px-2 rounded-full text-xs font-bold transition-all cursor-pointer border ${
+                        className={`py-2.5 px-2 rounded-full text-xs font-bold transition-all cursor-pointer border active:scale-[0.97] ${
                           isSelected
                             ? "bg-[#E3F1EA] border-[#0e4d35] text-[#0e4d35]"
                             : "bg-white border-stone-200 text-stone-700 hover:bg-stone-50"
@@ -2095,7 +3110,7 @@ export default function Nutrition({
               </div>
 
               {formError && (
-                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2 font-medium">
+                <p className="nutri-msg-in text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2 font-medium">
                   {formError}
                 </p>
               )}
@@ -2103,7 +3118,7 @@ export default function Nutrition({
               <button
                 type="submit"
                 disabled={isSavingProfile}
-                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer mt-2 disabled:opacity-60"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer active:scale-[0.985] mt-2 disabled:opacity-60"
               >
                 {isSavingProfile ? "Menyimpan..." : "Hitung kebutuhan saya"}
               </button>
@@ -2112,7 +3127,10 @@ export default function Nutrition({
 
           {/* KARTU VIP (JIKA FREE) ATAU PAKET MENU FAVORIT 1-KLIK TERPISAH PER WAKTU MAKAN (JIKA VIP) */}
           {!isVip ? (
-            <div className="bg-[#0e382b] text-white rounded-3xl p-6 sm:p-7 border border-emerald-950 shadow-md space-y-4">
+            <div
+              className="nutri-fade-up relative z-10 bg-[#0e382b] text-white rounded-3xl p-6 sm:p-7 border border-emerald-950 shadow-md space-y-4"
+              style={{ animationDelay: "120ms" }}
+            >
               <span className="text-[10px] font-bold text-emerald-300/80 uppercase tracking-widest block">
                 GYM. VIP
               </span>
@@ -2132,13 +3150,16 @@ export default function Nutrition({
                 onClick={() => {
                   if (onRestrictedClick) onRestrictedClick();
                 }}
-                className="w-full bg-[#D4AF37] hover:bg-[#c29f30] text-stone-950 font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer"
+                className="w-full bg-[#D4AF37] hover:bg-[#c29f30] text-stone-950 font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer active:scale-[0.985]"
               >
                 Upgrade ke VIP
               </button>
             </div>
           ) : (
-            <div className="bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4">
+            <div
+              className="nutri-fade-up relative z-10 bg-white rounded-3xl p-6 border border-stone-200/80 shadow-xs space-y-4"
+              style={{ animationDelay: "120ms" }}
+            >
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
@@ -2152,12 +3173,15 @@ export default function Nutrition({
                   type="button"
                   onClick={() => {
                     setPackFeedback("");
+                    setPackActionError("");
                     setPackNameInput(activePackCategory);
                     setPackSearchQuery("");
                     setPackSearchResults([]);
+                    setPackSearchError("");
+                    setHasSearchedPackDb(false);
                     setShowPackModal(true);
                   }}
-                  className="bg-[#E3F1EA] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white font-bold text-xs px-3.5 py-2 rounded-full transition-all cursor-pointer shrink-0"
+                  className="bg-[#E3F1EA] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white font-bold text-xs px-3.5 py-2 rounded-full transition-all cursor-pointer active:scale-95 shrink-0"
                 >
                   + Buat Paket
                 </button>
@@ -2186,7 +3210,7 @@ export default function Nutrition({
                       key={opt.value}
                       type="button"
                       onClick={() => setActivePackCategory(opt.value)}
-                      className={`py-2 px-2 rounded-xl text-[11px] font-bold transition-all cursor-pointer text-center ${
+                      className={`py-2 px-2 rounded-xl text-[11px] font-bold transition-all cursor-pointer text-center active:scale-[0.97] ${
                         isActiveCat
                           ? "bg-[#0e4d35] text-white shadow-2xs"
                           : "text-stone-600 hover:text-stone-900"
@@ -2199,8 +3223,21 @@ export default function Nutrition({
                 })}
               </div>
 
+              {packActionError && (
+                <div className="nutri-msg-in bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
+                  <span>{packActionError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPackActionError("")}
+                    className="text-[10px] font-bold underline shrink-0 cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                </div>
+              )}
+
               {loggedPackNotice && (
-                <div className="bg-[#E3F1EA] border border-emerald-200 text-[#0e4d35] rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
+                <div className="nutri-msg-in bg-[#E3F1EA] border border-emerald-200 text-[#0e4d35] rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
                   <span>{loggedPackNotice}</span>
                   <button
                     type="button"
@@ -2212,97 +3249,102 @@ export default function Nutrition({
                 </div>
               )}
 
-              {activeCategoryItems.length === 0 ? (
-                <div className="p-4 bg-[#F4F2EC] rounded-2xl text-center space-y-2">
-                  <p className="text-xs text-stone-500 font-medium">
-                    Belum ada menu di paket{" "}
-                    <strong className="text-stone-800">
-                      {activePackCategory}
-                    </strong>
-                    .
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPackFeedback("");
-                      setPackNameInput(activePackCategory);
-                      setPackSearchQuery("");
-                      setPackSearchResults([]);
-                      setShowPackModal(true);
-                    }}
-                    className="text-[11px] font-bold text-[#0e4d35] underline cursor-pointer"
-                  >
-                    + Tambah menu ke paket {activePackCategory}
-                  </button>
-                </div>
-              ) : (
-                <div className="bg-[#F4F2EC] p-4 rounded-2xl space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider">
-                      PAKET {activePackCategory.toUpperCase()} (
-                      {activeCategoryItems.length} ITEM)
-                    </span>
-                    <span className="text-[11px] font-bold text-stone-800">
-                      Total: {Math.round(activeCategoryTotals.cal)} kkal
-                    </span>
+              <div key={activePackCategory} className="nutri-tab-in">
+                {activeCategoryItems.length === 0 ? (
+                  <div className="p-4 bg-[#F4F2EC] rounded-2xl text-center space-y-2">
+                    <p className="text-xs text-stone-500 font-medium">
+                      Belum ada menu di paket{" "}
+                      <strong className="text-stone-800">
+                        {activePackCategory}
+                      </strong>
+                      .
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPackFeedback("");
+                        setPackActionError("");
+                        setPackNameInput(activePackCategory);
+                        setPackSearchQuery("");
+                        setPackSearchResults([]);
+                        setPackSearchError("");
+                        setHasSearchedPackDb(false);
+                        setShowPackModal(true);
+                      }}
+                      className="text-[11px] font-bold text-[#0e4d35] underline cursor-pointer"
+                    >
+                      + Tambah menu ke paket {activePackCategory}
+                    </button>
                   </div>
+                ) : (
+                  <div className="bg-[#F4F2EC] p-4 rounded-2xl space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider">
+                        PAKET {activePackCategory.toUpperCase()} (
+                        {activeCategoryItems.length} ITEM)
+                      </span>
+                      <span className="text-[11px] font-bold text-stone-800">
+                        Total: {Math.round(activeCategoryTotals.cal)} kkal
+                      </span>
+                    </div>
 
-                  <div className="space-y-2">
-                    {activeCategoryItems.map((item, idx) => (
-                      <div
-                        key={`${item.name}-${idx}`}
-                        className="bg-white px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2 border border-stone-200/60"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-stone-900 truncate">
-                            {item.name} ({item.qty} {item.unit})
-                          </p>
-                          <p className="text-[10px] text-stone-500">
-                            {item.cal} kkal | P {item.protein}g | K {item.carbs}
-                            g | L {item.fat}g
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleRemoveSingleItemFromCategoryPack(
-                              activePackCategory,
-                              idx,
-                            )
-                          }
-                          className="text-[10px] font-bold text-stone-400 hover:text-stone-700 shrink-0 cursor-pointer"
+                    <div className="space-y-2">
+                      {activeCategoryItems.map((item, idx) => (
+                        <div
+                          key={`${item.name}-${idx}`}
+                          className="bg-white px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2 border border-stone-200/60 transition-transform duration-200 hover:-translate-y-0.5"
                         >
-                          Hapus
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-stone-900 truncate">
+                              {item.name} ({item.qty} {item.unit})
+                            </p>
+                            <p className="text-[10px] text-stone-500">
+                              {item.cal} kkal | P {item.protein}g | K{" "}
+                              {item.carbs}g | L {item.fat}g
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRemoveSingleItemFromCategoryPack(
+                                activePackCategory,
+                                idx,
+                              )
+                            }
+                            className="text-[10px] font-bold text-stone-400 hover:text-stone-700 shrink-0 cursor-pointer"
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      ))}
+                    </div>
 
-                  <div className="pt-1 border-t border-stone-200/80 flex items-center justify-between gap-2 text-[10px] font-semibold text-stone-600">
-                    <span>
-                      P {Math.round(activeCategoryTotals.protein * 10) / 10}g |
-                      K {Math.round(activeCategoryTotals.carbs * 10) / 10}g | L{" "}
-                      {Math.round(activeCategoryTotals.fat * 10) / 10}g
-                    </span>
-                  </div>
+                    <div className="pt-1 border-t border-stone-200/80 flex items-center justify-between gap-2 text-[10px] font-semibold text-stone-600">
+                      <span>
+                        P {Math.round(activeCategoryTotals.protein * 10) / 10}g
+                        | K {Math.round(activeCategoryTotals.carbs * 10) / 10}g
+                        | L {Math.round(activeCategoryTotals.fat * 10) / 10}g
+                      </span>
+                    </div>
 
-                  <button
-                    type="button"
-                    disabled={isLoggingPackCategory}
-                    onClick={() =>
-                      handleLogCategoryPackOneClick(
-                        activePackCategory,
-                        activeCategoryItems,
-                      )
-                    }
-                    className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold py-3 rounded-2xl shadow-2xs cursor-pointer transition-all disabled:opacity-50"
-                  >
-                    {isLoggingPackCategory
-                      ? "Memasukkan semua menu..."
-                      : `Catat ke Asupan (${activePackCategory})`}
-                  </button>
-                </div>
-              )}
+                    <button
+                      type="button"
+                      disabled={isLoggingPackCategory}
+                      onClick={() =>
+                        handleLogCategoryPackOneClick(
+                          activePackCategory,
+                          activeCategoryItems,
+                        )
+                      }
+                      className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white text-xs font-bold py-3 rounded-2xl shadow-2xs cursor-pointer transition-all active:scale-[0.985] disabled:opacity-50"
+                    >
+                      {isLoggingPackCategory
+                        ? "Memasukkan semua menu..."
+                        : `Catat ke Asupan (${activePackCategory})`}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -2310,7 +3352,10 @@ export default function Nutrition({
         {/* ==================== KOLOM KANAN (HASIL, JURNAL, RIWAYAT PERMANEN & AI) ==================== */}
         <div className="lg:col-span-7 space-y-5">
           {/* BANNER UTAMA TARGET KALORI */}
-          <div className="bg-[#E3F1EA] rounded-3xl p-6 sm:p-7 border border-emerald-200/70 flex flex-col sm:flex-row items-center justify-between gap-6 shadow-xs">
+          <div
+            className="nutri-fade-up bg-[#E3F1EA] rounded-3xl p-6 sm:p-7 border border-emerald-200/70 flex flex-col sm:flex-row items-center justify-between gap-6 shadow-xs"
+            style={{ animationDelay: "80ms" }}
+          >
             <div className="space-y-3 text-center sm:text-left">
               <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
                 TARGET KALORI REKOMENDASI
@@ -2344,7 +3389,7 @@ export default function Nutrition({
                 </span>
                 {hasCalculated && (
                   <span
-                    className={`border text-[11px] font-semibold px-3.5 py-1 rounded-full ${
+                    className={`border text-[11px] font-semibold px-3.5 py-1 rounded-full transition-colors ${
                       remainingCalories >= 0
                         ? "bg-white/90 border-emerald-200/80 text-[#0e4d35]"
                         : "bg-amber-50 border-amber-200 text-amber-800"
@@ -2402,7 +3447,10 @@ export default function Nutrition({
 
           {/* GRID MAKRONUTRISI */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3">
+            <div
+              className="nutri-fade-up bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3 transition-transform duration-200 hover:-translate-y-0.5"
+              style={{ animationDelay: "130ms" }}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">
                   PROTEIN
@@ -2435,7 +3483,10 @@ export default function Nutrition({
               </div>
             </div>
 
-            <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3">
+            <div
+              className="nutri-fade-up bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3 transition-transform duration-200 hover:-translate-y-0.5"
+              style={{ animationDelay: "180ms" }}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">
                   KARBOHIDRAT
@@ -2468,7 +3519,10 @@ export default function Nutrition({
               </div>
             </div>
 
-            <div className="bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3">
+            <div
+              className="nutri-fade-up bg-white p-5 rounded-3xl border border-stone-200/80 shadow-xs space-y-3 transition-transform duration-200 hover:-translate-y-0.5"
+              style={{ animationDelay: "230ms" }}
+            >
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">
                   LEMAK SEHAT
@@ -2503,13 +3557,16 @@ export default function Nutrition({
           </div>
 
           {/* ==================== JURNAL HARIAN & RIWAYAT PERMANEN (VIP) ==================== */}
-          <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-xs space-y-4">
+          <div
+            className="nutri-fade-up bg-white p-6 rounded-3xl border border-stone-200/80 shadow-xs space-y-4"
+            style={{ animationDelay: "190ms" }}
+          >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="bg-[#F4F2EC] p-1 rounded-full inline-flex self-start">
                 <button
                   type="button"
                   onClick={() => setActiveRightTab("today")}
-                  className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer ${
+                  className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer active:scale-95 ${
                     activeRightTab === "today"
                       ? "bg-[#0e4d35] text-white"
                       : "text-stone-600 hover:text-stone-900"
@@ -2526,7 +3583,7 @@ export default function Nutrition({
                     }
                     setActiveRightTab("history");
                   }}
-                  className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  className={`px-4 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer active:scale-95 flex items-center gap-1.5 ${
                     activeRightTab === "history"
                       ? "bg-[#0e4d35] text-white"
                       : "text-stone-600 hover:text-stone-900"
@@ -2547,176 +3604,223 @@ export default function Nutrition({
                   resetLogForm();
                   setShowLogModal(true);
                 }}
-                className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-full shadow-2xs transition-all cursor-pointer self-start sm:self-auto"
+                className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-full shadow-2xs transition-all cursor-pointer active:scale-95 self-start sm:self-auto"
               >
                 + Catat Asupan
               </button>
             </div>
 
-            {activeRightTab === "today" ? (
-              <div className="space-y-3">
-                <div>
-                  <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
-                    JURNAL HARIAN
-                  </span>
-                  <h3 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
-                    Asupan makanan &amp; minuman
-                  </h3>
-                </div>
-
-                <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-                  {foodLogs.length === 0 ? (
-                    <div className="p-6 text-center bg-[#F4F2EC] rounded-2xl">
-                      <p className="text-xs text-stone-500 font-medium">
-                        Belum ada asupan makanan atau minuman yang dicatat hari
-                        ini.
-                      </p>
-                    </div>
-                  ) : (
-                    foodLogs.map((item) => (
-                      <div
-                        key={item.id}
-                        className="px-4 py-3.5 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3"
-                      >
-                        <div className="space-y-0.5 min-w-0">
-                          <div className="flex items-center space-x-2">
-                            <h5 className="font-bold text-xs sm:text-sm text-stone-900 truncate">
-                              {item.name}
-                            </h5>
-                            {item.mealTime && (
-                              <span className="bg-white text-stone-600 text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0">
-                                {item.mealTime}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-stone-500 font-medium">
-                            {item.time} | P {item.protein}g | K {item.carbs}g |
-                            L {item.fat}g
-                          </p>
-                        </div>
-
-                        <div className="flex items-center space-x-3 shrink-0">
-                          <span className="font-bold text-[#0e4d35] text-xs sm:text-sm">
-                            {item.cal} kkal
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteLog(item.id)}
-                            className="text-stone-400 hover:text-stone-700 font-bold text-[11px] cursor-pointer transition-colors"
-                          >
-                            Hapus
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            ) : (
-              /* TAB RIWAYAT & TREN PERMANEN (7 HARI + TOMBOL RINCIAN MODAL BESAR) */
-              <div className="space-y-5 pt-1">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div key={activeRightTab} className="nutri-tab-in">
+              {activeRightTab === "today" ? (
+                <div className="space-y-3">
                   <div>
-                    <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
-                      RIWAYAT NUTRISI PERMANEN (VIP)
+                    <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
+                      JURNAL HARIAN
                     </span>
                     <h3 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
-                      Grafik tren &amp; seluruh catatan tanggal
+                      Asupan makanan &amp; minuman
                     </h3>
                   </div>
 
-                  <div className="flex items-center gap-2 self-start">
-                    <span className="bg-[#0e4d35] text-white px-3.5 py-1.5 rounded-full text-[11px] font-bold">
-                      7 Hari
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRincianSearchQuery("");
-                        setShowRincianModal(true);
-                      }}
-                      className="px-3.5 py-1.5 rounded-full text-[11px] font-bold border bg-white border-[#0e4d35] text-[#0e4d35] hover:bg-[#E3F1EA] transition-all cursor-pointer"
-                    >
-                      Rincian
-                    </button>
-                  </div>
-                </div>
+                  {journalActionError && (
+                    <div className="nutri-msg-in bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
+                      <span>{journalActionError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setJournalActionError("")}
+                        className="text-[10px] font-bold underline shrink-0 cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+                  )}
 
-                {/* GRAFIK 7 HARI (NAMA HARI SAJA) */}
-                <div className="bg-[#F4F2EC] p-4 rounded-2xl space-y-3">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-bold text-stone-700">
-                      Grafik Konsumsi Kalori Harian (7 Hari)
-                    </span>
-                    {hasCalculated && (
-                      <span className="text-stone-500">
-                        Target:{" "}
-                        <strong className="text-[#0e4d35]">
-                          {targetCalories.toLocaleString("id-ID")} kkal
-                        </strong>
-                      </span>
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto overscroll-contain pr-1">
+                    {foodLogs.length === 0 ? (
+                      <div className="p-6 text-center bg-[#F4F2EC] rounded-2xl">
+                        <p className="text-xs text-stone-500 font-medium">
+                          Belum ada asupan makanan atau minuman yang dicatat
+                          hari ini.
+                        </p>
+                      </div>
+                    ) : (
+                      foodLogs.map((item) => (
+                        <div
+                          key={item.id}
+                          className="nutri-msg-in px-4 py-3.5 bg-[#F4F2EC] rounded-2xl flex items-center justify-between gap-3 transition-transform duration-200 hover:-translate-y-0.5"
+                        >
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center space-x-2">
+                              <h5 className="font-bold text-xs sm:text-sm text-stone-900 truncate">
+                                {item.name}
+                              </h5>
+                              {item.mealTime && (
+                                <span className="bg-white text-stone-600 text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0">
+                                  {item.mealTime}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-stone-500 font-medium">
+                              {item.time} | P {item.protein}g | K {item.carbs}g
+                              | L {item.fat}g
+                            </p>
+                          </div>
+
+                          <div className="flex items-center space-x-3 shrink-0">
+                            <span className="font-bold text-[#0e4d35] text-xs sm:text-sm">
+                              {item.cal} kkal
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteLog(item.id)}
+                              className="text-stone-400 hover:text-stone-700 font-bold text-[11px] cursor-pointer transition-colors"
+                            >
+                              Hapus
+                            </button>
+                          </div>
+                        </div>
+                      ))
                     )}
                   </div>
+                </div>
+              ) : (
+                /* TAB RIWAYAT & TREN PERMANEN (7 HARI + TOMBOL RINCIAN MODAL BESAR) */
+                <div className="space-y-5 pt-1">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
+                        RIWAYAT NUTRISI PERMANEN (VIP)
+                      </span>
+                      <h3 className="text-xl font-serif font-bold text-stone-900 mt-0.5">
+                        Grafik tren &amp; seluruh catatan tanggal
+                      </h3>
+                    </div>
 
-                  <div className="h-44 flex items-end justify-between gap-2 pt-4 overflow-x-auto">
-                    {sevenDaysChartSeries.map((dayObj) => {
-                      const heightPct =
-                        dayObj.totalCal > 0
-                          ? Math.max(
-                              10,
-                              Math.min(
-                                100,
-                                Math.round(
-                                  (dayObj.totalCal / maxSevenDayCalories) * 100,
+                    <div className="flex items-center gap-2 self-start">
+                      <span className="bg-[#0e4d35] text-white px-3.5 py-1.5 rounded-full text-[11px] font-bold">
+                        7 Hari
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRincianSearchQuery("");
+                          setCollapsedSearchDates({});
+                          setShowRincianModal(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-full text-[11px] font-bold border bg-white border-[#0e4d35] text-[#0e4d35] hover:bg-[#E3F1EA] transition-all cursor-pointer active:scale-95"
+                      >
+                        Rincian
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* GRAFIK 7 HARI (NAMA HARI SAJA) */}
+                  <div className="bg-[#F4F2EC] p-4 rounded-2xl space-y-3">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-stone-700">
+                        Grafik Konsumsi Kalori Harian (7 Hari)
+                      </span>
+                      {hasCalculated && (
+                        <span className="text-stone-500">
+                          Target:{" "}
+                          <strong className="text-[#0e4d35]">
+                            {targetCalories.toLocaleString("id-ID")} kkal
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="h-44 flex items-end justify-between gap-2 pt-4 overflow-x-auto">
+                      {sevenDaysChartSeries.map((dayObj, idx) => {
+                        const heightPct =
+                          dayObj.totalCal > 0
+                            ? Math.max(
+                                10,
+                                Math.min(
+                                  100,
+                                  Math.round(
+                                    (dayObj.totalCal / maxSevenDayCalories) *
+                                      100,
+                                  ),
                                 ),
-                              ),
-                            )
-                          : 0;
-                      const isOver =
-                        hasCalculated &&
-                        targetCalories > 0 &&
-                        dayObj.totalCal > targetCalories * 1.15;
+                              )
+                            : 0;
+                        const isOver =
+                          hasCalculated &&
+                          targetCalories > 0 &&
+                          dayObj.totalCal > targetCalories * 1.15;
 
-                      return (
-                        <div
-                          key={dayObj.date}
-                          className="flex-1 min-w-[46px] flex flex-col items-center gap-1.5"
-                        >
-                          <span className="text-[9px] font-bold text-stone-600">
-                            {dayObj.totalCal > 0 ? dayObj.totalCal : "0"}
-                          </span>
-                          <div className="w-7 sm:w-8 h-24 bg-white rounded-xl flex items-end overflow-hidden p-0.5 border border-stone-200/60">
-                            {heightPct > 0 && (
-                              <div
-                                className={`w-full rounded-lg transition-all duration-500 ${
-                                  isOver ? "bg-[#D4AF37]" : "bg-[#0e4d35]"
-                                }`}
-                                style={{ height: `${heightPct}%` }}
-                              />
-                            )}
+                        return (
+                          <div
+                            key={dayObj.date}
+                            className="flex-1 min-w-[46px] flex flex-col items-center gap-1.5"
+                          >
+                            <span className="text-[9px] font-bold text-stone-600">
+                              {dayObj.totalCal > 0
+                                ? Math.round(dayObj.totalCal).toLocaleString(
+                                    "id-ID",
+                                  )
+                                : "0"}
+                            </span>
+                            <div className="w-7 sm:w-8 h-24 bg-white rounded-xl flex items-end overflow-hidden p-0.5 border border-stone-200/60">
+                              {heightPct > 0 && (
+                                <div
+                                  className={`nutri-bar-grow w-full rounded-lg transition-all duration-500 ${
+                                    isOver ? "bg-[#D4AF37]" : "bg-[#0e4d35]"
+                                  }`}
+                                  style={{
+                                    height: `${heightPct}%`,
+                                    animationDelay: `${idx * 45}ms`,
+                                  }}
+                                />
+                              )}
+                            </div>
+                            <span className="text-[10px] font-semibold text-stone-600">
+                              {dayObj.dayLabel}
+                            </span>
                           </div>
-                          <span className="text-[10px] font-semibold text-stone-600">
-                            {dayObj.dayLabel}
-                          </span>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
-          {/* ==================== KONSULTASI AI (CHATBOT + MASUKKAN KE ASUPAN) ==================== */}
-          <div className="bg-white p-6 rounded-3xl border border-stone-200/80 shadow-xs space-y-4">
+          {/* ==================== KONSULTASI AI (CHATBOT + MASUKKAN KE ASUPAN + ICON SAMPAH) ==================== */}
+          <div
+            className="nutri-fade-up bg-white p-6 rounded-3xl border border-stone-200/80 shadow-xs space-y-4"
+            style={{ animationDelay: "240ms" }}
+          >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center space-x-3">
-                <div className="w-10 h-10 rounded-2xl bg-[#E3F1EA] text-[#0e4d35] flex items-center justify-center text-xs font-extrabold shrink-0">
-                  AI
+                <div className="w-10 h-10 rounded-2xl bg-white border border-emerald-200/80 shadow-2xs p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                  <img
+                    src={LOGO_SRC}
+                    alt="Logo GYM"
+                    onError={(e) => {
+                      e.currentTarget.style.display = "none";
+                      if (e.currentTarget.nextElementSibling) {
+                        e.currentTarget.nextElementSibling.style.display =
+                          "flex";
+                      }
+                    }}
+                    className="w-full h-full object-contain"
+                  />
+                  <span
+                    style={{ display: "none" }}
+                    className="w-full h-full bg-[#E3F1EA] text-[#0e4d35] rounded-xl items-center justify-center text-xs font-extrabold"
+                  >
+                    AI
+                  </span>
                 </div>
                 <div>
                   <span className="text-[10px] font-bold text-stone-400 uppercase tracking-widest block">
                     KONSULTASI AI
+                    {remainingQuota !== null
+                      ? ` • SISA ${remainingQuota} PESAN HARI INI`
+                      : ""}
                   </span>
                   <h3 className="text-xl font-serif font-bold text-stone-900">
                     Tanya asisten nutrisi &amp; diet
@@ -2724,10 +3828,42 @@ export default function Nutrition({
                 </div>
               </div>
 
-              {!isVip && (
+              {!isVip ? (
                 <span className="bg-[#D4AF37] text-stone-950 text-[10px] font-extrabold px-3 py-1 rounded-full uppercase">
                   Khusus VIP
                 </span>
+              ) : (
+                chatMessages.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isChatLoading}
+                    onClick={() => {
+                      setChatActionError("");
+                      setConfirmClearChat(true);
+                    }}
+                    title="Hapus semua chat"
+                    aria-label="Hapus semua chat"
+                    className="p-2 rounded-full bg-stone-100 hover:bg-red-50 text-stone-500 hover:text-red-600 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed active:scale-95"
+                  >
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="w-4 h-4"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 6h18" />
+                      <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                      <line x1="10" y1="11" x2="10" y2="17" />
+                      <line x1="14" y1="11" x2="14" y2="17" />
+                    </svg>
+                  </button>
+                )
               )}
             </div>
 
@@ -2742,15 +3878,28 @@ export default function Nutrition({
                   onClick={() => {
                     if (onRestrictedClick) onRestrictedClick();
                   }}
-                  className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-full cursor-pointer transition-all"
+                  className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-4 py-2.5 rounded-full cursor-pointer transition-all active:scale-95"
                 >
                   Upgrade ke VIP untuk Akses AI
                 </button>
               </div>
             ) : (
               <>
+                {chatActionError && (
+                  <div className="nutri-msg-in bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
+                    <span>{chatActionError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setChatActionError("")}
+                      className="text-[10px] font-bold underline shrink-0 cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                )}
+
                 {aiIntakeNotice && (
-                  <div className="bg-[#E3F1EA] border border-emerald-200 text-[#0e4d35] rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
+                  <div className="nutri-msg-in bg-[#E3F1EA] border border-emerald-200 text-[#0e4d35] rounded-2xl px-3.5 py-2.5 text-[11px] font-semibold flex items-center justify-between gap-2">
                     <span>{aiIntakeNotice}</span>
                     <button
                       type="button"
@@ -2766,46 +3915,77 @@ export default function Nutrition({
                 {(chatMessages.length > 0 ||
                   isChatLoading ||
                   aiIntakeDraft) && (
-                  <div className="bg-[#F4F2EC] rounded-2xl p-4 space-y-4">
+                  <div className="nutri-tab-in bg-[#F4F2EC] rounded-2xl p-4 space-y-4">
                     {(chatMessages.length > 0 || isChatLoading) && (
-                      <div className="max-h-72 overflow-y-auto space-y-3 pr-1 text-xs">
-                        {chatMessages.map((msg, index) => (
-                          <div
-                            key={index}
-                            className={`flex ${
-                              msg.sender === "user"
-                                ? "justify-end"
-                                : "justify-start"
-                            }`}
-                          >
+                      <div
+                        ref={chatScrollRef}
+                        className="max-h-72 overflow-y-auto overscroll-contain space-y-3 pr-1 text-xs"
+                      >
+                        {chatMessages.map((msg, index) => {
+                          const aiNutritionItems =
+                            msg.sender === "ai" && !isLocalErrorMessage(msg)
+                              ? extractNutritionItemsFromAiReply(msg.text)
+                              : [];
+
+                          return (
                             <div
-                              className={`max-w-[88%] p-3.5 rounded-2xl space-y-2.5 ${
+                              key={index}
+                              className={`nutri-msg-in flex ${
                                 msg.sender === "user"
-                                  ? "bg-[#0e4d35] text-white font-medium"
-                                  : "bg-white text-stone-800 shadow-2xs"
+                                  ? "justify-end"
+                                  : "justify-start"
                               }`}
                             >
-                              <FormatChatMessage text={msg.text} />
+                              <div
+                                className={`max-w-[88%] p-3.5 rounded-2xl space-y-2.5 ${
+                                  msg.sender === "user"
+                                    ? "bg-[#0e4d35] text-white font-medium"
+                                    : "bg-white text-stone-800 shadow-2xs"
+                                }`}
+                              >
+                                <FormatChatMessage
+                                  text={msg.text}
+                                  isUser={msg.sender === "user"}
+                                />
 
-                              {msg.sender === "ai" &&
-                                !msg.text.startsWith("Maaf,") &&
-                                extractNutritionItemsFromAiReply(msg.text).length >
-                                  0 && (
-                                  <div className="pt-2 border-t border-stone-100 flex items-center justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handlePrepareAiToIntake(msg.text)
-                                      }
-                                      className="bg-[#E3F1EA] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white text-[11px] font-bold px-3 py-1.5 rounded-full transition-colors cursor-pointer"
-                                    >
-                                      + Masukkan ke Asupan Harian
-                                    </button>
+                                {aiNutritionItems.length > 0 && (
+                                  <div className="pt-2 border-t border-stone-100 space-y-2">
+                                    <div className="space-y-1">
+                                      {aiNutritionItems.map((it, itemIdx) => (
+                                        <div
+                                          key={`${it.name}-${itemIdx}`}
+                                          className="bg-[#F4F2EC] px-2.5 py-1.5 rounded-xl text-[10px] font-semibold text-stone-700 flex flex-wrap items-center justify-between gap-1"
+                                        >
+                                          <span className="font-bold text-stone-900">
+                                            {it.name}
+                                          </span>
+                                          <span>
+                                            <strong className="text-[#0e4d35]">
+                                              {it.cal} kkal
+                                            </strong>{" "}
+                                            | P {it.protein}g | K {it.carbs}g |
+                                            L {it.fat}g
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                    <div className="flex items-center justify-end">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handlePrepareAiToIntake(msg.text)
+                                        }
+                                        className="bg-[#E3F1EA] hover:bg-[#0e4d35] text-[#0e4d35] hover:text-white text-[11px] font-bold px-3 py-1.5 rounded-full transition-colors cursor-pointer active:scale-95"
+                                      >
+                                        + Masukkan ke Asupan Harian
+                                      </button>
+                                    </div>
                                   </div>
                                 )}
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
 
                         {isChatLoading && (
                           <div className="flex justify-start">
@@ -2814,13 +3994,12 @@ export default function Nutrition({
                             </div>
                           </div>
                         )}
-                        <div ref={chatEndRef} />
                       </div>
                     )}
 
                     {/* KARTU KONFIRMASI MEMASUKKAN HASIL AI KE ASUPAN HARIAN */}
                     {aiIntakeDraft && (
-                      <div className="bg-white border border-emerald-200 rounded-2xl p-4 space-y-3 shadow-xs">
+                      <div className="nutri-msg-in bg-white border border-emerald-200 rounded-2xl p-4 space-y-3 shadow-xs">
                         <div className="flex items-center justify-between gap-2 border-b border-stone-100 pb-2">
                           <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-wider">
                             KONFIRMASI MASUKKAN HASIL AI KE ASUPAN HARIAN
@@ -2850,7 +4029,7 @@ export default function Nutrition({
                           />
                         </div>
 
-                        <div className="space-y-2.5 max-h-60 overflow-y-auto">
+                        <div className="space-y-2.5 max-h-60 overflow-y-auto overscroll-contain">
                           {aiIntakeDraft.items.map((item) => (
                             <div
                               key={item.tempId}
@@ -3008,7 +4187,7 @@ export default function Nutrition({
                               .length === 0
                           }
                           onClick={handleConfirmSaveAiIntake}
-                          className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-2.5 rounded-2xl transition-all cursor-pointer disabled:opacity-50"
+                          className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-2.5 rounded-2xl transition-all cursor-pointer active:scale-[0.985] disabled:opacity-50"
                         >
                           {isSavingAiIntake
                             ? "Memasukkan ke Asupan Harian..."
@@ -3024,13 +4203,15 @@ export default function Nutrition({
                     type="text"
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
+                    maxLength={MAX_INPUT_LENGTH}
+                    disabled={isChatLoading}
                     placeholder="Tanyakan kalori, protein, karbo, lemak makananmu..."
-                    className="flex-1 bg-[#F4F2EC] border border-transparent focus:border-[#0e4d35] focus:bg-white rounded-2xl px-4 py-3 text-xs text-stone-800 placeholder-stone-400 focus:outline-none font-medium transition-all"
+                    className="flex-1 bg-[#F4F2EC] border border-transparent focus:border-[#0e4d35] focus:bg-white rounded-2xl px-4 py-3 text-xs text-stone-800 placeholder-stone-400 focus:outline-none font-medium transition-all disabled:opacity-60"
                   />
                   <button
                     type="submit"
                     disabled={isChatLoading || !chatInput.trim()}
-                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-3 rounded-2xl transition-all disabled:opacity-50 cursor-pointer shrink-0"
+                    className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-3 rounded-2xl transition-all active:scale-95 disabled:opacity-50 cursor-pointer shrink-0"
                   >
                     Kirim
                   </button>
@@ -3043,14 +4224,26 @@ export default function Nutrition({
 
       {/* ==================== MODAL RINCIAN BESAR (GRAFIK SELURUH WAKTU + RIWAYAT + PENCARIAN) ==================== */}
       {isVip && showRincianModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-3xl w-full p-6 sm:p-7 space-y-5 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto">
+        <div
+          className="nutri-modal-backdrop fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowRincianModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rincian-nutrition-title"
+            className="nutri-modal-card bg-white rounded-3xl max-w-3xl w-full p-6 sm:p-7 space-y-5 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto overscroll-contain"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-stone-100 pb-3.5">
               <div>
                 <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
                   RIWAYAT NUTRISI PERMANEN (VIP)
                 </span>
-                <h3 className="text-xl font-serif font-bold text-stone-900">
+                <h3
+                  id="rincian-nutrition-title"
+                  className="text-xl font-serif font-bold text-stone-900"
+                >
                   Rincian grafik per hari, tanggal &amp; tahun serta riwayat
                   asupan
                 </h3>
@@ -3058,7 +4251,7 @@ export default function Nutrition({
               <button
                 type="button"
                 onClick={() => setShowRincianModal(false)}
-                className="px-3.5 py-1.5 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer shrink-0"
+                className="px-3.5 py-1.5 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer active:scale-95 shrink-0"
               >
                 Tutup
               </button>
@@ -3072,7 +4265,10 @@ export default function Nutrition({
                 type="text"
                 placeholder="Ketik misalnya: Kamis, 10 Des 2026, Indomie, atau Ayam goreng..."
                 value={rincianSearchQuery}
-                onChange={(e) => setRincianSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setRincianSearchQuery(e.target.value);
+                  setCollapsedSearchDates({});
+                }}
                 className="w-full bg-[#F4F2EC] border border-transparent focus:border-[#0e4d35] focus:bg-white rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 placeholder-stone-400 focus:outline-none transition-all"
               />
             </div>
@@ -3094,7 +4290,7 @@ export default function Nutrition({
                 </div>
 
                 <div className="h-48 flex items-end gap-4 pt-4 overflow-x-auto pb-1">
-                  {rincianChartSeries.map((dayObj) => {
+                  {rincianChartSeries.map((dayObj, idx) => {
                     const heightPct =
                       dayObj.totalCal > 0
                         ? Math.max(
@@ -3123,10 +4319,13 @@ export default function Nutrition({
                         <div className="w-8 h-24 bg-white rounded-xl flex items-end overflow-hidden p-0.5 border border-stone-200/60">
                           {heightPct > 0 && (
                             <div
-                              className={`w-full rounded-lg transition-all duration-500 ${
+                              className={`nutri-bar-grow w-full rounded-lg transition-all duration-500 ${
                                 isOver ? "bg-[#D4AF37]" : "bg-[#0e4d35]"
                               }`}
-                              style={{ height: `${heightPct}%` }}
+                              style={{
+                                height: `${heightPct}%`,
+                                animationDelay: `${Math.min(idx, 10) * 35}ms`,
+                              }}
                             />
                           )}
                         </div>
@@ -3140,7 +4339,7 @@ export default function Nutrition({
               </div>
             )}
 
-            <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+            <div className="space-y-2.5 max-h-80 overflow-y-auto overscroll-contain pr-1">
               {filteredRincianDatesDesc.length === 0 ? (
                 <div className="p-6 text-center bg-[#F4F2EC] rounded-2xl">
                   <p className="text-xs text-stone-500 font-medium">
@@ -3150,9 +4349,9 @@ export default function Nutrition({
               ) : (
                 filteredRincianDatesDesc.map((dateKey) => {
                   const dayGroup = groupedByDateMap[dateKey];
-                  const isExpanded =
-                    expandedHistoryDate === dateKey ||
-                    Boolean(trimmedRincianSearch);
+                  const isExpanded = trimmedRincianSearch
+                    ? !collapsedSearchDates[dateKey]
+                    : expandedHistoryDate === dateKey;
                   return (
                     <div
                       key={dateKey}
@@ -3160,9 +4359,18 @@ export default function Nutrition({
                     >
                       <button
                         type="button"
-                        onClick={() =>
-                          setExpandedHistoryDate(isExpanded ? null : dateKey)
-                        }
+                        onClick={() => {
+                          if (trimmedRincianSearch) {
+                            setCollapsedSearchDates((prev) => ({
+                              ...prev,
+                              [dateKey]: !prev[dateKey],
+                            }));
+                          } else {
+                            setExpandedHistoryDate((prev) =>
+                              prev === dateKey ? null : dateKey,
+                            );
+                          }
+                        }}
                         className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer hover:bg-[#E3F1EA]/60 transition-colors"
                       >
                         <div>
@@ -3188,7 +4396,7 @@ export default function Nutrition({
                       </button>
 
                       {isExpanded && (
-                        <div className="px-4 pb-3.5 pt-1 border-t border-stone-200/70 space-y-1.5">
+                        <div className="nutri-tab-in px-4 pb-3.5 pt-1 border-t border-stone-200/70 space-y-1.5">
                           {dayGroup.items.map((entry) => (
                             <div
                               key={entry.id}
@@ -3221,21 +4429,36 @@ export default function Nutrition({
 
       {/* ==================== MODAL BUAT PAKET MENU FAVORIT ==================== */}
       {isVip && showPackModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto">
+        <div
+          className="nutri-modal-backdrop fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isSavingPack) setShowPackModal(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pack-modal-title"
+            className="nutri-modal-card bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto overscroll-contain"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
                 <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
                   PAKET MENU FAVORIT VIP
                 </span>
-                <h3 className="text-lg font-serif font-bold text-stone-900">
+                <h3
+                  id="pack-modal-title"
+                  className="text-lg font-serif font-bold text-stone-900"
+                >
                   Susun paket 1-klik dari dataset
                 </h3>
               </div>
               <button
                 type="button"
+                disabled={isSavingPack}
                 onClick={() => setShowPackModal(false)}
-                className="px-3 py-1 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer"
+                className="px-3 py-1 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer active:scale-95 disabled:opacity-50"
               >
                 Tutup
               </button>
@@ -3263,7 +4486,7 @@ export default function Nutrition({
                   placeholder="Ketik nama menu, misal: indomie goreng rendang, nasi goreng biasa..."
                   value={packSearchQuery}
                   onChange={(e) => setPackSearchQuery(e.target.value)}
-                  className="w-full bg-[#F4F2EC] border border-transparent focus:border-[#0e4d35] focus:bg-white rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800 focus:outline-none"
+                  className="w-full bg-[#F4F2EC] border border-transparent focus:border-[#0e4d35] focus:bg-white rounded-2xl px-4 py-2.5 text-xs font-bold text-stone-800 focus:outline-none transition-all"
                 />
 
                 {isSearchingPackFood && (
@@ -3272,14 +4495,20 @@ export default function Nutrition({
                   </p>
                 )}
 
+                {packSearchError && (
+                  <p className="text-[10px] text-red-600 font-medium">
+                    {packSearchError}
+                  </p>
+                )}
+
                 {packSearchResults.length > 0 && (
-                  <div className="max-h-40 overflow-y-auto border border-emerald-200 rounded-2xl divide-y divide-stone-100">
+                  <div className="nutri-dropdown-in max-h-40 overflow-y-auto overscroll-contain border border-emerald-200 rounded-2xl divide-y divide-stone-100">
                     {packSearchResults.map((item, idx) => (
                       <button
                         key={item.code || `${item.name}-${idx}`}
                         type="button"
                         onClick={() => handleSelectFoodForPack(item)}
-                        className="w-full text-left px-3.5 py-2.5 hover:bg-[#E3F1EA] cursor-pointer flex items-center justify-between gap-2"
+                        className="w-full text-left px-3.5 py-2.5 hover:bg-[#E3F1EA] cursor-pointer flex items-center justify-between gap-2 transition-colors"
                       >
                         <div>
                           <p className="text-xs font-bold text-stone-900">
@@ -3298,10 +4527,26 @@ export default function Nutrition({
                     ))}
                   </div>
                 )}
+
+                {!isSearchingPackFood &&
+                  !packSearchError &&
+                  hasSearchedPackDb &&
+                  packSearchQuery.trim().length >= 2 &&
+                  packSearchResults.length === 0 && (
+                    <div className="p-3 rounded-2xl bg-[#F4F2EC] text-center">
+                      <p className="text-[11px] text-stone-600 font-medium">
+                        Menu{" "}
+                        <strong className="text-stone-900">
+                          &ldquo;{packSearchQuery.trim()}&rdquo;
+                        </strong>{" "}
+                        tidak ditemukan di dataset.
+                      </p>
+                    </div>
+                  )}
               </div>
 
               {packItemsDraft.length > 0 && (
-                <div className="bg-[#F4F2EC] p-3.5 rounded-2xl space-y-2.5">
+                <div className="nutri-msg-in bg-[#F4F2EC] p-3.5 rounded-2xl space-y-2.5">
                   <span className="text-[10px] font-bold text-[#0e4d35] uppercase block">
                     ISI PAKET {packNameInput.toUpperCase()} (
                     {packItemsDraft.length} ITEM)
@@ -3309,7 +4554,7 @@ export default function Nutrition({
                   {packItemsDraft.map((item) => (
                     <div
                       key={item.tempId}
-                      className="bg-white p-3 rounded-xl space-y-2 border border-stone-200/70"
+                      className="nutri-msg-in bg-white p-3 rounded-xl space-y-2 border border-stone-200/70"
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <p className="font-bold text-stone-900">{item.name}</p>
@@ -3362,7 +4607,7 @@ export default function Nutrition({
               )}
 
               {packFeedback && (
-                <p className="text-[11px] font-semibold text-[#0e4d35]">
+                <p className="text-[11px] font-semibold text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
                   {packFeedback}
                 </p>
               )}
@@ -3372,7 +4617,7 @@ export default function Nutrition({
                 disabled={
                   isSavingPack || !packNameInput || packItemsDraft.length === 0
                 }
-                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl transition-all cursor-pointer disabled:opacity-40"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl transition-all cursor-pointer active:scale-[0.985] disabled:opacity-40"
               >
                 {isSavingPack
                   ? "Menyimpan Paket..."
@@ -3385,21 +4630,36 @@ export default function Nutrition({
 
       {/* ==================== MODAL CATAT MAKANAN (WAJIB PILIH DARI DATASET & NUTRISI TERKUNCI) ==================== */}
       {showLogModal && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-5 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto">
+        <div
+          className="nutri-modal-backdrop fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isSavingLog) setShowLogModal(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="log-modal-title"
+            className="nutri-modal-card bg-white rounded-3xl max-w-md w-full p-6 space-y-5 shadow-2xl border border-stone-100 max-h-[90vh] overflow-y-auto overscroll-contain"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-stone-100 pb-3">
               <div>
                 <span className="text-[10px] font-bold text-[#0e4d35] uppercase tracking-widest block">
                   PENCARIAN DATASET NUTRISI
                 </span>
-                <h3 className="text-lg font-serif font-bold text-stone-900">
+                <h3
+                  id="log-modal-title"
+                  className="text-lg font-serif font-bold text-stone-900"
+                >
                   Catat asupan makanan &amp; minuman
                 </h3>
               </div>
               <button
                 type="button"
+                disabled={isSavingLog}
                 onClick={() => setShowLogModal(false)}
-                className="px-3 py-1 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer"
+                className="px-3 py-1 rounded-full bg-stone-100 text-stone-600 hover:bg-stone-200 text-xs font-bold cursor-pointer active:scale-95 disabled:opacity-50"
               >
                 Tutup
               </button>
@@ -3414,7 +4674,7 @@ export default function Nutrition({
                   <button
                     type="button"
                     onClick={() => handleLogTypeChange("makanan")}
-                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer active:scale-[0.98] ${
                       logType === "makanan"
                         ? "bg-[#0e4d35] text-white"
                         : "text-stone-600"
@@ -3425,7 +4685,7 @@ export default function Nutrition({
                   <button
                     type="button"
                     onClick={() => handleLogTypeChange("minuman")}
-                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer active:scale-[0.98] ${
                       logType === "minuman"
                         ? "bg-[#0e4d35] text-white"
                         : "text-stone-600"
@@ -3506,7 +4766,7 @@ export default function Nutrition({
                   isDropdownOpen &&
                   !isSearchingFoods &&
                   foodName.trim().length >= 2 && (
-                    <div className="mt-1.5 bg-white border border-emerald-200/90 rounded-2xl shadow-xl overflow-hidden">
+                    <div className="nutri-dropdown-in mt-1.5 bg-white border border-emerald-200/90 rounded-2xl shadow-xl overflow-hidden">
                       {foodSuggestions.length > 0 ? (
                         <>
                           <div className="px-3.5 py-2 bg-[#E3F1EA]/70 border-b border-emerald-100">
@@ -3516,7 +4776,7 @@ export default function Nutrition({
                             </span>
                           </div>
 
-                          <div className="max-h-52 overflow-y-auto divide-y divide-stone-100">
+                          <div className="max-h-52 overflow-y-auto overscroll-contain divide-y divide-stone-100">
                             {foodSuggestions.map((item, idx) => (
                               <button
                                 key={item.code || `${item.name}-${idx}`}
@@ -3550,9 +4810,9 @@ export default function Nutrition({
                               tidak ditemukan di dataset.
                             </p>
                             <p className="text-[10px] text-stone-500">
-                              Menu di luar dataset dapat dicatat melalui pencarian
-                              atau ditambahkan dari hasil AI yang memiliki data
-                              nutrisi valid.
+                              Menu di luar dataset dapat dicatat melalui
+                              pencarian atau ditambahkan dari hasil AI yang
+                              memiliki data nutrisi valid.
                             </p>
                           </div>
                         )
@@ -3674,11 +4934,153 @@ export default function Nutrition({
               <button
                 type="submit"
                 disabled={isSavingLog || !selectedFoodItem}
-                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                className="w-full bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs py-3.5 rounded-2xl shadow-sm transition-all cursor-pointer active:scale-[0.985] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {isSavingLog ? "Menyimpan catatan..." : "Simpan catatan"}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI HAPUS RIWAYAT CHAT ==================== */}
+      {isVip && confirmClearChat && (
+        <div
+          className="nutri-modal-backdrop fixed inset-0 z-50 bg-stone-900/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isChatLoading) setConfirmClearChat(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="clear-nutrition-chat-title"
+            className="nutri-modal-card bg-white rounded-3xl max-w-xs w-full p-6 shadow-2xl border border-stone-100 text-center space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-5 h-5"
+                aria-hidden="true"
+              >
+                <path d="M3 6h18" />
+                <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <line x1="10" y1="11" x2="10" y2="17" />
+                <line x1="14" y1="11" x2="14" y2="17" />
+              </svg>
+            </div>
+
+            <div className="space-y-1.5">
+              <h3
+                id="clear-nutrition-chat-title"
+                className="text-base font-bold text-stone-900"
+              >
+                Hapus riwayat chat?
+              </h3>
+              <p className="text-xs text-stone-500 leading-relaxed">
+                Semua pesan akan dihapus dari semua perangkatmu.{" "}
+                <strong className="font-bold text-stone-700">
+                  Kuota pesan harian tidak terpengaruh.
+                </strong>
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isChatLoading}
+                onClick={() => setConfirmClearChat(false)}
+                className="w-full py-2.5 px-4 rounded-2xl bg-white hover:bg-stone-50 border border-stone-200 text-stone-800 text-xs font-bold transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isChatLoading}
+                onClick={handleClearAllChatMessages}
+                className="w-full py-2.5 px-4 rounded-2xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50"
+              >
+                Hapus
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI RESET PROFIL & ASUPAN HARI INI ==================== */}
+      {confirmReset && (
+        <div
+          className="nutri-modal-backdrop fixed inset-0 z-50 bg-stone-900/45 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isResetting) setConfirmReset(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-nutrition-title"
+            className="nutri-modal-card bg-white rounded-3xl max-w-xs w-full p-6 shadow-2xl border border-stone-100 text-center space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-5 h-5"
+                aria-hidden="true"
+              >
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+            </div>
+
+            <div className="space-y-1.5">
+              <h3
+                id="reset-nutrition-title"
+                className="text-base font-bold text-stone-900"
+              >
+                Reset data nutrisi?
+              </h3>
+              <p className="text-xs text-stone-500 leading-relaxed">
+                Profil target kalori dan seluruh catatan asupan hari ini akan
+                dihapus.{" "}
+                <strong className="font-bold text-stone-700">
+                  Riwayat tanggal sebelumnya tetap aman.
+                </strong>
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isResetting}
+                onClick={() => setConfirmReset(false)}
+                className="w-full py-2.5 px-4 rounded-2xl bg-white hover:bg-stone-50 border border-stone-200 text-stone-800 text-xs font-bold transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isResetting}
+                onClick={handleReset}
+                className="w-full py-2.5 px-4 rounded-2xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer active:scale-[0.98] disabled:opacity-50"
+              >
+                {isResetting ? "Mereset..." : "Reset"}
+              </button>
+            </div>
           </div>
         </div>
       )}

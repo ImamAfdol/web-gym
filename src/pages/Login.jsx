@@ -12,7 +12,10 @@ function translateAuthError(err) {
   ) {
     return "Email ini sudah terdaftar. Silakan langsung masuk atau klik Lupa Kata Sandi.";
   }
-  if (raw.includes("invalid login credentials")) {
+  if (
+    raw.includes("invalid login credentials") ||
+    raw.includes("invalid_credentials")
+  ) {
     return "Email atau kata sandi salah. Silakan periksa kembali.";
   }
   if (raw.includes("email not confirmed")) {
@@ -42,8 +45,11 @@ function translateAuthError(err) {
   ) {
     return "Kata sandi baru tidak boleh sama dengan kata sandi sebelumnya.";
   }
-  if (raw.includes("password should be at least")) {
-    return "Kata sandi wajib memiliki minimal 8 karakter.";
+  if (
+    raw.includes("password should be at least") ||
+    raw.includes("weak_password")
+  ) {
+    return "Kata sandi terlalu lemah. Gunakan minimal 8 karakter yang diawali huruf besar.";
   }
   if (raw.includes("failed to fetch") || raw.includes("network")) {
     return "Koneksi bermasalah. Pastikan internet Anda aktif lalu coba lagi.";
@@ -54,12 +60,12 @@ function translateAuthError(err) {
 
 // Komponen helper untuk menghapus background putih pada logo-gym.jpg secara otomatis
 function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
-  const [cleanSrc, setCleanSrc] = useState("./logo-gym.jpg");
+  const [cleanSrc, setCleanSrc] = useState("/logo-gym.jpg");
 
   useEffect(() => {
     let isMounted = true;
     const img = new Image();
-    img.src = "./logo-gym.jpg";
+    img.src = "/logo-gym.jpg";
 
     img.onload = () => {
       try {
@@ -193,6 +199,9 @@ function TransparentGymLogo({ className = "w-10 h-10 object-contain" }) {
   return <img src={cleanSrc} alt="Logo GYM" className={className} />;
 }
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const isWithinMax72Bytes = (str) => new TextEncoder().encode(str).length <= 72;
+
 export default function Login({
   onLoginSuccess,
   onGoToHome,
@@ -238,6 +247,28 @@ export default function Login({
     setIsRegister(Boolean(initialRegister));
   }, [initialRegister]);
 
+  // Sinkronisasi pesan error awal dari parent (mis. saat sesi berakhir)
+  useEffect(() => {
+    setErrorMessage(initialErrorMessage);
+  }, [initialErrorMessage]);
+
+  // Muat email/username yang disimpan jika "Ingat saya" sebelumnya aktif
+  useEffect(() => {
+    if (initialRegister) return;
+    try {
+      const isRemembered = localStorage.getItem("gym_remember_me") === "true";
+      if (isRemembered) {
+        const savedEmail = localStorage.getItem("gym_remembered_email") || "";
+        setRememberMe(true);
+        if (savedEmail) {
+          setEmail(savedEmail);
+        }
+      }
+    } catch {
+      // Abaikan jika penyimpanan lokal tidak tersedia
+    }
+  }, [initialRegister]);
+
   // Hitung mundur tombol kirim ulang OTP
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -250,18 +281,23 @@ export default function Login({
   // ==================== VALIDASI REAL-TIME KATA SANDI ====================
   const isFirstCharCapital = password.length > 0 && /^[A-Z]/.test(password);
   const isMin8Chars = password.length >= 8;
+  const isMax72Bytes = isWithinMax72Bytes(password);
   const isConfirmPasswordMatch =
     confirmPassword.length > 0 && password === confirmPassword;
   const isRegisterPasswordValid =
-    isFirstCharCapital && isMin8Chars && isConfirmPasswordMatch;
+    isFirstCharCapital && isMin8Chars && isMax72Bytes && isConfirmPasswordMatch;
   const isPasswordValid = isRegister ? isRegisterPasswordValid : true;
 
   const isNewPassCapital = newPassword.length > 0 && /^[A-Z]/.test(newPassword);
   const isNewPassMin8 = newPassword.length >= 8;
+  const isNewPassMax72 = isWithinMax72Bytes(newPassword);
   const isConfirmNewPasswordMatch =
     confirmNewPassword.length > 0 && newPassword === confirmNewPassword;
   const isNewPasswordValid =
-    isNewPassCapital && isNewPassMin8 && isConfirmNewPasswordMatch;
+    isNewPassCapital &&
+    isNewPassMin8 &&
+    isNewPassMax72 &&
+    isConfirmNewPasswordMatch;
 
   // Kembali ke Beranda (paling atas) Landing Page
   const handleBackToLanding = () => {
@@ -286,14 +322,32 @@ export default function Login({
 
   // Deteksi event PASSWORD_RECOVERY (fallback jika tautan recovery lama masih dipakai)
   useEffect(() => {
-    if (
+    let isMounted = true;
+    const hasRecoveryUrl =
       window.location.hash.includes("type=recovery") ||
-      window.location.search.includes("type=recovery") ||
-      sessionStorage.getItem("password_recovery_mode") === "true"
-    ) {
+      window.location.search.includes("type=recovery");
+    const hasRecoveryFlag =
+      sessionStorage.getItem("password_recovery_mode") === "true";
+
+    if (hasRecoveryUrl) {
       sessionStorage.setItem("password_recovery_mode", "true");
       setForgotStep("new_password");
       setShowForgotModal(true);
+    } else if (hasRecoveryFlag) {
+      supabase.auth
+        .getSession()
+        .then(({ data }) => {
+          if (!isMounted) return;
+          if (data?.session) {
+            setForgotStep("new_password");
+            setShowForgotModal(true);
+          } else {
+            sessionStorage.removeItem("password_recovery_mode");
+          }
+        })
+        .catch(() => {
+          sessionStorage.removeItem("password_recovery_mode");
+        });
     }
 
     const { data: authListener } = supabase.auth.onAuthStateChange((event) => {
@@ -305,6 +359,7 @@ export default function Login({
     });
 
     return () => {
+      isMounted = false;
       authListener?.subscription?.unsubscribe();
     };
   }, []);
@@ -325,6 +380,7 @@ export default function Login({
 
   // Tutup Modal Lupa Kata Sandi & bersihkan sesi recovery sementara jika dibatalkan
   const handleCloseForgotModal = async () => {
+    if (forgotLoading || resendLoading || resetLoading) return;
     const wasRecoveryStep = forgotStep === "new_password";
 
     setShowForgotModal(false);
@@ -344,7 +400,7 @@ export default function Login({
         window.location.pathname + window.location.search,
       );
       try {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: "local" });
       } catch {
         // Abaikan jika sesi sudah tidak aktif
       }
@@ -366,9 +422,9 @@ export default function Login({
           return;
         }
 
-        if (!isFirstCharCapital || !isMin8Chars) {
+        if (!isFirstCharCapital || !isMin8Chars || !isMax72Bytes) {
           setErrorMessage(
-            "Kata sandi wajib diawali huruf besar (kapital) dan memiliki minimal 8 karakter.",
+            "Kata sandi wajib diawali huruf besar (kapital), minimal 8 karakter, dan maksimal 72 karakter.",
           );
           setLoading(false);
           return;
@@ -381,7 +437,7 @@ export default function Login({
         }
 
         const cleanEmail = email.trim().toLowerCase();
-        if (!cleanEmail.includes("@")) {
+        if (!EMAIL_REGEX.test(cleanEmail)) {
           setErrorMessage(
             "Pendaftaran akun user wajib menggunakan alamat email lengkap (contoh: nama@gmail.com).",
           );
@@ -392,72 +448,105 @@ export default function Login({
         // 1. SET PENANDA BAHWA SEDANG REGISTRASI
         sessionStorage.setItem("just_registered", "true");
 
-        // 2. BUAT AKUN DI SUPABASE
-        const { data, error } = await supabase.auth.signUp({
-          email: cleanEmail,
-          password: password,
-          options: {
-            data: {
-              full_name: cleanFullName,
+        try {
+          // 2. BUAT AKUN DI SUPABASE
+          const { data, error } = await supabase.auth.signUp({
+            email: cleanEmail,
+            password: password,
+            options: {
+              data: {
+                full_name: cleanFullName,
+              },
             },
-          },
-        });
-        if (error) throw error;
+          });
+          if (error) throw error;
 
-        if (data?.user?.id) {
-          const { error: profileError } = await supabase
-            .from("profiles")
-            .upsert({
-              id: data.user.id,
-              email: cleanEmail,
-              full_name: cleanFullName,
-              role: "member",
-              is_vip: false,
-            });
-          if (profileError) {
-            console.error("Gagal menyimpan profil:", profileError.message);
+          // Deteksi email sudah terdaftar saat mode Confirm Email aktif
+          if (
+            Array.isArray(data?.user?.identities) &&
+            data.user.identities.length === 0
+          ) {
+            setErrorMessage(
+              "Email ini sudah terdaftar. Silakan langsung masuk atau klik Lupa Kata Sandi.",
+            );
+            return;
           }
+
+          const hasSession = Boolean(data?.session);
+
+          // Hanya kirim kolom non-sensitif (tanpa role/is_vip) bila sesi sudah aktif.
+          // Idealnya baris profiles dibuat otomatis oleh trigger handle_new_user di DB.
+          if (hasSession && data?.user?.id) {
+            const { error: profileError } = await supabase
+              .from("profiles")
+              .upsert(
+                {
+                  id: data.user.id,
+                  email: cleanEmail,
+                  full_name: cleanFullName,
+                },
+                { onConflict: "id", ignoreDuplicates: true },
+              );
+            if (profileError) {
+              console.error("Gagal menyimpan profil:", profileError.message);
+            }
+          }
+
+          // 3. BATALKAN SESI OTOMATIS (hanya jika signUp langsung membuat sesi)
+          if (hasSession) {
+            await supabase.auth.signOut({ scope: "local" });
+          }
+
+          // 4. ALIHKAN FORM KE TAB "MASUK"
+          setIsRegister(false);
+          setEmail(cleanEmail);
+          setPassword("");
+          setConfirmPassword("");
+          setShowPassword(false);
+          setShowConfirmPassword(false);
+
+          // 5. TAMPILKAN MODAL SUKSES SESUAI STATUS VERIFIKASI EMAIL
+          setSuccessModal({
+            open: true,
+            title: "REGISTRASI BERHASIL",
+            message: hasSession
+              ? `Akun ${cleanEmail} telah berhasil dibuat! Silakan masukkan kata sandi Anda pada kolom Masuk.`
+              : `Akun ${cleanEmail} berhasil dibuat! Silakan cek kotak masuk atau folder spam email Anda untuk verifikasi sebelum masuk.`,
+          });
+        } finally {
+          sessionStorage.removeItem("just_registered");
         }
-
-        // 3. BATALKAN SESI OTOMATIS
-        await supabase.auth.signOut();
-
-        // 4. ALIHKAN FORM KE TAB "MASUK"
-        setIsRegister(false);
-        setEmail(cleanEmail);
-        setPassword("");
-        setConfirmPassword("");
-        setShowPassword(false);
-        setShowConfirmPassword(false);
-
-        // 5. TAMPILKAN MODAL SUKSES
-        setSuccessModal({
-          open: true,
-          title: "REGISTRASI BERHASIL",
-          message: `Akun ${cleanEmail} telah berhasil dibuat! Silakan masukkan kata sandi Anda pada kolom Masuk.`,
-        });
       } else {
         // PROSES LOGIN MANUAL
         const rawInput = email.trim();
-        const isAdminShortcut = rawInput.toLowerCase() === "adminimam";
 
-        if (!isAdminShortcut && !rawInput.includes("@")) {
+        if (!EMAIL_REGEX.test(rawInput)) {
           setErrorMessage(
-            "Akun user wajib menggunakan email lengkap (contoh: nama@gmail.com).",
+            "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
           );
           setLoading(false);
           return;
         }
 
-        const loginEmail = isAdminShortcut
-          ? "AdminImam@gmail.com"
-          : rawInput.toLowerCase();
+        const loginEmail = rawInput.toLowerCase();
 
         const { data, error } = await supabase.auth.signInWithPassword({
           email: loginEmail,
           password: password,
         });
         if (error) throw error;
+
+        try {
+          if (rememberMe) {
+            localStorage.setItem("gym_remember_me", "true");
+            localStorage.setItem("gym_remembered_email", rawInput);
+          } else {
+            localStorage.removeItem("gym_remember_me");
+            localStorage.removeItem("gym_remembered_email");
+          }
+        } catch {
+          // Abaikan jika penyimpanan lokal tidak tersedia
+        }
 
         const userFullName =
           data.user?.user_metadata?.full_name || loginEmail.split("@")[0];
@@ -484,7 +573,7 @@ export default function Login({
   const handleForgotEmailSubmit = async (e) => {
     e.preventDefault();
     const cleanForgotEmail = forgotEmail.trim().toLowerCase();
-    if (!cleanForgotEmail || !cleanForgotEmail.includes("@")) {
+    if (!cleanForgotEmail || !EMAIL_REGEX.test(cleanForgotEmail)) {
       setForgotError(
         "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
       );
@@ -519,7 +608,7 @@ export default function Login({
 
   // Kirim Ulang Kode OTP (Tahap 2)
   const handleResendOtp = async () => {
-    if (resendCooldown > 0 || resendLoading) return;
+    if (resendCooldown > 0 || resendLoading || forgotLoading) return;
     const cleanForgotEmail = forgotEmail.trim().toLowerCase();
     if (!cleanForgotEmail) return;
 
@@ -588,9 +677,9 @@ export default function Login({
   // ==================== LUPA KATA SANDI — TAHAP 3: SIMPAN KATA SANDI BARU ====================
   const handleUpdateRecoveredPassword = async (e) => {
     e.preventDefault();
-    if (!isNewPassCapital || !isNewPassMin8) {
+    if (!isNewPassCapital || !isNewPassMin8 || !isNewPassMax72) {
       setForgotError(
-        "Kata sandi baru wajib diawali huruf besar dan minimal 8 karakter.",
+        "Kata sandi baru wajib diawali huruf besar, minimal 8 karakter, dan maksimal 72 karakter.",
       );
       return;
     }
@@ -609,7 +698,11 @@ export default function Login({
       });
       if (error) throw error;
 
-      await supabase.auth.signOut();
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Password sudah berubah; tetap lanjut bersihkan sesi lokal/state UI
+      }
       sessionStorage.removeItem("password_recovery_mode");
       window.history.replaceState(
         null,
@@ -871,22 +964,18 @@ export default function Login({
 
             <div className="space-y-1">
               <label className="text-[#0A0A0A] text-xs font-bold block">
-                {isRegister ? "Alamat Email" : "Email User / Username Admin"}
+                Alamat Email
               </label>
               <input
-                type={isRegister ? "email" : "text"}
+                type="email"
                 required
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                autoComplete={isRegister ? "email" : "username"}
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder={
-                  isRegister
-                    ? "nama@gmail.com"
-                    : "nama@gmail.com atau adminimam"
-                }
+                placeholder="nama@gmail.com"
                 className="w-full bg-white/80 border border-stone-200 rounded-xl px-4 py-3 text-xs text-[#0A0A0A] focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition-all font-medium placeholder-stone-400"
               />
               {isRegister && (

@@ -22,6 +22,73 @@ const PAID_STATUSES = [
   "active",
 ];
 
+const GRACE_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
+const GYM_CLOSING_HOUR = 23;
+const WIB_TZ = "Asia/Jakarta";
+
+const isDailyPlanName = (planName) =>
+  String(planName || "")
+    .toLowerCase()
+    .includes("harian");
+
+const isMonthlyPlanName = (planName, durationDays = 0) => {
+  const lower = String(planName || "").toLowerCase();
+  return (
+    lower.includes("member baru") ||
+    lower.includes("member lama") ||
+    Number(durationDays) >= 28
+  );
+};
+
+const isMemberVipActive = (member) =>
+  Boolean(member?.is_vip) &&
+  (!member?.vip_until || new Date(member.vip_until).getTime() > Date.now());
+
+const getWibDateParts = (dateInput = new Date()) => {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: WIB_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== "literal") map[part.type] = Number(part.value);
+  }
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: map.hour ?? 0,
+  };
+};
+
+const getWibMidnightUtcMs = (dateInput = new Date(), addDays = 0) => {
+  const wib = getWibDateParts(dateInput);
+  if (!wib) return Date.now();
+  return (
+    Date.UTC(wib.year, wib.month - 1, wib.day + addDays, 0, 0, 0, 0) -
+    7 * 60 * 60 * 1000
+  );
+};
+
+const resolvePaymentExpiryIso = (tx) => {
+  if (!tx) return null;
+  if (tx.vip_until) {
+    const parsed = new Date(tx.vip_until);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  if (tx.created_at) {
+    const days = Math.max(1, Number(tx.duration_days) || 30);
+    return new Date(getWibMidnightUtcMs(tx.created_at, days)).toISOString();
+  }
+  return null;
+};
+
 const clearAdminHashFromUrl = () => {
   if (typeof window === "undefined") return;
   const currentHash = window.location.hash.replace(/^#/, "").trim();
@@ -44,11 +111,18 @@ const getInitialAdminNav = () => {
 };
 
 const getTodayDateString = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  const wib = getWibDateParts(new Date());
+  if (!wib) return "";
+  return `${wib.year}-${String(wib.month).padStart(2, "0")}-${String(wib.day).padStart(2, "0")}`;
+};
+
+const getLocalDateString = (value) => {
+  if (!value) return "";
+  const trimmed = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const wib = getWibDateParts(value);
+  if (!wib) return trimmed.slice(0, 10);
+  return `${wib.year}-${String(wib.month).padStart(2, "0")}-${String(wib.day).padStart(2, "0")}`;
 };
 
 const getDeterministicDailyCode = (dateStr, salt = 0) => {
@@ -61,23 +135,13 @@ const getDeterministicDailyCode = (dateStr, salt = 0) => {
   return `GYM-${threeDigits}`;
 };
 
-const getMidnightExpiryIso = (daysToAdd = 30) => {
-  const now = new Date();
-  return new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate() + daysToAdd,
-    0,
-    0,
-    0,
-    0,
-  ).toISOString();
-};
+const getMidnightExpiryIso = (daysToAdd = 30) =>
+  new Date(getWibMidnightUtcMs(new Date(), daysToAdd)).toISOString();
 
 const generateTempPassword = (length = 10) => {
   const upperChars = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   const allChars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-  const safeLength = Math.max(6, length);
+  const safeLength = Math.max(8, length);
   const randomBytes = new Uint32Array(safeLength);
   window.crypto.getRandomValues(randomBytes);
 
@@ -89,18 +153,38 @@ const generateTempPassword = (length = 10) => {
   return firstChar + restChars;
 };
 
-const formatVipUntilIndo = (value, isVipActive = true) => {
+const formatVipUntilIndo = (
+  value,
+  isVipActive = true,
+  { isDaily = false } = {},
+) => {
   if (!value) return "—";
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return String(value);
   const dateLabel = d.toLocaleDateString("id-ID", {
+    timeZone: WIB_TZ,
     day: "numeric",
     month: "short",
     year: "numeric",
   });
-  const diffMs = d.getTime() - Date.now();
+  const now = new Date();
+  const diffMs = d.getTime() - now.getTime();
   if (diffMs > 0) {
-    const remainingDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    let remainingDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+    if (isDaily) {
+      const wib = getWibDateParts(now);
+      if (wib && wib.hour >= GYM_CLOSING_HOUR) {
+        const tomorrowMidnightMs = getWibMidnightUtcMs(now, 1);
+        if (d.getTime() > tomorrowMidnightMs) {
+          remainingDays = Math.max(
+            1,
+            Math.round(
+              (d.getTime() - tomorrowMidnightMs) / (1000 * 60 * 60 * 24),
+            ),
+          );
+        }
+      }
+    }
     if (!isVipActive) {
       return `Dijeda · Sisa ${remainingDays} hari (${dateLabel})`;
     }
@@ -114,6 +198,7 @@ const formatDateTimeIndo = (value) => {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return "-";
   return d.toLocaleString("id-ID", {
+    timeZone: WIB_TZ,
     day: "2-digit",
     month: "short",
     year: "numeric",
@@ -124,9 +209,11 @@ const formatDateTimeIndo = (value) => {
 
 const formatDateOnlyIndo = (dateStr) => {
   if (!dateStr) return "Tanpa batas waktu";
-  const d = new Date(`${dateStr}T23:59:59`);
+  const cleanDate = String(dateStr).slice(0, 10);
+  const d = new Date(`${cleanDate}T23:59:59+07:00`);
   if (Number.isNaN(d.getTime())) return dateStr;
   return d.toLocaleDateString("id-ID", {
+    timeZone: WIB_TZ,
     day: "numeric",
     month: "short",
     year: "numeric",
@@ -136,9 +223,10 @@ const formatDateOnlyIndo = (dateStr) => {
 const formatHariTanggalBulan = (dateStr) => {
   if (!dateStr) return "-";
   const cleanDate = String(dateStr).slice(0, 10);
-  const d = new Date(`${cleanDate}T00:00:00`);
+  const d = new Date(`${cleanDate}T12:00:00+07:00`);
   if (Number.isNaN(d.getTime())) return dateStr;
   return d.toLocaleDateString("id-ID", {
+    timeZone: WIB_TZ,
     weekday: "long",
     day: "numeric",
     month: "long",
@@ -158,6 +246,7 @@ const formatCheckInTimeOnly = (log) => {
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
     return parsed.toLocaleTimeString("id-ID", {
+      timeZone: WIB_TZ,
       hour: "2-digit",
       minute: "2-digit",
     });
@@ -169,8 +258,9 @@ const formatCheckInTimeOnly = (log) => {
 const isSundayDateString = (dateStr) => {
   if (!dateStr) return false;
   const cleanDate = String(dateStr).slice(0, 10);
-  const d = new Date(`${cleanDate}T00:00:00`);
-  return !Number.isNaN(d.getTime()) && d.getDay() === 0;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return false;
+  const [y, m, d] = cleanDate.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
 };
 
 const isSundayWeeklyAttendance = (log) => {
@@ -179,11 +269,13 @@ const isSundayWeeklyAttendance = (log) => {
     .toLowerCase()
     .trim();
   if (
+    m === "home_workout" ||
     m === "sunday_code" ||
     m === "weekly_code" ||
     m === "sunday_weekly_code" ||
     m === "personal_code" ||
     m === "member_code" ||
+    m.includes("home workout") ||
     m.includes("minggu") ||
     m.includes("sunday") ||
     m.includes("weekly")
@@ -203,11 +295,13 @@ const formatAttendanceMethodLabel = (method, log = null) => {
     .toLowerCase()
     .trim();
   if (
+    m === "home_workout" ||
     m === "sunday_code" ||
     m === "weekly_code" ||
     m === "sunday_weekly_code" ||
     m === "personal_code" ||
     m === "member_code" ||
+    m.includes("home workout") ||
     m.includes("minggu") ||
     m.includes("sunday") ||
     m.includes("weekly") ||
@@ -240,10 +334,16 @@ const formatRupiahShort = (amount) => {
 const formatRupiahFull = (amount) =>
   `Rp ${(Number(amount) || 0).toLocaleString("id-ID")}`;
 
+const isCashPayment = (pay) =>
+  String(pay?.payment_type || "").toLowerCase() === "cash" ||
+  String(pay?.payment_method || "")
+    .toLowerCase()
+    .includes("cash");
+
 const formatPaymentMethodLabel = (pay) => {
   const rawType = String(pay?.payment_type || "").toLowerCase();
   const rawMethod = String(pay?.payment_method || "");
-  if (rawType === "cash" || rawMethod.toLowerCase().includes("cash")) {
+  if (isCashPayment(pay)) {
     return "Tunai (Cash Kasir)";
   }
   if (rawType === "credit_card") return "Midtrans · Kartu Kredit/Debit";
@@ -283,7 +383,7 @@ const matchesMemberQuery = (member, rawQuery) => {
   const emailUsername = fullEmail.split("@")[0] || "";
 
   if (q.includes("@")) {
-    return fullEmail.toLowerCase().startsWith(q);
+    return fullEmail.toLowerCase().includes(q);
   }
   return matchesTextByPrefix([fullName, emailUsername], q);
 };
@@ -371,15 +471,18 @@ function AnnouncementCalendarDropdown({ valueDateStr, onChangeDateStr }) {
   const containerRef = useRef(null);
 
   const initialDate = useMemo(() => {
-    if (valueDateStr) {
-      const parsed = new Date(`${valueDateStr}T00:00:00`);
-      if (!Number.isNaN(parsed.getTime())) return parsed;
+    if (valueDateStr && /^\d{4}-\d{2}-\d{2}$/.test(valueDateStr)) {
+      const [y, m] = valueDateStr.split("-").map(Number);
+      return { year: y, month: m - 1 };
     }
-    return new Date();
+    const wib = getWibDateParts(new Date());
+    return wib
+      ? { year: wib.year, month: wib.month - 1 }
+      : { year: new Date().getFullYear(), month: new Date().getMonth() };
   }, [valueDateStr]);
 
-  const [viewYear, setViewYear] = useState(initialDate.getFullYear());
-  const [viewMonth, setViewMonth] = useState(initialDate.getMonth());
+  const [viewYear, setViewYear] = useState(initialDate.year);
+  const [viewMonth, setViewMonth] = useState(initialDate.month);
 
   useEffect(() => {
     const handleOutside = (e) => {
@@ -399,29 +502,34 @@ function AnnouncementCalendarDropdown({ valueDateStr, onChangeDateStr }) {
       setIsOpen(false);
       return;
     }
-    const target = new Date();
-    target.setDate(target.getDate() + days);
-    const y = target.getFullYear();
-    const m = String(target.getMonth() + 1).padStart(2, "0");
-    const d = String(target.getDate()).padStart(2, "0");
-    const formatted = `${y}-${m}-${d}`;
+    const targetMs = getWibMidnightUtcMs(new Date(), days);
+    const targetWib = getWibDateParts(targetMs);
+    if (!targetWib) return;
+    const formatted = `${targetWib.year}-${String(targetWib.month).padStart(
+      2,
+      "0",
+    )}-${String(targetWib.day).padStart(2, "0")}`;
     onChangeDateStr(formatted);
-    setViewYear(y);
-    setViewMonth(target.getMonth());
+    setViewYear(targetWib.year);
+    setViewMonth(targetWib.month - 1);
     setIsOpen(false);
   };
 
-  const monthLabel = new Date(viewYear, viewMonth, 1).toLocaleDateString(
-    "id-ID",
-    {
-      month: "long",
-      year: "numeric",
-    },
-  );
+  const monthLabel = new Date(
+    Date.UTC(viewYear, viewMonth, 15),
+  ).toLocaleDateString("id-ID", {
+    timeZone: WIB_TZ,
+    month: "long",
+    year: "numeric",
+  });
 
-  const firstDayOfMonth = new Date(viewYear, viewMonth, 1).getDay();
+  const firstDayOfMonth = new Date(
+    Date.UTC(viewYear, viewMonth, 1),
+  ).getUTCDay();
   const startOffset = firstDayOfMonth === 0 ? 6 : firstDayOfMonth - 1;
-  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const daysInMonth = new Date(
+    Date.UTC(viewYear, viewMonth + 1, 0),
+  ).getUTCDate();
 
   const calendarCells = [];
   for (let i = 0; i < startOffset; i += 1) {
@@ -592,7 +700,8 @@ export default function AdminDashboard({
   const [seenMidtransIds, setSeenMidtransIds] = useState(() => {
     try {
       const saved = localStorage.getItem("gym_admin_seen_midtrans");
-      return saved ? JSON.parse(saved) : [];
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -655,7 +764,8 @@ export default function AdminDashboard({
     gym_name: "GYM.",
     gym_address: "",
     whatsapp_number: "",
-    operational_hours: "Senin–Sabtu, 08.00 – 23.00 WIB",
+    operational_hours:
+      "Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)",
     latitude: "",
     longitude: "",
     radius_meters: 80,
@@ -674,6 +784,7 @@ export default function AdminDashboard({
     getDeterministicDailyCode(getTodayDateString(), 0),
   );
   const [isSyncingCode, setIsSyncingCode] = useState(false);
+  const [isCheckingInManual, setIsCheckingInManual] = useState(false);
   const [manualMemberId, setManualMemberId] = useState("");
   const [manualMemberQuery, setManualMemberQuery] = useState("");
   const [isManualDropdownOpen, setIsManualDropdownOpen] = useState(false);
@@ -740,16 +851,31 @@ export default function AdminDashboard({
   const [isGettingGps, setIsGettingGps] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
 
-  const showToast = (msg) => {
+  const dailySaltRef = useRef(dailySalt);
+  const fetchSeqRef = useRef(0);
+  const toastTimerRef = useRef(null);
+
+  useEffect(() => {
+    dailySaltRef.current = dailySalt;
+  }, [dailySalt]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = useCallback((msg) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(""), 3400);
-  };
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(""), 3400);
+  }, []);
 
   const ensureDailyCodeInDb = useCallback(
     async (codeToSync) => {
       try {
         const today = getTodayDateString();
-        const { data: existing } = await supabase
+        const { data: existing, error: existingErr } = await supabase
           .from("gym_qr_sessions")
           .select("*")
           .eq("valid_date", today)
@@ -758,12 +884,17 @@ export default function AdminDashboard({
           .limit(1)
           .maybeSingle();
 
+        if (existingErr) {
+          console.error("Gagal membaca kode harian:", existingErr.message);
+          return;
+        }
+
         if (existing?.qr_token) {
           setActiveDailyCode(existing.qr_token);
           return;
         }
 
-        const { data: inserted } = await supabase
+        const { data: inserted, error: insertErr } = await supabase
           .from("gym_qr_sessions")
           .insert([
             {
@@ -776,6 +907,11 @@ export default function AdminDashboard({
           ])
           .select()
           .maybeSingle();
+
+        if (insertErr) {
+          console.error("Gagal membuat kode harian:", insertErr.message);
+          return;
+        }
 
         if (inserted?.qr_token) {
           setActiveDailyCode(inserted.qr_token);
@@ -793,7 +929,7 @@ export default function AdminDashboard({
         data: { session },
       } = await supabase.auth.getSession();
       const expiresAtMs = (session?.expires_at || 0) * 1000;
-      if (!session || expiresAtMs - Date.now() < 120_000) {
+      if (session && expiresAtMs - Date.now() < 120_000) {
         await supabase.auth.refreshSession();
       }
     } catch {
@@ -801,37 +937,63 @@ export default function AdminDashboard({
     }
   }, []);
 
+  const fetchAllRows = async (buildQuery, pageSize = 1000) => {
+    const allRows = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await buildQuery().range(
+        from,
+        from + pageSize - 1,
+      );
+      if (error) return { data: null, error };
+      if (!data || data.length === 0) break;
+      allRows.push(...data);
+      if (data.length < pageSize) break;
+      from += pageSize;
+    }
+    return { data: allRows, error: null };
+  };
+
   const fetchAllAdminData = useCallback(
     async (silent = false) => {
       if (!isAdmin) return;
+      const seq = ++fetchSeqRef.current;
       if (!silent) setIsLoading(true);
       setDbError("");
 
       try {
         await ensureFreshSession();
+        if (seq !== fetchSeqRef.current) return;
         const today = getTodayDateString();
 
         const runQueries = async () =>
           Promise.all([
-            supabase
-              .from("profiles")
-              .select("*")
-              .neq("role", "admin")
-              .order("created_at", { ascending: false }),
-            supabase
-              .from("gym_attendance_logs")
-              .select("*")
-              .eq("check_in_date", today)
-              .order("created_at", { ascending: false }),
-            supabase
-              .from("gym_attendance_logs")
-              .select("*")
-              .order("created_at", { ascending: false })
-              .limit(1000),
-            supabase
-              .from("gym_payments")
-              .select("*")
-              .order("created_at", { ascending: false }),
+            fetchAllRows(() =>
+              supabase
+                .from("profiles")
+                .select("*")
+                .neq("role", "admin")
+                .order("created_at", { ascending: false }),
+            ),
+            fetchAllRows(() =>
+              supabase
+                .from("gym_attendance_logs")
+                .select("*")
+                .eq("check_in_date", today)
+                .order("created_at", { ascending: false }),
+            ),
+            fetchAllRows(() =>
+              supabase
+                .from("gym_attendance_logs")
+                .select("*")
+                .order("created_at", { ascending: false }),
+            ),
+            fetchAllRows(() =>
+              supabase
+                .from("gym_payments")
+                .select("*")
+                .order("created_at", { ascending: false }),
+            ),
             supabase
               .from("gym_announcements")
               .select("*")
@@ -848,17 +1010,21 @@ export default function AdminDashboard({
           settingsRes,
         ] = await runQueries();
 
-        const rawErr =
-          membersRes.error ||
-          todayLogsRes.error ||
-          settingsRes.error ||
-          paymentsRes.error;
+        const rawErrors = [
+          membersRes.error,
+          todayLogsRes.error,
+          allLogsRes.error,
+          paymentsRes.error,
+          annRes.error,
+          settingsRes.error,
+        ].filter(Boolean);
 
         if (
-          rawErr &&
-          String(rawErr.message || "")
-            .toLowerCase()
-            .includes("jwt")
+          rawErrors.some((err) =>
+            String(err.message || "")
+              .toLowerCase()
+              .includes("jwt"),
+          )
         ) {
           await supabase.auth.refreshSession();
           [
@@ -871,71 +1037,95 @@ export default function AdminDashboard({
           ] = await runQueries();
         }
 
-        const finalError =
-          membersRes.error || todayLogsRes.error || settingsRes.error;
+        if (seq !== fetchSeqRef.current) return;
 
-        if (finalError) {
-          setDbError(`Kendala memuat data: ${finalError.message}`);
-        } else {
-          setMembers(membersRes.data || []);
-          setTodayLogs(todayLogsRes.data || []);
-          setAllLogs(allLogsRes.data || []);
-          setPayments(paymentsRes.data || []);
-          setAnnouncements(annRes.data || []);
+        const finalErrors = [
+          membersRes.error,
+          todayLogsRes.error,
+          allLogsRes.error,
+          paymentsRes.error,
+          annRes.error,
+          settingsRes.error,
+        ].filter(Boolean);
 
-          const fallbackAddress =
-            localStorage.getItem("gym_saved_address") || "";
-          if (settingsRes.data) {
-            setGymSettings({
-              gym_name: settingsRes.data.gym_name || "GYM.",
-              gym_address:
-                settingsRes.data.gym_address !== undefined &&
-                settingsRes.data.gym_address !== null
-                  ? settingsRes.data.gym_address
-                  : fallbackAddress,
-              whatsapp_number: settingsRes.data.whatsapp_number || "",
-              operational_hours:
-                settingsRes.data.operational_hours ||
-                "Senin–Sabtu, 08.00 – 23.00 WIB",
-              latitude: settingsRes.data.latitude ?? "",
-              longitude: settingsRes.data.longitude ?? "",
-              radius_meters: settingsRes.data.radius_meters ?? 80,
-              auto_checkout_minutes:
-                settingsRes.data.auto_checkout_minutes ?? 120,
-              gps_validation_enabled:
-                settingsRes.data.gps_validation_enabled !== undefined &&
-                settingsRes.data.gps_validation_enabled !== null
-                  ? Boolean(settingsRes.data.gps_validation_enabled)
-                  : true,
-            });
-          }
-
-          const defaultCode = getDeterministicDailyCode(today, dailySalt);
-          await ensureDailyCodeInDb(defaultCode);
+        if (finalErrors.length > 0) {
+          setDbError(`Kendala memuat data: ${finalErrors[0].message}`);
         }
+
+        if (!membersRes.error) setMembers(membersRes.data || []);
+        if (!todayLogsRes.error) setTodayLogs(todayLogsRes.data || []);
+        if (!allLogsRes.error) setAllLogs(allLogsRes.data || []);
+        if (!paymentsRes.error) setPayments(paymentsRes.data || []);
+        if (!annRes.error) setAnnouncements(annRes.data || []);
+
+        const fallbackAddress = localStorage.getItem("gym_saved_address") || "";
+        if (!settingsRes.error && settingsRes.data) {
+          setGymSettings({
+            gym_name: settingsRes.data.gym_name || "GYM.",
+            gym_address:
+              settingsRes.data.gym_address !== undefined &&
+              settingsRes.data.gym_address !== null
+                ? settingsRes.data.gym_address
+                : fallbackAddress,
+            whatsapp_number: settingsRes.data.whatsapp_number || "",
+            operational_hours:
+              settingsRes.data.operational_hours ||
+              "Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)",
+            latitude: settingsRes.data.latitude ?? "",
+            longitude: settingsRes.data.longitude ?? "",
+            radius_meters: settingsRes.data.radius_meters ?? 80,
+            auto_checkout_minutes:
+              settingsRes.data.auto_checkout_minutes ?? 120,
+            gps_validation_enabled:
+              settingsRes.data.gps_validation_enabled !== undefined &&
+              settingsRes.data.gps_validation_enabled !== null
+                ? Boolean(settingsRes.data.gps_validation_enabled)
+                : true,
+          });
+        }
+
+        const savedTodaySalt = localStorage.getItem(`gym_daily_salt_${today}`);
+        const effectiveSalt = savedTodaySalt ? Number(savedTodaySalt) || 0 : 0;
+        if (effectiveSalt !== dailySaltRef.current) {
+          dailySaltRef.current = effectiveSalt;
+          setDailySalt(effectiveSalt);
+        }
+        const defaultCode = getDeterministicDailyCode(today, effectiveSalt);
+        await ensureDailyCodeInDb(defaultCode);
       } catch (err) {
         console.error("Gagal memuat dashboard admin:", err);
-        if (!silent) {
+        if (!silent && seq === fetchSeqRef.current) {
           setDbError("Terjadi kendala saat menghubungkan ke server.");
         }
       } finally {
-        if (!silent) setIsLoading(false);
+        if (!silent && seq === fetchSeqRef.current) setIsLoading(false);
       }
     },
-    [isAdmin, dailySalt, ensureDailyCodeInDb, ensureFreshSession],
+    [isAdmin, ensureDailyCodeInDb, ensureFreshSession],
   );
 
   useEffect(() => {
     fetchAllAdminData(false);
+
+    let realtimeTimer = null;
+    const scheduleSilentRefresh = () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
+      realtimeTimer = setTimeout(() => {
+        fetchAllAdminData(true);
+      }, 600);
+    };
 
     const attendanceChannel = supabase
       .channel("admin-gym-attendance-sync")
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "gym_attendance_logs" },
-        () => {
-          fetchAllAdminData(true);
-        },
+        scheduleSilentRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "gym_payments" },
+        scheduleSilentRefresh,
       )
       .subscribe();
 
@@ -944,6 +1134,7 @@ export default function AdminDashboard({
     }, 20000);
 
     return () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer);
       clearInterval(interval);
       supabase.removeChannel(attendanceChannel);
     };
@@ -958,14 +1149,21 @@ export default function AdminDashboard({
   const autoTimeoutMs =
     (Number(gymSettings.auto_checkout_minutes) || 120) * 60 * 1000;
 
-  const currentlyInsideLogs = todayLogs.filter((log) => {
-    if (log.status === "checked_out" || log.checked_out_at) return false;
-    const checkInTs = new Date(log.checked_in_at || log.created_at).getTime();
-    if (!Number.isNaN(checkInTs) && nowMs - checkInTs > autoTimeoutMs) {
-      return false;
-    }
-    return true;
-  });
+  const isLogStillInside = useCallback(
+    (log) => {
+      if (!log || log.status === "checked_out" || log.checked_out_at) {
+        return false;
+      }
+      const checkInTs = new Date(log.checked_in_at || log.created_at).getTime();
+      if (!Number.isNaN(checkInTs) && Date.now() - checkInTs > autoTimeoutMs) {
+        return false;
+      }
+      return true;
+    },
+    [autoTimeoutMs],
+  );
+
+  const currentlyInsideLogs = todayLogs.filter(isLogStillInside);
 
   const insideCount = currentlyInsideLogs.length;
   const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
@@ -974,14 +1172,14 @@ export default function AdminDashboard({
   ).length;
 
   const vipMembersCount = members.filter(
-    (m) => Boolean(m.is_vip) && !m.is_suspended,
+    (m) => isMemberVipActive(m) && !m.is_suspended,
   ).length;
 
   const monthlyRevenue = payments
     .filter(
       (p) =>
         PAID_STATUSES.includes(String(p.status || "").toLowerCase()) &&
-        String(p.created_at || "").startsWith(currentMonthPrefix),
+        getLocalDateString(p.created_at).startsWith(currentMonthPrefix),
     )
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
@@ -989,19 +1187,17 @@ export default function AdminDashboard({
     String(l.check_in_date || "").startsWith(currentMonthPrefix),
   ).length;
 
+  // Notifikasi, badge sidebar, dan tugas admin hanya menghitung CASH pending
   const pendingPayments = payments.filter(
-    (p) => String(p.status || "").toLowerCase() === "pending",
+    (p) =>
+      String(p.status || "").toLowerCase() === "pending" && isCashPayment(p),
   );
 
   const unreadMidtransToday = payments.filter((p) => {
     const statusLower = String(p.status || "").toLowerCase();
     const isPaid = PAID_STATUSES.includes(statusLower);
-    const isCash =
-      String(p.payment_type || "").toLowerCase() === "cash" ||
-      String(p.payment_method || "")
-        .toLowerCase()
-        .includes("cash");
-    const isToday = String(p.created_at || "").startsWith(todayStr);
+    const isCash = isCashPayment(p);
+    const isToday = getLocalDateString(p.created_at) === todayStr;
     const txKey = String(p.id || p.order_id);
     return isPaid && !isCash && isToday && !seenMidtransIds.includes(txKey);
   });
@@ -1025,17 +1221,19 @@ export default function AdminDashboard({
   };
 
   // Kalkulasi Grafik Kunjungan
-  const nowDateObj = new Date();
-  const currentDow = nowDateObj.getDay();
+  const wibNow = getWibDateParts(new Date());
+  const currentDow = wibNow
+    ? new Date(Date.UTC(wibNow.year, wibNow.month - 1, wibNow.day)).getUTCDay()
+    : new Date().getDay();
   const diffToMonday = currentDow === 0 ? 6 : currentDow - 1;
-  const mondayDateObj = new Date(
-    nowDateObj.getFullYear(),
-    nowDateObj.getMonth(),
-    nowDateObj.getDate() - diffToMonday,
-  );
-  const startOfWeekStr = `${mondayDateObj.getFullYear()}-${String(
-    mondayDateObj.getMonth() + 1,
-  ).padStart(2, "0")}-${String(mondayDateObj.getDate()).padStart(2, "0")}`;
+  const mondayUtc = wibNow
+    ? new Date(
+        Date.UTC(wibNow.year, wibNow.month - 1, wibNow.day - diffToMonday),
+      )
+    : new Date();
+  const startOfWeekStr = `${mondayUtc.getUTCFullYear()}-${String(
+    mondayUtc.getUTCMonth() + 1,
+  ).padStart(2, "0")}-${String(mondayUtc.getUTCDate()).padStart(2, "0")}`;
 
   const filteredChartLogs = allLogs.filter((l) => {
     if (!l.check_in_date) return false;
@@ -1050,9 +1248,9 @@ export default function AdminDashboard({
     const targetDow = idx === 6 ? 0 : idx + 1;
     const count = filteredChartLogs.filter((l) => {
       const cleanDate = String(l.check_in_date || "").slice(0, 10);
-      if (!cleanDate) return false;
-      const d = new Date(`${cleanDate}T00:00:00`);
-      return !Number.isNaN(d.getTime()) && d.getDay() === targetDow;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return false;
+      const [y, m, d] = cleanDate.split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === targetDow;
     }).length;
     const isToday = currentDow === targetDow;
     return { label, count, isToday };
@@ -1066,10 +1264,10 @@ export default function AdminDashboard({
         String(p.status || "").toLowerCase(),
       );
       if (!isPaid) return false;
-      const created = String(p.created_at || "");
-      if (reportPeriod === "today") return created.startsWith(todayStr);
+      const createdLocal = getLocalDateString(p.created_at);
+      if (reportPeriod === "today") return createdLocal === todayStr;
       if (reportPeriod === "month")
-        return created.startsWith(currentMonthPrefix);
+        return createdLocal.startsWith(currentMonthPrefix);
       return true;
     });
   }, [payments, reportPeriod, todayStr, currentMonthPrefix]);
@@ -1150,18 +1348,29 @@ export default function AdminDashboard({
     : reportLogs.slice(0, 5);
 
   // ==================== EXPORT EXCEL (.XLS) & PRINT ====================
+  const escapeExcelHtml = (raw) => {
+    const str = String(raw ?? "");
+    const safe = /^[=+\-@\t\r]/.test(str) && str !== "-" ? `'${str}` : str;
+    return safe
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  };
+
   const handleExportExcel = () => {
     const reportHtml = `
       <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
       <head><meta charset="UTF-8" /></head>
       <body>
-        <h2>LAPORAN OPERASIONAL ${gymSettings.gym_name} — ${reportPeriodLabel}</h2>
+        <h2>LAPORAN OPERASIONAL ${escapeExcelHtml(gymSettings.gym_name)} — ${escapeExcelHtml(reportPeriodLabel)}</h2>
         <table border="1">
           <tr><th>Total Pendapatan</th><th>Transaksi Lunas</th><th>Total Kunjungan Bulan Ini</th><th>Member VIP Aktif</th></tr>
           <tr><td>Rp ${reportRevenueTotal.toLocaleString("id-ID")}</td><td>${reportPayments.length} transaksi</td><td>${monthlyLogsCount} kunjungan</td><td>${vipMembersCount} dari ${members.length} akun</td></tr>
         </table>
         <br/>
-        <h3>RINCIAN TRANSAKSI KEUANGAN (${reportPeriodLabel})</h3>
+        <h3>RINCIAN TRANSAKSI KEUANGAN (${escapeExcelHtml(reportPeriodLabel)})</h3>
         <table border="1">
           <tr><th>No. Invoice</th><th>Tanggal</th><th>Nama Member</th><th>Paket</th><th>Metode</th><th>Nominal</th></tr>
           ${
@@ -1170,13 +1379,13 @@ export default function AdminDashboard({
               : reportPayments
                   .map(
                     (p) =>
-                      `<tr><td>${p.order_id || "-"}</td><td>${formatDateTimeIndo(p.created_at)}</td><td>${p.member_name || "-"}</td><td>${p.plan_name || "-"}</td><td>${formatPaymentMethodLabel(p)}</td><td>Rp ${(Number(p.amount) || 0).toLocaleString("id-ID")}</td></tr>`,
+                      `<tr><td>${escapeExcelHtml(p.order_id || "-")}</td><td>${escapeExcelHtml(formatDateTimeIndo(p.created_at))}</td><td>${escapeExcelHtml(p.member_name || "-")}</td><td>${escapeExcelHtml(p.plan_name || "-")}</td><td>${escapeExcelHtml(formatPaymentMethodLabel(p))}</td><td>Rp ${(Number(p.amount) || 0).toLocaleString("id-ID")}</td></tr>`,
                   )
                   .join("")
           }
         </table>
         <br/>
-        <h3>DAFTAR KEHADIRAN (${reportPeriodLabel})</h3>
+        <h3>DAFTAR KEHADIRAN (${escapeExcelHtml(reportPeriodLabel)})</h3>
         <table border="1">
           <tr><th>Tanggal</th><th>Nama Member</th><th>Email</th><th>Status VIP</th><th>Jam Masuk</th><th>Metode</th></tr>
           ${
@@ -1185,16 +1394,18 @@ export default function AdminDashboard({
               : reportLogs
                   .map(
                     (l) => `<tr>
-                      <td>${formatHariTanggalBulan(l.check_in_date)}</td>
-                      <td>${l.member_name}</td>
-                      <td>${l.member_email || "-"}</td>
+                      <td>${escapeExcelHtml(formatHariTanggalBulan(l.check_in_date))}</td>
+                      <td>${escapeExcelHtml(l.member_name)}</td>
+                      <td>${escapeExcelHtml(l.member_email || "-")}</td>
                       <td>${l.is_vip ? "VIP" : "Gratis"}</td>
-                      <td>${formatCheckInTimeOnly(l)}</td>
-                      <td>${formatAttendanceMethodLabel(l.method, l)}${
-                        isSundayWeeklyAttendance(l) && l.qr_token_used
-                          ? ` (${l.qr_token_used})`
-                          : ""
-                      }</td>
+                      <td>${escapeExcelHtml(formatCheckInTimeOnly(l))}</td>
+                      <td>${escapeExcelHtml(
+                        `${formatAttendanceMethodLabel(l.method, l)}${
+                          isSundayWeeklyAttendance(l) && l.qr_token_used
+                            ? ` (${l.qr_token_used})`
+                            : ""
+                        }`,
+                      )}</td>
                     </tr>`,
                   )
                   .join("")
@@ -1226,24 +1437,56 @@ export default function AdminDashboard({
   };
 
   const handlePrintReportPdf = () => {
+    const wasExpanded = isReportTableExpanded;
     setPrintMode("report");
+    if (!wasExpanded) setIsReportTableExpanded(true);
+    const restoreAfterPrint = () => {
+      if (!wasExpanded) setIsReportTableExpanded(false);
+      window.removeEventListener("afterprint", restoreAfterPrint);
+    };
+    window.addEventListener("afterprint", restoreAfterPrint);
     setTimeout(() => {
       window.print();
-    }, 150);
+    }, 180);
   };
 
   // ==================== HANDLER KODE HARIAN & ABSENSI ====================
   const handleRegenerateDailyCode = async () => {
     setIsSyncingCode(true);
     try {
+      await ensureFreshSession();
       const today = getTodayDateString();
-      const nextSalt = dailySalt + 1 + Math.floor(Math.random() * 50);
-      const nextCode = getDeterministicDailyCode(today, nextSalt);
+      let nextSalt = dailySaltRef.current + 1 + Math.floor(Math.random() * 50);
+      let nextCode = getDeterministicDailyCode(today, nextSalt);
+      let attempt = 1;
+      while (nextCode === activeDailyCode && attempt < 10) {
+        nextSalt += 1 + attempt;
+        nextCode = getDeterministicDailyCode(today, nextSalt);
+        attempt += 1;
+      }
 
-      await supabase
+      const { data: activeRows, error: fetchActiveErr } = await supabase
         .from("gym_qr_sessions")
-        .update({ is_active: false })
+        .select("id")
         .eq("is_active", true);
+
+      if (fetchActiveErr) {
+        showToast(`Gagal membaca kode aktif: ${fetchActiveErr.message}`);
+        return;
+      }
+
+      const prevActiveIds = (activeRows || []).map((r) => r.id);
+      if (prevActiveIds.length > 0) {
+        const { error: deactivateErr } = await supabase
+          .from("gym_qr_sessions")
+          .update({ is_active: false })
+          .in("id", prevActiveIds);
+
+        if (deactivateErr) {
+          showToast(`Gagal menonaktifkan kode lama: ${deactivateErr.message}`);
+          return;
+        }
+      }
 
       const { data, error } = await supabase
         .from("gym_qr_sessions")
@@ -1260,11 +1503,18 @@ export default function AdminDashboard({
         .single();
 
       if (!error && data) {
+        dailySaltRef.current = nextSalt;
         setDailySalt(nextSalt);
         localStorage.setItem(`gym_daily_salt_${today}`, String(nextSalt));
         setActiveDailyCode(data.qr_token);
         showToast(`Kode harian diperbarui menjadi ${data.qr_token}`);
       } else if (error) {
+        if (prevActiveIds.length > 0) {
+          await supabase
+            .from("gym_qr_sessions")
+            .update({ is_active: true })
+            .in("id", prevActiveIds);
+        }
         showToast(`Gagal memperbarui kode: ${error.message}`);
       }
     } finally {
@@ -1302,7 +1552,7 @@ export default function AdminDashboard({
 
   const handleManualCheckIn = async (e) => {
     e.preventDefault();
-    if (!manualMemberId) return;
+    if (!manualMemberId || isCheckingInManual) return;
     const targetMember = members.find((m) => m.id === manualMemberId);
     if (!targetMember) return;
 
@@ -1323,105 +1573,164 @@ export default function AdminDashboard({
       return;
     }
 
-    const timeString = new Date().toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    setIsCheckingInManual(true);
+    try {
+      await ensureFreshSession();
+      const timeString = new Date().toLocaleTimeString("id-ID", {
+        timeZone: WIB_TZ,
+        hour: "2-digit",
+        minute: "2-digit",
+      });
 
-    const { data, error } = await supabase
-      .from("gym_attendance_logs")
-      .insert([
-        {
-          user_id: targetMember.id,
-          member_name:
-            targetMember.full_name || targetMember.email || "Member Gym",
-          member_email: targetMember.email || "",
-          is_vip: Boolean(targetMember.is_vip),
-          check_in_date: getTodayDateString(),
-          check_in_time: timeString,
-          checked_in_at: new Date().toISOString(),
-          status: "inside",
-          method: isSundayToday ? "sunday_weekly_code" : "manual_admin",
-          qr_token_used: isSundayToday ? "MINGGU-ADMIN" : activeDailyCode,
-        },
-      ])
-      .select()
-      .single();
+      const { data, error } = await supabase
+        .from("gym_attendance_logs")
+        .insert([
+          {
+            user_id: targetMember.id,
+            member_name:
+              targetMember.full_name || targetMember.email || "Member Gym",
+            member_email: targetMember.email || "",
+            is_vip: isMemberVipActive(targetMember),
+            check_in_date: getTodayDateString(),
+            check_in_time: timeString,
+            checked_in_at: new Date().toISOString(),
+            status: "inside",
+            method: "manual_admin",
+            qr_token_used: isSundayToday ? "MINGGU-ADMIN" : activeDailyCode,
+          },
+        ])
+        .select()
+        .single();
 
-    if (error) {
-      showToast(`Gagal check-in: ${error.message}`);
-    } else if (data) {
-      setTodayLogs((prev) => [data, ...prev]);
-      setAllLogs((prev) => [data, ...prev]);
-      setManualMemberId("");
-      setManualMemberQuery("");
-      showToast(`Check-in berhasil untuk ${data.member_name}`);
+      if (error) {
+        showToast(`Gagal check-in: ${error.message}`);
+      } else if (data) {
+        setTodayLogs((prev) =>
+          prev.some((x) => x.id === data.id) ? prev : [data, ...prev],
+        );
+        setAllLogs((prev) =>
+          prev.some((x) => x.id === data.id) ? prev : [data, ...prev],
+        );
+        setManualMemberId("");
+        setManualMemberQuery("");
+        showToast(`Check-in berhasil untuk ${data.member_name}`);
+      }
+    } finally {
+      setIsCheckingInManual(false);
     }
   };
 
   const handleForceCheckOut = async (logId) => {
+    await ensureFreshSession();
     const nowIso = new Date().toISOString();
-    const { error } = await supabase
+    const { data: updatedLog, error } = await supabase
       .from("gym_attendance_logs")
       .update({
         status: "checked_out",
         checked_out_at: nowIso,
         exit_reason: "admin_checkout",
       })
-      .eq("id", logId);
+      .eq("id", logId)
+      .eq("status", "inside")
+      .select("id")
+      .maybeSingle();
 
-    if (!error) {
-      setTodayLogs((prev) =>
-        prev.map((item) =>
-          item.id === logId
-            ? {
-                ...item,
-                status: "checked_out",
-                checked_out_at: nowIso,
-                exit_reason: "admin_checkout",
-              }
-            : item,
-        ),
-      );
-      showToast("Member ditandai sudah keluar gym.");
+    if (error) {
+      showToast(`Gagal menandai keluar: ${error.message}`);
+      return;
     }
+    if (!updatedLog) {
+      showToast("Member sudah check-out atau akses ditolak.");
+      return;
+    }
+
+    const applyCheckout = (item) =>
+      item.id === logId
+        ? {
+            ...item,
+            status: "checked_out",
+            checked_out_at: nowIso,
+            exit_reason: "admin_checkout",
+          }
+        : item;
+
+    setTodayLogs((prev) => prev.map(applyCheckout));
+    setAllLogs((prev) => prev.map(applyCheckout));
+    showToast("Member ditandai sudah keluar gym.");
   };
+
+  const syncMemberHomeVipFlag = useCallback(async (targetUserId, nextVip) => {
+    if (!targetUserId) return;
+    try {
+      const { data: existingHome, error: fetchErr } = await supabase
+        .from("user_home_states")
+        .select("user_id")
+        .eq("user_id", targetUserId)
+        .maybeSingle();
+
+      if (fetchErr) {
+        console.error(
+          "Gagal membaca user_home_states member:",
+          fetchErr.message,
+        );
+        return;
+      }
+
+      if (existingHome) {
+        const { error: updateErr } = await supabase
+          .from("user_home_states")
+          .update({ is_vip: nextVip })
+          .eq("user_id", targetUserId);
+        if (updateErr) {
+          console.error(
+            "Gagal memperbarui flag VIP user_home_states:",
+            updateErr.message,
+          );
+        }
+      }
+    } catch (err) {
+      console.error("Sinkronisasi flag VIP user_home_states:", err);
+    }
+  }, []);
 
   // ==================== HANDLER KONFIRMASI TOGGLE VIP MEMBER ====================
   const handleConfirmToggleVip = async () => {
     if (!vipConfirmModal || isUpdatingVip) return;
-    const { member, nextVip, hasRemaining } = vipConfirmModal;
+    const { member, nextVip } = vipConfirmModal;
+    const isStillRemaining =
+      Boolean(member.vip_until) &&
+      new Date(member.vip_until).getTime() > Date.now();
     setIsUpdatingVip(true);
 
     try {
-      const nextExpiry = nextVip
-        ? hasRemaining
-          ? member.vip_until
-          : getMidnightExpiryIso(30)
-        : hasRemaining
-          ? member.vip_until
-          : null;
+      await ensureFreshSession();
+      if (nextVip && !isStillRemaining) {
+        showToast(
+          "Masa aktif VIP member ini sudah habis. Perbarui lewat transaksi baru.",
+        );
+        return;
+      }
+      const nextExpiry = isStillRemaining ? member.vip_until : null;
 
-      const { error } = await supabase
+      const { data: updatedRow, error } = await supabase
         .from("profiles")
         .update({
           is_vip: nextVip,
           vip_until: nextExpiry,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", member.id);
+        .eq("id", member.id)
+        .select("id")
+        .maybeSingle();
 
       if (error) {
         showToast(`Gagal mengubah status VIP: ${error.message}`);
-      } else {
-        await supabase.from("user_home_states").upsert(
-          {
-            user_id: member.id,
-            is_vip: nextVip,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id" },
+      } else if (!updatedRow) {
+        showToast(
+          "Perubahan status VIP tidak tersimpan. Pastikan hak akses admin aktif.",
         );
+      } else {
+        await syncMemberHomeVipFlag(member.id, nextVip);
 
         setMembers((prev) =>
           prev.map((m) =>
@@ -1449,12 +1758,13 @@ export default function AdminDashboard({
     setIsUpdatingSuspend(true);
 
     try {
+      await ensureFreshSession();
       const cleanedReason = nextSuspended
         ? suspendReasonInput.trim() || "Pelanggaran tata tertib gym"
         : null;
       const suspendedAt = nextSuspended ? new Date().toISOString() : null;
 
-      const { error } = await supabase
+      const { data: updatedRow, error } = await supabase
         .from("profiles")
         .update({
           is_suspended: nextSuspended,
@@ -1462,10 +1772,14 @@ export default function AdminDashboard({
           suspended_at: suspendedAt,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", member.id);
+        .eq("id", member.id)
+        .select("id")
+        .maybeSingle();
 
       if (error) {
         showToast(`Gagal memperbarui status akun: ${error.message}`);
+      } else if (!updatedRow) {
+        showToast("Perubahan status akun ditolak atau data tidak ditemukan.");
       } else {
         setMembers((prev) =>
           prev.map((m) =>
@@ -1499,6 +1813,7 @@ export default function AdminDashboard({
     setIsDeletingMember(true);
 
     try {
+      await ensureFreshSession();
       const { error } = await supabase.rpc("admin_delete_empty_member", {
         target_user_id: target.id,
       });
@@ -1563,9 +1878,13 @@ export default function AdminDashboard({
       setResetPasswordError("Password baru wajib diisi.");
       return;
     }
-    // Sesuaikan angka 6 jika di Login.jsx minimal lebih tinggi (mis. 8 karakter)
-    if (newPasswordInput.length < 6) {
-      setResetPasswordError("Password baru minimal 6 karakter.");
+    const passwordBytes = new TextEncoder().encode(newPasswordInput).length;
+    if (newPasswordInput.length < 8) {
+      setResetPasswordError("Password baru minimal 8 karakter.");
+      return;
+    }
+    if (passwordBytes > 72) {
+      setResetPasswordError("Password baru maksimal 72 byte.");
       return;
     }
     if (!/^[A-Z]/.test(newPasswordInput)) {
@@ -1627,77 +1946,72 @@ export default function AdminDashboard({
     }
   };
 
-  // ==================== HANDLER VERIFIKASI & TOLAK PEMBAYARAN ====================
+  // ==================== HANDLER VERIFIKASI & TOLAK PEMBAYARAN (KHUSUS CASH) ====================
   const handleConfirmPaymentAction = async () => {
     if (!paymentConfirmModal || isProcessingPaymentAction) return;
     const { payment, action } = paymentConfirmModal;
+
+    if (!isCashPayment(payment)) {
+      showToast(
+        "Transaksi Midtrans diproses otomatis oleh sistem, bukan verifikasi manual admin.",
+      );
+      setPaymentConfirmModal(null);
+      return;
+    }
+
     setIsProcessingPaymentAction(true);
 
     try {
-      if (action === "verify") {
-        const durationDays =
-          Number(payment.duration_days) ||
-          ((payment.plan_name || "").toLowerCase().includes("harian") ? 1 : 30);
-        const nextExpiry = getMidnightExpiryIso(durationDays);
+      await ensureFreshSession();
 
-        const { error: payErr } = await supabase
+      if (action === "verify") {
+        // Biarkan trigger DB handle_verified_gym_payment() yang menghitung akumulasi vip_until & durasi final
+        const { data: updatedPay, error: payErr } = await supabase
           .from("gym_payments")
-          .update({ status: "verified", vip_until: nextExpiry })
-          .eq("id", payment.id);
+          .update({ status: "verified" })
+          .eq("id", payment.id)
+          .eq("status", "pending")
+          .select("*")
+          .maybeSingle();
 
         if (payErr) {
           showToast(`Gagal memverifikasi pembayaran: ${payErr.message}`);
+        } else if (!updatedPay) {
+          showToast("Transaksi ini sudah diproses sebelumnya.");
+          await fetchAllAdminData(true);
         } else {
           if (payment.user_id) {
-            await supabase
-              .from("profiles")
-              .update({
-                is_vip: true,
-                vip_until: nextExpiry,
-                updated_at: new Date().toISOString(),
-              })
-              .eq("id", payment.user_id);
-
-            await supabase.from("user_home_states").upsert(
-              {
-                user_id: payment.user_id,
-                is_vip: true,
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: "user_id" },
-            );
+            await syncMemberHomeVipFlag(payment.user_id, true);
           }
 
-          setPayments((prev) =>
-            prev.map((p) =>
-              p.id === payment.id
-                ? { ...p, status: "verified", vip_until: nextExpiry }
-                : p,
-            ),
+          await fetchAllAdminData(true);
+          const isDailyOrder = isDailyPlanName(updatedPay.plan_name);
+          showToast(
+            updatedPay.vip_until
+              ? `Pembayaran tunai dikonfirmasi! ${
+                  isDailyOrder ? "Member Harian" : "VIP"
+                } aktif s/d ${formatVipUntilIndo(updatedPay.vip_until, true, {
+                  isDaily: isDailyOrder,
+                })}.`
+              : "Pembayaran tunai dikonfirmasi & akses member aktif!",
           );
-          setMembers((prev) =>
-            prev.map((m) =>
-              m.id === payment.user_id
-                ? { ...m, is_vip: true, vip_until: nextExpiry }
-                : m,
-            ),
-          );
-          showToast("Pembayaran tunai dikonfirmasi & VIP member aktif!");
         }
       } else {
-        const { error: rejectErr } = await supabase
+        const { data: rejectedPay, error: rejectErr } = await supabase
           .from("gym_payments")
           .update({ status: "rejected" })
-          .eq("id", payment.id);
+          .eq("id", payment.id)
+          .eq("status", "pending")
+          .select("id")
+          .maybeSingle();
 
         if (rejectErr) {
           showToast(`Gagal membatalkan pesanan: ${rejectErr.message}`);
+        } else if (!rejectedPay) {
+          showToast("Transaksi ini sudah diproses sebelumnya.");
+          await fetchAllAdminData(true);
         } else {
-          setPayments((prev) =>
-            prev.map((p) =>
-              p.id === payment.id ? { ...p, status: "rejected" } : p,
-            ),
-          );
+          await fetchAllAdminData(true);
           showToast("Pesanan pembayaran tunai ditolak / dibatalkan.");
         }
       }
@@ -1713,8 +2027,13 @@ export default function AdminDashboard({
     if (!annTitle.trim() || !annContent.trim() || isSavingAnn) return;
     setIsSavingAnn(true);
     try {
+      await ensureFreshSession();
+      if (annExpireDate && annExpireDate < getTodayDateString()) {
+        showToast("Tanggal berlaku pengumuman tidak boleh sebelum hari ini.");
+        return;
+      }
       const expiresAtIso = annExpireDate
-        ? new Date(`${annExpireDate}T23:59:59`).toISOString()
+        ? new Date(`${annExpireDate}T23:59:59+07:00`).toISOString()
         : null;
 
       const basePayload = {
@@ -1772,14 +2091,23 @@ export default function AdminDashboard({
   };
 
   const handleDeleteAnnouncement = async (id) => {
-    const { error } = await supabase
+    await ensureFreshSession();
+    const { data: deletedRow, error } = await supabase
       .from("gym_announcements")
       .delete()
-      .eq("id", id);
-    if (!error) {
-      setAnnouncements((prev) => prev.filter((item) => item.id !== id));
-      showToast("Pengumuman dihapus.");
+      .eq("id", id)
+      .select("id")
+      .maybeSingle();
+    if (error) {
+      showToast(`Gagal menghapus pengumuman: ${error.message}`);
+      return;
     }
+    if (!deletedRow) {
+      showToast("Pengumuman tidak terhapus. Periksa hak akses admin.");
+      return;
+    }
+    setAnnouncements((prev) => prev.filter((item) => item.id !== id));
+    showToast("Pengumuman dihapus.");
   };
 
   // ==================== HANDLER KOORDINAT & PENGATURAN ====================
@@ -1811,8 +2139,37 @@ export default function AdminDashboard({
 
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    const rawLat =
+      gymSettings.latitude === "" || gymSettings.latitude === null
+        ? null
+        : Number(gymSettings.latitude);
+    const rawLng =
+      gymSettings.longitude === "" || gymSettings.longitude === null
+        ? null
+        : Number(gymSettings.longitude);
+
+    if (
+      rawLat !== null &&
+      (!Number.isFinite(rawLat) || rawLat < -90 || rawLat > 90)
+    ) {
+      showToast("Latitude harus berupa angka antara -90 sampai 90.");
+      return;
+    }
+    if (
+      rawLng !== null &&
+      (!Number.isFinite(rawLng) || rawLng < -180 || rawLng > 180)
+    ) {
+      showToast("Longitude harus berupa angka antara -180 sampai 180.");
+      return;
+    }
+    if ((rawLat === null) !== (rawLng === null)) {
+      showToast("Isi kedua koordinat Latitude & Longitude sekaligus.");
+      return;
+    }
+
     setIsSavingSettings(true);
     try {
+      await ensureFreshSession();
       const cleanedAddress = (gymSettings.gym_address || "").trim();
       localStorage.setItem("gym_saved_address", cleanedAddress);
 
@@ -1820,15 +2177,12 @@ export default function AdminDashboard({
         id: 1,
         gym_name: (gymSettings.gym_name || "").trim() || "GYM.",
         gym_address: cleanedAddress,
-        latitude:
-          gymSettings.latitude === "" || gymSettings.latitude === null
-            ? null
-            : Number(gymSettings.latitude),
-        longitude:
-          gymSettings.longitude === "" || gymSettings.longitude === null
-            ? null
-            : Number(gymSettings.longitude),
-        radius_meters: Math.max(20, Number(gymSettings.radius_meters) || 80),
+        latitude: rawLat,
+        longitude: rawLng,
+        radius_meters: Math.min(
+          500,
+          Math.max(20, Number(gymSettings.radius_meters) || 80),
+        ),
         auto_checkout_minutes: Math.max(
           30,
           Number(gymSettings.auto_checkout_minutes) || 120,
@@ -1921,15 +2275,182 @@ export default function AdminDashboard({
     return set;
   }, [payments, allLogs, todayLogs]);
 
+  const memberTierMap = useMemo(() => {
+    const paidByUser = new Map();
+    payments.forEach((p) => {
+      if (
+        p.user_id &&
+        PAID_STATUSES.includes(
+          String(p.status || "")
+            .toLowerCase()
+            .trim(),
+        )
+      ) {
+        const list = paidByUser.get(p.user_id) || [];
+        list.push(p);
+        paidByUser.set(p.user_id, list);
+      }
+    });
+
+    const map = new Map();
+    members.forEach((m) => {
+      if (m.is_suspended) {
+        map.set(m.id, {
+          group: "suspended",
+          label: "Dibekukan",
+          isActive: false,
+          isDaily: false,
+          isGrace: false,
+        });
+        return;
+      }
+
+      const paidList = (paidByUser.get(m.id) || []).sort(
+        (a, b) =>
+          new Date(b.created_at || 0).getTime() -
+          new Date(a.created_at || 0).getTime(),
+      );
+      const isActive = isMemberVipActive(m);
+      const hasRemaining =
+        Boolean(m.vip_until) && new Date(m.vip_until).getTime() > Date.now();
+      const validUntil = isActive ? m.vip_until || null : null;
+
+      const latestMonthlyIndex = paidList.findIndex((tx) =>
+        isMonthlyPlanName(tx.plan_name, tx.duration_days),
+      );
+      const latestMonthlyTx =
+        latestMonthlyIndex >= 0 ? paidList[latestMonthlyIndex] : null;
+      const latestTx = paidList[0] || null;
+      const monthlyTxExpiry = latestMonthlyTx
+        ? resolvePaymentExpiryIso(latestMonthlyTx)
+        : null;
+      const isMonthlyStillActive = monthlyTxExpiry
+        ? new Date(monthlyTxExpiry).getTime() > Date.now()
+        : false;
+      const hasDailyAfterLatestMonthly =
+        latestMonthlyIndex > 0 &&
+        paidList
+          .slice(0, latestMonthlyIndex)
+          .some((tx) => isDailyPlanName(tx.plan_name));
+
+      let referenceExpiry = null;
+      if (latestMonthlyTx) {
+        if (!hasDailyAfterLatestMonthly && validUntil) {
+          const txMs = monthlyTxExpiry
+            ? new Date(monthlyTxExpiry).getTime()
+            : 0;
+          const profMs = new Date(validUntil).getTime();
+          referenceExpiry = profMs > txMs ? validUntil : monthlyTxExpiry;
+        } else {
+          referenceExpiry = monthlyTxExpiry;
+        }
+      } else if (m.is_registered_member) {
+        referenceExpiry = m.vip_until || null;
+      }
+
+      const effectiveRemainingMs = hasRemaining
+        ? new Date(m.vip_until).getTime() - Date.now()
+        : 0;
+      const legacyManualMonthly =
+        paidList.length === 0 && effectiveRemainingMs > 2 * 24 * 60 * 60 * 1000;
+
+      let eligibleForRenewal = false;
+      if (latestMonthlyTx || m.is_registered_member) {
+        eligibleForRenewal = referenceExpiry
+          ? Date.now() <= new Date(referenceExpiry).getTime() + GRACE_PERIOD_MS
+          : true;
+      } else if (legacyManualMonthly) {
+        eligibleForRenewal = true;
+      }
+
+      const isDailyGraceTx =
+        !latestMonthlyTx &&
+        Boolean(latestTx) &&
+        isDailyPlanName(latestTx.plan_name) &&
+        effectiveRemainingMs <= 2 * 24 * 60 * 60 * 1000;
+
+      const isDailySession =
+        !eligibleForRenewal ||
+        (hasDailyAfterLatestMonthly && !isMonthlyStillActive) ||
+        isDailyGraceTx;
+
+      if (isActive) {
+        if (isDailySession) {
+          map.set(m.id, {
+            group: "daily",
+            label: "Member Harian",
+            isActive: true,
+            isDaily: true,
+            isGrace: false,
+          });
+        } else {
+          const isRenewal = latestMonthlyTx
+            ? String(latestMonthlyTx.plan_name || "")
+                .toLowerCase()
+                .includes("member lama")
+            : false;
+          map.set(m.id, {
+            group: "monthly",
+            label: isRenewal ? "Member Lama" : "Member Baru",
+            isActive: true,
+            isDaily: false,
+            isGrace: false,
+          });
+        }
+        return;
+      }
+
+      if (hasRemaining && !m.is_vip) {
+        map.set(m.id, {
+          group: isDailySession ? "daily" : "monthly",
+          label: isDailySession
+            ? "Member Harian (Dijeda)"
+            : "Member Bulanan (Dijeda)",
+          isActive: false,
+          isDaily: isDailySession,
+          isGrace: false,
+        });
+        return;
+      }
+
+      if (eligibleForRenewal) {
+        map.set(m.id, {
+          group: "grace",
+          label: "Gratis (Masa Tenggang)",
+          isActive: false,
+          isDaily: false,
+          isGrace: true,
+        });
+        return;
+      }
+
+      map.set(m.id, {
+        group: "regular",
+        label: "Gratis",
+        isActive: false,
+        isDaily: false,
+        isGrace: false,
+      });
+    });
+
+    return map;
+  }, [members, payments]);
+
   const filteredMembers = useMemo(() => {
     return members.filter((m) => {
       if (!matchesMemberQuery(m, memberSearch)) return false;
-      if (memberFilter === "vip") return Boolean(m.is_vip) && !m.is_suspended;
-      if (memberFilter === "regular") return !m.is_vip && !m.is_suspended;
+      const tier = memberTierMap.get(m.id);
+      if (memberFilter === "vip")
+        return Boolean(tier?.isActive) && !m.is_suspended;
+      if (memberFilter === "monthly")
+        return Boolean(tier?.isActive) && tier?.group === "monthly";
+      if (memberFilter === "daily")
+        return Boolean(tier?.isActive) && tier?.group === "daily";
+      if (memberFilter === "regular") return !tier?.isActive && !m.is_suspended;
       if (memberFilter === "suspended") return Boolean(m.is_suspended);
       return true;
     });
-  }, [members, memberSearch, memberFilter]);
+  }, [members, memberSearch, memberFilter, memberTierMap]);
 
   const filteredPayments = useMemo(() => {
     return payments.filter((pay) => {
@@ -1948,11 +2469,16 @@ export default function AdminDashboard({
       }
 
       const statusLower = String(pay.status || "").toLowerCase();
-      if (paymentStatusFilter === "pending") return statusLower === "pending";
+      if (paymentStatusFilter === "pending")
+        return statusLower === "pending" && isCashPayment(pay);
+      if (paymentStatusFilter === "pending_midtrans")
+        return statusLower === "pending" && !isCashPayment(pay);
       if (paymentStatusFilter === "paid")
         return PAID_STATUSES.includes(statusLower);
       if (paymentStatusFilter === "rejected")
-        return ["rejected", "cancel", "expire", "deny"].includes(statusLower);
+        return ["rejected", "cancel", "expire", "deny", "failure"].includes(
+          statusLower,
+        );
       return true;
     });
   }, [payments, members, paymentSearch, paymentStatusFilter]);
@@ -2097,8 +2623,8 @@ export default function AdminDashboard({
             #printable-report-area, #printable-report-area * {
               visibility: visible;
             }
-            #printable-report-area {
-              position: fixed;
+           #printable-report-area {
+              position: absolute;
               left: 0;
               top: 0;
               width: 100%;
@@ -2262,6 +2788,7 @@ export default function AdminDashboard({
           <div className="flex items-center space-x-2.5 ml-auto">
             <div className="bg-white border border-stone-200/80 text-stone-700 px-4 py-2 rounded-full text-xs font-semibold">
               {new Date().toLocaleDateString("id-ID", {
+                timeZone: WIB_TZ,
                 weekday: "long",
                 day: "numeric",
                 month: "long",
@@ -2556,7 +3083,8 @@ export default function AdminDashboard({
                         KEUANGAN &amp; VIP
                       </span>
                       <p className="text-xs font-bold text-stone-900 mt-0.5">
-                        {pendingPayments.length} pembayaran menunggu verifikasi
+                        {pendingPayments.length} pembayaran tunai menunggu
+                        verifikasi
                       </p>
                       <p className="text-[11px] text-stone-500">
                         Konfirmasi pembayaran tunai membuka akses VIP member
@@ -2651,9 +3179,9 @@ export default function AdminDashboard({
                               Masuk {formatCheckInTimeOnly(log)} ·{" "}
                               {isSundayLog && log.qr_token_used
                                 ? `Kode Akun (${log.qr_token_used})`
-                                : log.status === "checked_out"
-                                  ? "Sudah keluar"
-                                  : "Di dalam gym"}
+                                : isLogStillInside(log)
+                                  ? "Di dalam gym"
+                                  : "Sudah keluar"}
                             </p>
                           </div>
                           <span
@@ -2714,11 +3242,13 @@ export default function AdminDashboard({
                 <AdminDropdown
                   value={memberFilter}
                   onChange={setMemberFilter}
-                  className="w-full sm:w-44"
+                  className="w-full sm:w-52"
                   options={[
                     { value: "all", label: "Semua Akun" },
-                    { value: "vip", label: "Member VIP" },
-                    { value: "regular", label: "Akun Gratis" },
+                    { value: "vip", label: "Semua Aktif (VIP & Harian)" },
+                    { value: "monthly", label: "Member Bulanan (Baru/Lama)" },
+                    { value: "daily", label: "Member Harian" },
+                    { value: "regular", label: "Akun Gratis / Nonaktif" },
                     { value: "suspended", label: "Akun Dibekukan" },
                   ]}
                 />
@@ -2751,9 +3281,18 @@ export default function AdminDashboard({
                       const hasRemaining =
                         m.vip_until &&
                         new Date(m.vip_until).getTime() > Date.now();
+                      const tier = memberTierMap.get(m.id) || {
+                        group: "regular",
+                        label: "Gratis",
+                        isActive: false,
+                        isDaily: false,
+                        isGrace: false,
+                      };
+                      const isVipActive = tier.isActive;
                       const everPurchased =
                         Boolean(m.is_vip) ||
-                        Boolean(hasRemaining) ||
+                        Boolean(m.vip_until) ||
+                        Boolean(m.is_registered_member) ||
                         paidUserIdsSet.has(m.id);
                       const hasAnyActivity =
                         everPurchased || userIdsWithActivitySet.has(m.id);
@@ -2783,13 +3322,17 @@ export default function AdminDashboard({
                               </span>
                             ) : (
                               <span
-                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                                  m.is_vip
-                                    ? "bg-[#0e382b] text-[#D4AF37]"
-                                    : "bg-[#F4F2EC] text-stone-600"
+                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                  tier.isActive && tier.group === "daily"
+                                    ? "bg-emerald-50 text-[#0e4d35] border border-emerald-200"
+                                    : tier.isActive && tier.group === "monthly"
+                                      ? "bg-[#0e382b] text-[#D4AF37]"
+                                      : hasRemaining && !m.is_vip
+                                        ? "bg-amber-50 text-amber-800 border border-amber-200"
+                                        : "bg-[#F4F2EC] text-stone-600"
                                 }`}
                               >
-                                {m.is_vip ? "VIP" : "Gratis"}
+                                {tier.label}
                               </span>
                             )}
                           </td>
@@ -2807,13 +3350,23 @@ export default function AdminDashboard({
                                   </span>
                                 )}
                               </div>
-                            ) : m.is_vip ? (
+                            ) : isVipActive ? (
                               <span className="text-stone-700 font-medium">
-                                {formatVipUntilIndo(m.vip_until, true)}
+                                {formatVipUntilIndo(m.vip_until, true, {
+                                  isDaily: tier.isDaily,
+                                })}
                               </span>
                             ) : hasRemaining ? (
                               <span className="text-amber-700 font-semibold text-[11px] bg-amber-50 border border-amber-200/80 px-2.5 py-1 rounded-full">
-                                {formatVipUntilIndo(m.vip_until, false)}
+                                {formatVipUntilIndo(m.vip_until, false, {
+                                  isDaily: tier.isDaily,
+                                })}
+                              </span>
+                            ) : m.vip_until && !hasRemaining ? (
+                              <span className="text-stone-500 text-[11px]">
+                                {formatVipUntilIndo(m.vip_until, false, {
+                                  isDaily: tier.isDaily,
+                                })}
                               </span>
                             ) : canDeleteEmpty ? (
                               <span className="text-stone-400 text-[11px]">
@@ -2857,7 +3410,7 @@ export default function AdminDashboard({
                                 </button>
                               ) : (
                                 <>
-                                  {m.is_vip ? (
+                                  {isVipActive ? (
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -3053,6 +3606,7 @@ export default function AdminDashboard({
                         ) : (
                           manualFilteredMembers.map((m) => {
                             const isSelected = manualMemberId === m.id;
+                            const isActiveMember = isMemberVipActive(m);
                             return (
                               <button
                                 key={m.id}
@@ -3060,7 +3614,7 @@ export default function AdminDashboard({
                                 onClick={() => {
                                   setManualMemberId(m.id);
                                   setManualMemberQuery(
-                                    `${m.full_name || m.email}${m.is_vip ? " (VIP)" : ""}`,
+                                    `${m.full_name || m.email}${isActiveMember ? " (VIP)" : ""}`,
                                   );
                                   setIsManualDropdownOpen(false);
                                 }}
@@ -3088,12 +3642,12 @@ export default function AdminDashboard({
                                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
                                     isSelected
                                       ? "bg-white/20 text-white"
-                                      : m.is_vip
+                                      : isActiveMember
                                         ? "bg-[#0e382b] text-[#D4AF37]"
                                         : "bg-[#F4F2EC] text-stone-600"
                                   }`}
                                 >
-                                  {m.is_vip ? "VIP" : "Gratis"}
+                                  {isActiveMember ? "VIP" : "Gratis"}
                                 </span>
                               </button>
                             );
@@ -3105,10 +3659,10 @@ export default function AdminDashboard({
 
                   <button
                     type="submit"
-                    disabled={!manualMemberId}
+                    disabled={!manualMemberId || isCheckingInManual}
                     className="bg-[#0e4d35] hover:bg-[#093625] text-white font-bold text-xs px-5 py-3 rounded-2xl cursor-pointer disabled:opacity-45 shrink-0 transition-colors"
                   >
-                    Catat Masuk
+                    {isCheckingInManual ? "Mencatat..." : "Catat Masuk"}
                   </button>
                 </form>
               </div>
@@ -3140,8 +3694,7 @@ export default function AdminDashboard({
                 ) : (
                   <div className="space-y-2.5 max-h-96 overflow-y-auto">
                     {filteredQrTodayLogs.map((log) => {
-                      const isInside =
-                        log.status !== "checked_out" && !log.checked_out_at;
+                      const isInside = isLogStillInside(log);
                       return (
                         <div
                           key={log.id}
@@ -3315,7 +3868,7 @@ export default function AdminDashboard({
               ) : (
                 announcements.map((ann) => {
                   const expireDateOnly = ann.expires_at
-                    ? String(ann.expires_at).slice(0, 10)
+                    ? getLocalDateString(ann.expires_at)
                     : "";
                   return (
                     <div
@@ -3398,10 +3951,14 @@ export default function AdminDashboard({
                 <AdminDropdown
                   value={paymentStatusFilter}
                   onChange={setPaymentStatusFilter}
-                  className="w-full sm:w-48"
+                  className="w-full sm:w-52"
                   options={[
                     { value: "all", label: "Semua Transaksi" },
                     { value: "pending", label: "Menunggu Kasir" },
+                    {
+                      value: "pending_midtrans",
+                      label: "Menunggu Bayar (Midtrans)",
+                    },
                     { value: "paid", label: "Lunas" },
                     { value: "rejected", label: "Dibatalkan" },
                   ]}
@@ -3432,11 +3989,7 @@ export default function AdminDashboard({
                   const statusLower = String(pay.status || "").toLowerCase();
                   const isPending = statusLower === "pending";
                   const isPaid = PAID_STATUSES.includes(statusLower);
-                  const isCash =
-                    String(pay.payment_type || "").toLowerCase() === "cash" ||
-                    String(pay.payment_method || "")
-                      .toLowerCase()
-                      .includes("cash");
+                  const isCash = isCashPayment(pay);
 
                   return (
                     <div
@@ -3449,6 +4002,13 @@ export default function AdminDashboard({
                             {displayName} — {pay.plan_name} ({displayDuration}{" "}
                             hari)
                           </p>
+                          {isPending &&
+                            isCash &&
+                            isDailyPlanName(pay.plan_name) && (
+                              <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                                Durasi dihitung ulang saat verifikasi
+                              </span>
+                            )}
                           {pay.order_id && (
                             <span className="text-[10px] font-mono bg-white text-stone-600 px-2 py-0.5 rounded-md border border-stone-200/70">
                               {pay.order_id}
@@ -3476,7 +4036,7 @@ export default function AdminDashboard({
                           Struk
                         </button>
 
-                        {isPending ? (
+                        {isPending && isCash ? (
                           <>
                             <button
                               type="button"
@@ -3509,6 +4069,10 @@ export default function AdminDashboard({
                               Verifikasi &amp; Aktifkan VIP
                             </button>
                           </>
+                        ) : isPending && !isCash ? (
+                          <span className="bg-sky-100 text-sky-800 text-[10px] font-bold px-3 py-1.5 rounded-full uppercase">
+                            MENUNGGU BAYAR (MIDTRANS)
+                          </span>
                         ) : isPaid ? (
                           <span className="bg-[#E3F1EA] text-[#0e4d35] text-[10px] font-bold px-3 py-1.5 rounded-full uppercase">
                             {isCash ? "LUNAS (CASH)" : "LUNAS (MIDTRANS)"}
@@ -3908,7 +4472,7 @@ export default function AdminDashboard({
                   </label>
                   <input
                     type="text"
-                    placeholder="Senin–Sabtu, 08.00 – 23.00 WIB"
+                    placeholder="Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)"
                     value={gymSettings.operational_hours}
                     onChange={(e) =>
                       setGymSettings((p) => ({
@@ -4137,8 +4701,7 @@ export default function AdminDashboard({
                 </div>
               ) : (
                 filteredDashboardModalLogs.map((log) => {
-                  const isInside =
-                    log.status !== "checked_out" && !log.checked_out_at;
+                  const isInside = isLogStillInside(log);
                   return (
                     <div
                       key={log.id}
@@ -4466,7 +5029,7 @@ export default function AdminDashboard({
                       setNewPasswordInput(e.target.value);
                       if (resetPasswordError) setResetPasswordError("");
                     }}
-                    placeholder="Awali huruf besar, min. 6 karakter"
+                    placeholder="Awali huruf besar, min. 8 karakter"
                     autoComplete="new-password"
                     className={`w-full bg-[#F4F2EC] border rounded-2xl px-3.5 py-2.5 pr-16 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none ${
                       newPasswordInput
@@ -4628,6 +5191,16 @@ export default function AdminDashboard({
               </p>
             </div>
 
+            {paymentConfirmModal.action === "verify" &&
+              isDailyPlanName(paymentConfirmModal.payment.plan_name) && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl px-3.5 py-2.5 text-[11px] text-amber-900 leading-relaxed">
+                  Durasi <strong>Paket Harian</strong> dihitung ulang otomatis
+                  saat verifikasi (+1 hari sebelum 23.00 WIB atau jika masih
+                  aktif; +2 hari hanya jika belum aktif &amp; diverifikasi mulai
+                  23.00 WIB).
+                </div>
+              )}
+
             <div className="flex items-center gap-2 pt-1">
               <button
                 type="button"
@@ -4711,6 +5284,19 @@ export default function AdminDashboard({
                   {formatDateTimeIndo(receiptPreview.created_at)}
                 </span>
               </div>
+              {receiptPreview.vip_until &&
+                PAID_STATUSES.includes(
+                  String(receiptPreview.status || "").toLowerCase(),
+                ) && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-stone-500">VIP Aktif s/d</span>
+                    <span className="font-bold text-[#0e4d35] text-right">
+                      {formatVipUntilIndo(receiptPreview.vip_until, true, {
+                        isDaily: isDailyPlanName(receiptPreview.plan_name),
+                      })}
+                    </span>
+                  </div>
+                )}
             </div>
 
             <div className="flex items-center justify-between">

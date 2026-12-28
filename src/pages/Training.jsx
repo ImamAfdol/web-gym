@@ -13,6 +13,8 @@ const DAYS_OF_WEEK = [
 const SHORT_DAYS_MAP = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const STREAK_SHORT_DAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
+const MAX_WORKOUT_HISTORY = 200;
+const GYM_TIMEZONE = "Asia/Jakarta";
 
 const MUSCLE_CATEGORIES = [
   { id: "Chest", label: "Chest", sub: "Otot Dada" },
@@ -316,23 +318,48 @@ const PRESET_EXERCISES = {
   },
 };
 
-const getLocalDateKey = (dateObj = new Date()) => {
-  const year = dateObj.getFullYear();
-  const month = String(dateObj.getMonth() + 1).padStart(2, "0");
-  const day = String(dateObj.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+const getWibParts = (dateObj = new Date()) => {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: GYM_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+  }).formatToParts(dateObj);
+  const map = {};
+  parts.forEach((p) => {
+    map[p.type] = p.value;
+  });
+  const weekdayIdxMap = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+  };
+  const weekdayShort = String(map.weekday || "").replace(/\./g, "");
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    dateKey: `${map.year}-${map.month}-${map.day}`,
+    dayIndex: weekdayIdxMap[weekdayShort] ?? dateObj.getDay(),
+  };
 };
+
+const getLocalDateKey = (dateObj = new Date()) => getWibParts(dateObj).dateKey;
 
 const parseLocalDateStr = (dateStr) => {
   const [y, m, d] = dateStr.split("-").map(Number);
-  return new Date(y, m - 1, d);
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
 };
 
 const getMondayWeekId = (date = new Date()) => {
-  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const day = d.getDay();
-  const diffToMonday = day === 0 ? -6 : 1 - day;
-  d.setDate(d.getDate() + diffToMonday);
+  const { year, month, day, dayIndex } = getWibParts(date);
+  const diffToMonday = dayIndex === 0 ? -6 : 1 - dayIndex;
+  const d = new Date(Date.UTC(year, month - 1, day + diffToMonday, 12, 0, 0));
   return getLocalDateKey(d);
 };
 
@@ -340,8 +367,25 @@ const getDateStrForWeekDay = (dayKey, refDate = new Date()) => {
   const idx = STREAK_SHORT_DAYS.indexOf(dayKey);
   if (idx === -1) return getLocalDateKey(refDate);
   const monday = parseLocalDateStr(getMondayWeekId(refDate));
-  monday.setDate(monday.getDate() + idx);
+  monday.setUTCDate(monday.getUTCDate() + idx);
   return getLocalDateKey(monday);
+};
+
+const isCountableWorkoutLog = (item) => {
+  if (!item) return false;
+  if (item.sessionMode === "non_cardio") {
+    return (Number(item.setsCompleted) || 0) > 0;
+  }
+  return true;
+};
+
+const isCountableProgressRow = (row) => {
+  if (!row) return false;
+  if (row.exercise === "Sesi Latihan Harian Selesai") return true;
+  if (row.category === "Kardio" || row.category === "Non-Beban / Bodyweight") {
+    return true;
+  }
+  return (Number(row.sets) || 0) > 0;
 };
 
 const deriveWeekStreakFromDates = (workoutDates, refDate = new Date()) => {
@@ -368,10 +412,6 @@ const deriveWeekStreakFromDates = (workoutDates, refDate = new Date()) => {
   return result;
 };
 
-// Helper pembatas waktu tunggu agar perpindahan gerakan tidak pernah macet
-const withTimeout = (promise, ms = 2500) =>
-  Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
-
 // Petakan alat / latihan di Training.jsx ke kategori di Progress.jsx
 const mapWorkoutToProgressCategory = (workout) => {
   if (!workout) return "Dada (Chest)";
@@ -379,6 +419,7 @@ const mapWorkoutToProgressCategory = (workout) => {
   if (
     workout.id === 1 ||
     workout.id === 2 ||
+    workout.id === 20 ||
     workout.sessionType === "cardio" ||
     workout.category === "Cardio"
   ) {
@@ -396,8 +437,11 @@ const mapWorkoutToProgressCategory = (workout) => {
   if (workout.category === "Legs" || workout.category === "Lower Body") {
     return "Kaki (Legs)";
   }
-  if (workout.id === 20 || workout.category === "Core") {
+  if (workout.category === "Core") {
     return "Core & Perut";
+  }
+  if (workout.category === "Full Body / Mobility") {
+    return "Full Body / Sesi Harian";
   }
 
   if (workout.id === 8 || workout.id === 9) return "Punggung (Back)";
@@ -445,7 +489,7 @@ const normalizeSchedule = (raw) => {
 };
 
 const getDefaultDay = () => {
-  const dayIndex = new Date().getDay();
+  const { dayIndex } = getWibParts();
   return dayIndex === 0 ? "Minggu" : DAYS_OF_WEEK[dayIndex - 1];
 };
 
@@ -473,7 +517,7 @@ export default function Training({
   onRestrictedClick,
   setActiveMenu,
 }) {
-  const dayIdxNow = new Date().getDay();
+  const dayIdxNow = getWibParts().dayIndex;
   const todayShortKey = SHORT_DAYS_MAP[dayIdxNow];
   const todayIndonesianDay =
     dayIdxNow === 0 ? "Minggu" : DAYS_OF_WEEK[dayIdxNow - 1];
@@ -565,12 +609,23 @@ export default function Training({
       [],
     );
     const todayHistCount = Array.isArray(history)
-      ? history.filter((item) => item.isoDate === todayStr).length
+      ? history.filter(
+          (item) => item.isoDate === todayStr && isCountableWorkoutLog(item),
+        ).length
       : 0;
+    let isManuallyUncompleted = false;
+    try {
+      isManuallyUncompleted =
+        localStorage.getItem(`gym_manual_uncompleted_date_${initialKey}`) ===
+        todayStr;
+    } catch {
+      isManuallyUncompleted = false;
+    }
     return (
-      (Array.isArray(dates) && dates.includes(todayStr)) ||
-      (Array.isArray(completed) && completed.includes(todayStr)) ||
-      todayHistCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD
+      !isManuallyUncompleted &&
+      ((Array.isArray(dates) && dates.includes(todayStr)) ||
+        (Array.isArray(completed) && completed.includes(todayStr)) ||
+        todayHistCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD)
     );
   });
   const [isUpdatingTodayStatus, setIsUpdatingTodayStatus] = useState(false);
@@ -578,6 +633,40 @@ export default function Training({
   const [autoCompleteBanner, setAutoCompleteBanner] = useState("");
   const manualUncompletedDateRef = useRef("");
   const completeWorkflowLockRef = useRef({ key: "", ts: 0 });
+
+  const getManualUncompletedDate = useCallback(
+    (explicitUid = null) => {
+      const variants = getKeyVariants(explicitUid);
+      for (const k of variants) {
+        try {
+          const val = localStorage.getItem(`gym_manual_uncompleted_date_${k}`);
+          if (val) return val;
+        } catch {
+          return manualUncompletedDateRef.current || "";
+        }
+      }
+      return manualUncompletedDateRef.current || "";
+    },
+    [getKeyVariants],
+  );
+
+  const setManualUncompletedDate = useCallback(
+    (dateStr, explicitUid = null) => {
+      manualUncompletedDateRef.current = dateStr || "";
+      getKeyVariants(explicitUid).forEach((k) => {
+        try {
+          if (dateStr) {
+            localStorage.setItem(`gym_manual_uncompleted_date_${k}`, dateStr);
+          } else {
+            localStorage.removeItem(`gym_manual_uncompleted_date_${k}`);
+          }
+        } catch {
+          // Abaikan jika storage penuh
+        }
+      });
+    },
+    [getKeyVariants],
+  );
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
   const [customWorkouts, setCustomWorkouts] = useState([]);
@@ -674,7 +763,24 @@ export default function Training({
   const cardioBaseSecondsRef = useRef(0);
   const cardioStartedAtRef = useRef(null);
   const restEndAtRef = useRef(null);
+  const sessionTimeRef = useRef(0);
+  const cardioTimeRef = useRef(0);
+  const restTimeRef = useRef(180);
+  const [draftRevision, setDraftRevision] = useState(0);
   const hasRestoredSessionForKeyRef = useRef("");
+  const audioCtxRef = useRef(null);
+
+  useEffect(() => {
+    sessionTimeRef.current = sessionTime;
+  }, [sessionTime]);
+
+  useEffect(() => {
+    cardioTimeRef.current = cardioTime;
+  }, [cardioTime]);
+
+  useEffect(() => {
+    restTimeRef.current = restTime;
+  }, [restTime]);
 
   // State Riwayat & Jadwal Latihan
   const [workoutHistory, setWorkoutHistory] = useState([]);
@@ -745,6 +851,7 @@ export default function Training({
       return workoutHistory.some(
         (log) =>
           log.isoDate === todayStr &&
+          isCountableWorkoutLog(log) &&
           ((log.workoutId !== undefined &&
             String(log.workoutId) === targetIdStr) ||
             (log.title || "").trim().toLowerCase() === targetTitle),
@@ -772,18 +879,18 @@ export default function Training({
       isSessionRunning && sessionStartedAtRef.current
         ? sessionBaseSecondsRef.current +
           Math.max(0, Math.floor((now - sessionStartedAtRef.current) / 1000))
-        : sessionTime;
+        : sessionTimeRef.current;
 
     const currentCardioSec =
       isCardioRunning && cardioStartedAtRef.current
         ? cardioBaseSecondsRef.current +
           Math.max(0, Math.floor((now - cardioStartedAtRef.current) / 1000))
-        : cardioTime;
+        : cardioTimeRef.current;
 
     const currentRestSec =
       isResting && restEndAtRef.current
         ? Math.max(0, Math.ceil((restEndAtRef.current - now) / 1000))
-        : restTime;
+        : restTimeRef.current;
 
     const snapshot = {
       date: todayStr,
@@ -822,12 +929,9 @@ export default function Training({
     workoutNote,
     setsData,
     isSessionRunning,
-    sessionTime,
     defaultRestTime,
     isResting,
-    restTime,
     isCardioRunning,
-    cardioTime,
     lockedCalories,
     warmupMins,
     mainMins,
@@ -842,7 +946,7 @@ export default function Training({
 
   const restoreActiveSessionForKey = useCallback(
     (keyToRead) => {
-      if (!isVip) {
+      if (!isVip || isSuspended) {
         return;
       }
       if (!keyToRead || hasRestoredSessionForKeyRef.current === keyToRead) {
@@ -958,13 +1062,46 @@ export default function Training({
       setCustomCardioIntensity(saved.customCardioIntensity || "sedang");
       setOtherRounds(Number(saved.otherRounds) || 0);
     },
-    [accountKey, isVip],
+    [accountKey, isVip, isSuspended],
   );
 
   useEffect(() => {
     if (!selectedWorkout || skipDraftPersistRef.current) return;
     persistActiveSessionDraft();
-  }, [selectedWorkout, persistActiveSessionDraft]);
+  }, [selectedWorkout, persistActiveSessionDraft, draftRevision]);
+
+  useEffect(() => {
+    if (!selectedWorkout) return;
+    if (!isVip || isSuspended) {
+      skipDraftPersistRef.current = true;
+      clearActiveSessionStorage();
+      sessionBaseSecondsRef.current = 0;
+      sessionStartedAtRef.current = null;
+      cardioBaseSecondsRef.current = 0;
+      cardioStartedAtRef.current = null;
+      restEndAtRef.current = null;
+      setIsSessionRunning(false);
+      setIsCardioRunning(false);
+      setIsResting(false);
+      setIsPlayingVideo(false);
+      setVideoError(false);
+      setTimerWarning("");
+      setActiveScheduleDay(null);
+      setSelectedWorkout(null);
+    }
+  }, [isVip, isSuspended, selectedWorkout, clearActiveSessionStorage]);
+
+  useEffect(() => {
+    if (!isVip || isSuspended || selectedWorkout) return;
+    if (hasRestoredSessionForKeyRef.current === storageKey) return;
+    restoreActiveSessionForKey(storageKey);
+  }, [
+    isVip,
+    isSuspended,
+    selectedWorkout,
+    storageKey,
+    restoreActiveSessionForKey,
+  ]);
 
   useEffect(() => {
     const handleVisibilityOrPageChange = () => {
@@ -1019,7 +1156,9 @@ export default function Training({
   }, [isSessionRunning, isCardioRunning, isResting, persistActiveSessionDraft]);
 
   const notifySyncEvents = () => {
-    window.dispatchEvent(new Event("storage"));
+    window.dispatchEvent(
+      new CustomEvent("storage", { detail: { source: "training" } }),
+    );
     window.dispatchEvent(new Event("gym_home_sync"));
     window.dispatchEvent(new Event("gym_workout_completed"));
   };
@@ -1027,75 +1166,166 @@ export default function Training({
   const syncTrainingDataToCloud = useCallback(
     async (overrideFields = {}, targetUserId = authUserId || userId) => {
       if (!targetUserId) return;
+      const cleanOverrides = { ...overrideFields };
+      if (Object.keys(cleanOverrides).length === 0) return;
+
       const activeKey = targetUserId.toLowerCase();
+      const nowIso = new Date().toISOString();
+
       try {
-        const latestFav = safeParseJson(
-          localStorage.getItem(`gym_favorites_${activeKey}`),
-          {},
-        );
-        const latestCustom = safeParseJson(
-          localStorage.getItem(`gym_custom_workouts_${activeKey}`),
-          [],
-        );
-        const latestSchedule = normalizeSchedule(
-          safeParseJson(
-            localStorage.getItem(`gym_user_schedule_${activeKey}`),
-            null,
-          ),
-        );
-        const latestHistory = safeParseJson(
-          localStorage.getItem(`gym_workout_history_${activeKey}`),
-          [],
-        );
-        const latestStreak = safeParseJson(
-          localStorage.getItem(`gym_week_streak_${activeKey}`),
-          {},
-        );
-
-        const payload = {
-          user_id: targetUserId,
-          favorites:
-            overrideFields.favorites !== undefined
-              ? overrideFields.favorites
-              : latestFav,
-          custom_workouts:
-            overrideFields.custom_workouts !== undefined
-              ? overrideFields.custom_workouts
-              : latestCustom,
-          user_schedule:
-            overrideFields.user_schedule !== undefined
-              ? overrideFields.user_schedule
-              : latestSchedule,
-          workout_history:
-            overrideFields.workout_history !== undefined
-              ? overrideFields.workout_history
-              : latestHistory,
-          week_streak:
-            overrideFields.week_streak !== undefined
-              ? overrideFields.week_streak
-              : latestStreak,
-          updated_at: new Date().toISOString(),
-        };
-
-        const { error } = await supabase
+        const { data: updatedRows, error: updateError } = await supabase
           .from("user_training_data")
-          .upsert(payload, { onConflict: "user_id" });
+          .update({
+            ...cleanOverrides,
+            updated_at: nowIso,
+          })
+          .eq("user_id", targetUserId)
+          .select("user_id");
 
-        if (error) {
+        if (updateError) {
           console.error(
-            "Gagal sinkronisasi data Training ke Supabase:",
-            error.message,
+            "Gagal memperbarui data Training di Supabase:",
+            updateError.message,
           );
+        } else if (!updatedRows || updatedRows.length === 0) {
+          const latestFav = safeParseJson(
+            localStorage.getItem(`gym_favorites_${activeKey}`),
+            {},
+          );
+          const latestCustom = safeParseJson(
+            localStorage.getItem(`gym_custom_workouts_${activeKey}`),
+            [],
+          );
+          const latestSchedule = normalizeSchedule(
+            safeParseJson(
+              localStorage.getItem(`gym_user_schedule_${activeKey}`),
+              null,
+            ),
+          );
+          const latestHistory = safeParseJson(
+            localStorage.getItem(`gym_workout_history_${activeKey}`),
+            [],
+          );
+          const latestStreak = safeParseJson(
+            localStorage.getItem(`gym_week_streak_${activeKey}`),
+            {},
+          );
+
+          const payload = {
+            user_id: targetUserId,
+            favorites:
+              cleanOverrides.favorites !== undefined
+                ? cleanOverrides.favorites
+                : latestFav,
+            custom_workouts:
+              cleanOverrides.custom_workouts !== undefined
+                ? cleanOverrides.custom_workouts
+                : latestCustom,
+            user_schedule:
+              cleanOverrides.user_schedule !== undefined
+                ? cleanOverrides.user_schedule
+                : latestSchedule,
+            workout_history:
+              cleanOverrides.workout_history !== undefined
+                ? cleanOverrides.workout_history
+                : latestHistory,
+            week_streak:
+              cleanOverrides.week_streak !== undefined
+                ? cleanOverrides.week_streak
+                : latestStreak,
+            updated_at: nowIso,
+          };
+
+          const { error: upsertError } = await supabase
+            .from("user_training_data")
+            .upsert(payload, { onConflict: "user_id" });
+
+          if (upsertError) {
+            console.error(
+              "Gagal inisialisasi data Training ke Supabase:",
+              upsertError.message,
+            );
+          }
         }
 
-        if (overrideFields.user_schedule !== undefined) {
-          await supabase
-            .from("user_home_states")
-            .update({
-              user_schedule: overrideFields.user_schedule,
-              updated_at: new Date().toISOString(),
-            })
-            .eq("user_id", targetUserId);
+        if (cleanOverrides.user_schedule !== undefined) {
+          const todayStr = getLocalDateKey();
+          const { data: existingHomeForSchedule, error: fetchHomeErr } =
+            await supabase
+              .from("user_home_states")
+              .select("user_id, updated_at")
+              .eq("user_id", targetUserId)
+              .maybeSingle();
+
+          if (fetchHomeErr) {
+            console.error(
+              "Gagal membaca user_home_states untuk jadwal:",
+              fetchHomeErr.message,
+            );
+          } else if (existingHomeForSchedule) {
+            const existingUpdatedDate = existingHomeForSchedule.updated_at
+              ? new Date(existingHomeForSchedule.updated_at)
+              : null;
+            const isExistingFromPreviousDay =
+              existingUpdatedDate &&
+              !Number.isNaN(existingUpdatedDate.getTime()) &&
+              getLocalDateKey(existingUpdatedDate) !== todayStr;
+            const localWaterDate = localStorage.getItem(
+              `gym_water_date_${activeKey}`,
+            );
+
+            const scheduleUpdatePayload = {
+              user_schedule: cleanOverrides.user_schedule,
+              updated_at: nowIso,
+            };
+            if (isExistingFromPreviousDay && localWaterDate !== todayStr) {
+              scheduleUpdatePayload.water_intake = 0;
+              localStorage.setItem(`gym_water_intake_${activeKey}`, "0");
+              localStorage.setItem(`gym_water_date_${activeKey}`, todayStr);
+            }
+
+            const { error: scheduleUpdateError } = await supabase
+              .from("user_home_states")
+              .update(scheduleUpdatePayload)
+              .eq("user_id", targetUserId);
+
+            if (scheduleUpdateError) {
+              console.error(
+                "Gagal memperbarui jadwal di user_home_states:",
+                scheduleUpdateError.message,
+              );
+            }
+          } else {
+            const localDates = safeParseJson(
+              localStorage.getItem(`gym_workout_dates_${activeKey}`),
+              [],
+            );
+            const safeDates = Array.isArray(localDates) ? localDates : [];
+
+            const { error: scheduleUpsertError } = await supabase
+              .from("user_home_states")
+              .upsert(
+                {
+                  user_id: targetUserId,
+                  water_intake: 0,
+                  target_water: 2500,
+                  week_streak: deriveWeekStreakFromDates(safeDates),
+                  week_streak_id: getMondayWeekId(),
+                  workout_dates: safeDates,
+                  user_schedule: cleanOverrides.user_schedule,
+                  vip_streak: 0,
+                  updated_at: nowIso,
+                },
+                { onConflict: "user_id" },
+              );
+
+            if (scheduleUpsertError) {
+              console.error(
+                "Gagal membuat baris user_home_states untuk jadwal:",
+                scheduleUpsertError.message,
+              );
+            }
+          }
         }
       } catch (err) {
         console.error("Gagal sinkronisasi data Training ke Supabase:", err);
@@ -1110,26 +1340,44 @@ export default function Training({
       const uidKey = uid.toLowerCase();
 
       try {
-        await supabase
-          .from("gym_attendance_logs")
-          .update({
-            status: "checked_out",
-            checked_out_at: nowIso,
-            exit_reason: "workout_completed",
-          })
-          .eq("user_id", uid)
-          .eq("check_in_date", todayStr)
-          .eq("status", "inside");
+        const { data: updatedInsideRows, error: checkOutInsideError } =
+          await supabase
+            .from("gym_attendance_logs")
+            .update({
+              status: "checked_out",
+              checked_out_at: nowIso,
+              exit_reason: "workout_completed",
+            })
+            .eq("user_id", uid)
+            .eq("check_in_date", todayStr)
+            .eq("status", "inside")
+            .select("id");
 
-        await supabase
-          .from("gym_attendance_logs")
-          .update({
-            checked_out_at: nowIso,
-          })
-          .eq("user_id", uid)
-          .eq("check_in_date", todayStr)
-          .eq("status", "checked_out")
-          .eq("exit_reason", "workout_completed");
+        if (checkOutInsideError) {
+          console.error(
+            "Gagal update check-out absensi (inside):",
+            checkOutInsideError.message,
+          );
+        }
+
+        if (!updatedInsideRows || updatedInsideRows.length === 0) {
+          const { error: extendCheckoutError } = await supabase
+            .from("gym_attendance_logs")
+            .update({
+              checked_out_at: nowIso,
+            })
+            .eq("user_id", uid)
+            .eq("check_in_date", todayStr)
+            .eq("status", "checked_out")
+            .eq("exit_reason", "workout_completed");
+
+          if (extendCheckoutError) {
+            console.error(
+              "Gagal memperbarui jam keluar absensi:",
+              extendCheckoutError.message,
+            );
+          }
+        }
       } catch (err) {
         console.error("Gagal update check-out absensi:", err);
       }
@@ -1141,11 +1389,26 @@ export default function Training({
           [],
         );
         if (Array.isArray(cachedAttendance) && cachedAttendance.length > 0) {
-          const updatedAtt = cachedAttendance.map((log) =>
-            log.date === todayStr
-              ? { ...log, status: "checked_out", checkedOutAt: nowIso }
-              : log,
-          );
+          const updatedAtt = cachedAttendance.map((log) => {
+            if (log.date !== todayStr) return log;
+            const exitReason = log.exit_reason || log.exitReason;
+            if (log.status === "inside") {
+              return {
+                ...log,
+                status: "checked_out",
+                checkedOutAt: nowIso,
+                exit_reason: "workout_completed",
+                exitReason: "workout_completed",
+              };
+            }
+            if (
+              log.status === "checked_out" &&
+              exitReason === "workout_completed"
+            ) {
+              return { ...log, checkedOutAt: nowIso };
+            }
+            return log;
+          });
           localStorage.setItem(attStorageKey, JSON.stringify(updatedAtt));
         }
       });
@@ -1164,6 +1427,7 @@ export default function Training({
 
       if (shouldComplete) {
         if (
+          !options.forceCheckoutUpdate &&
           completeWorkflowLockRef.current.key === todayStr &&
           nowMs - completeWorkflowLockRef.current.ts < 5000
         ) {
@@ -1200,13 +1464,13 @@ export default function Training({
         : [];
 
       if (shouldComplete) {
-        manualUncompletedDateRef.current = "";
+        setManualUncompletedDate("", activeUid);
         updatedDates = Array.from(new Set([...updatedDates, todayStr])).sort();
         updatedCompletedDates = Array.from(
           new Set([...updatedCompletedDates, todayStr]),
         ).sort();
       } else {
-        manualUncompletedDateRef.current = todayStr;
+        setManualUncompletedDate(todayStr, activeUid);
         updatedDates = updatedDates.filter((d) => d !== todayStr);
         updatedCompletedDates = updatedCompletedDates.filter(
           (d) => d !== todayStr,
@@ -1232,81 +1496,118 @@ export default function Training({
         const uidKey = activeUid.toLowerCase();
 
         try {
-          const { data: existingHome } = await supabase
-            .from("user_home_states")
-            .select("*")
-            .eq("user_id", activeUid)
-            .maybeSingle();
+          const { data: existingHome, error: existingHomeError } =
+            await supabase
+              .from("user_home_states")
+              .select("user_id, workout_dates, updated_at")
+              .eq("user_id", activeUid)
+              .maybeSingle();
 
-          const cloudDates = Array.isArray(existingHome?.workout_dates)
-            ? existingHome.workout_dates
-            : [];
-          const mergedCloudDates = shouldComplete
-            ? Array.from(new Set([...cloudDates, ...updatedDates])).sort()
-            : cloudDates.filter((d) => d !== todayStr);
+          let finalWeekStreak = updatedWeekStreak;
 
-          const finalWeekStreak = deriveWeekStreakFromDates(
-            mergedCloudDates,
-            now,
-          );
+          if (existingHomeError) {
+            console.error(
+              "Gagal membaca user_home_states:",
+              existingHomeError.message,
+            );
+          } else {
+            const cloudDates = Array.isArray(existingHome?.workout_dates)
+              ? existingHome.workout_dates
+              : [];
+            const mergedCloudDates = shouldComplete
+              ? Array.from(new Set([...cloudDates, ...updatedDates])).sort()
+              : cloudDates.filter((d) => d !== todayStr);
 
-          writeSharedLocalJson(
-            "gym_workout_dates",
-            mergedCloudDates,
-            activeUid,
-          );
-          writeSharedLocalJson(
-            "gym_completed_dates",
-            mergedCloudDates,
-            activeUid,
-          );
-          writeSharedLocalJson("gym_week_streak", finalWeekStreak, activeUid);
+            finalWeekStreak = deriveWeekStreakFromDates(mergedCloudDates, now);
 
-          await supabase.from("user_home_states").upsert(
-            {
-              user_id: activeUid,
-              water_intake:
-                typeof existingHome?.water_intake === "number"
-                  ? existingHome.water_intake
-                  : 0,
-              target_water:
-                typeof existingHome?.target_water === "number"
-                  ? existingHome.target_water
-                  : 2500,
+            writeSharedLocalJson(
+              "gym_workout_dates",
+              mergedCloudDates,
+              activeUid,
+            );
+            writeSharedLocalJson(
+              "gym_completed_dates",
+              mergedCloudDates,
+              activeUid,
+            );
+            writeSharedLocalJson("gym_week_streak", finalWeekStreak, activeUid);
+
+            const existingUpdatedDate = existingHome?.updated_at
+              ? new Date(existingHome.updated_at)
+              : null;
+            const isExistingFromPreviousDay =
+              existingUpdatedDate &&
+              !Number.isNaN(existingUpdatedDate.getTime()) &&
+              getLocalDateKey(existingUpdatedDate) !== todayStr;
+            const localWaterDate = localStorage.getItem(
+              `gym_water_date_${activeKey}`,
+            );
+
+            const homeUpdatePayload = {
               week_streak: finalWeekStreak,
               week_streak_id: currentWeekId,
               workout_dates: mergedCloudDates,
-              user_schedule:
-                existingHome?.user_schedule &&
-                typeof existingHome.user_schedule === "object"
-                  ? existingHome.user_schedule
-                  : userSchedule,
-              is_vip: Boolean(isVip),
-              vip_streak:
-                typeof existingHome?.vip_streak === "number"
-                  ? existingHome.vip_streak
-                  : 0,
               updated_at: new Date().toISOString(),
-            },
-            { onConflict: "user_id" },
-          );
+            };
+            if (isExistingFromPreviousDay && localWaterDate !== todayStr) {
+              homeUpdatePayload.water_intake = 0;
+              localStorage.setItem(`gym_water_intake_${activeKey}`, "0");
+              localStorage.setItem(`gym_water_date_${activeKey}`, todayStr);
+            }
+
+            const { error: saveHomeError } = existingHome
+              ? await supabase
+                  .from("user_home_states")
+                  .update(homeUpdatePayload)
+                  .eq("user_id", activeUid)
+              : await supabase.from("user_home_states").upsert(
+                  {
+                    user_id: activeUid,
+                    water_intake: 0,
+                    target_water: 2500,
+                    week_streak: finalWeekStreak,
+                    week_streak_id: currentWeekId,
+                    workout_dates: mergedCloudDates,
+                    user_schedule: userSchedule,
+                    vip_streak: 0,
+                    updated_at: new Date().toISOString(),
+                  },
+                  { onConflict: "user_id" },
+                );
+
+            if (saveHomeError) {
+              console.error(
+                "Gagal menyimpan user_home_states:",
+                saveHomeError.message,
+              );
+            }
+          }
 
           const progressStorageKey = `gym_progress_logs_${uidKey}`;
-          const existingProgressLocal = safeParseJson(
+          const parsedProgressLocal = safeParseJson(
             localStorage.getItem(progressStorageKey),
             [],
           );
+          const existingProgressLocal = Array.isArray(parsedProgressLocal)
+            ? parsedProgressLocal
+            : [];
 
           if (shouldComplete) {
             if (options.fromDailyButton) {
-              const { data: existingTodayLogs } = await supabase
-                .from("workout_progress_logs")
-                .select("id")
-                .eq("user_id", activeUid)
-                .eq("workout_date", todayStr)
-                .limit(1);
+              const { data: existingTodayLogs, error: existingTodayLogsError } =
+                await supabase
+                  .from("workout_progress_logs")
+                  .select("id")
+                  .eq("user_id", activeUid)
+                  .eq("workout_date", todayStr)
+                  .limit(1);
 
-              if (!existingTodayLogs || existingTodayLogs.length === 0) {
+              if (existingTodayLogsError) {
+                console.error(
+                  "Gagal memeriksa log progres hari ini:",
+                  existingTodayLogsError.message,
+                );
+              } else if (!existingTodayLogs || existingTodayLogs.length === 0) {
                 const summaryLog = {
                   id: Date.now(),
                   date: todayStr,
@@ -1324,17 +1625,26 @@ export default function Training({
                   JSON.stringify([summaryLog, ...existingProgressLocal]),
                 );
 
-                await supabase.from("workout_progress_logs").insert({
-                  user_id: activeUid,
-                  workout_date: todayStr,
-                  category: summaryLog.category,
-                  exercise: summaryLog.exercise,
-                  weight: 0,
-                  sets: 1,
-                  reps: 1,
-                  total_volume: 0,
-                  duration_minutes: 30,
-                });
+                const { error: insertSummaryError } = await supabase
+                  .from("workout_progress_logs")
+                  .insert({
+                    user_id: activeUid,
+                    workout_date: todayStr,
+                    category: summaryLog.category,
+                    exercise: summaryLog.exercise,
+                    weight: 0,
+                    sets: 1,
+                    reps: 1,
+                    total_volume: 0,
+                    duration_minutes: 30,
+                  });
+
+                if (insertSummaryError) {
+                  console.error(
+                    "Gagal menyimpan log ringkasan harian:",
+                    insertSummaryError.message,
+                  );
+                }
               }
             }
 
@@ -1357,12 +1667,19 @@ export default function Training({
               JSON.stringify(filteredProgress),
             );
 
-            await supabase
+            const { error: deleteSummaryError } = await supabase
               .from("workout_progress_logs")
               .delete()
               .eq("user_id", activeUid)
               .eq("workout_date", todayStr)
               .eq("exercise", "Sesi Latihan Harian Selesai");
+
+            if (deleteSummaryError) {
+              console.error(
+                "Gagal menghapus log ringkasan harian:",
+                deleteSummaryError.message,
+              );
+            }
           }
 
           await syncTrainingDataToCloud(
@@ -1382,86 +1699,123 @@ export default function Training({
       authUserId,
       userId,
       accountKey,
-      isVip,
       userSchedule,
       writeSharedLocalJson,
       getKeyVariants,
+      setManualUncompletedDate,
       updateAttendanceCheckoutAfterWorkout,
       syncTrainingDataToCloud,
     ],
   );
 
-  const applyLocalTrainingCache = useCallback(
-    (keyToRead) => {
-      const todayStr = getLocalDateKey();
-      const fav = safeParseJson(
-        localStorage.getItem(`gym_favorites_${keyToRead}`),
-        {},
-      );
-      const custom = safeParseJson(
-        localStorage.getItem(`gym_custom_workouts_${keyToRead}`),
-        [],
-      );
-      const schedule = normalizeSchedule(
-        safeParseJson(
-          localStorage.getItem(`gym_user_schedule_${keyToRead}`),
-          null,
-        ),
-      );
-      const history = safeParseJson(
-        localStorage.getItem(`gym_workout_history_${keyToRead}`),
-        [],
-      );
-      const workoutDates = safeParseJson(
-        localStorage.getItem(`gym_workout_dates_${keyToRead}`),
-        [],
-      );
-      const completedDates = safeParseJson(
-        localStorage.getItem(`gym_completed_dates_${keyToRead}`),
-        [],
-      );
-      const streak = safeParseJson(
-        localStorage.getItem(`gym_week_streak_${keyToRead}`),
-        {},
-      );
-      const cachedAtt = safeParseJson(
-        localStorage.getItem(`gym_attendance_${keyToRead}`),
-        [],
-      );
-      const checkedInLocal =
-        Array.isArray(cachedAtt) &&
-        cachedAtt.some((item) => item.date === todayStr);
+  const applyLocalTrainingCache = useCallback((keyToRead) => {
+    const todayStr = getLocalDateKey();
+    const fav = safeParseJson(
+      localStorage.getItem(`gym_favorites_${keyToRead}`),
+      {},
+    );
+    const custom = safeParseJson(
+      localStorage.getItem(`gym_custom_workouts_${keyToRead}`),
+      [],
+    );
+    const schedule = normalizeSchedule(
+      safeParseJson(
+        localStorage.getItem(`gym_user_schedule_${keyToRead}`),
+        null,
+      ),
+    );
+    const history = safeParseJson(
+      localStorage.getItem(`gym_workout_history_${keyToRead}`),
+      [],
+    );
+    const workoutDates = safeParseJson(
+      localStorage.getItem(`gym_workout_dates_${keyToRead}`),
+      [],
+    );
+    const completedDates = safeParseJson(
+      localStorage.getItem(`gym_completed_dates_${keyToRead}`),
+      [],
+    );
+    const streak = safeParseJson(
+      localStorage.getItem(`gym_week_streak_${keyToRead}`),
+      {},
+    );
+    const cachedAtt = safeParseJson(
+      localStorage.getItem(`gym_attendance_${keyToRead}`),
+      [],
+    );
+    const checkedInLocal =
+      Array.isArray(cachedAtt) &&
+      cachedAtt.some((item) => item.date === todayStr);
 
-      const todayCountInHistory = Array.isArray(history)
-        ? history.filter((item) => item.isoDate === todayStr).length
-        : 0;
+    const todayCountInHistory = Array.isArray(history)
+      ? history.filter(
+          (item) => item.isoDate === todayStr && isCountableWorkoutLog(item),
+        ).length
+      : 0;
 
-      const isLockedDoneToday =
-        (Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
+    let isManuallyUncompleted = false;
+    try {
+      isManuallyUncompleted =
+        localStorage.getItem(`gym_manual_uncompleted_date_${keyToRead}`) ===
+        todayStr;
+    } catch {
+      isManuallyUncompleted = false;
+    }
+
+    const isLockedDoneToday =
+      !isManuallyUncompleted &&
+      ((Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
         (Array.isArray(completedDates) && completedDates.includes(todayStr)) ||
-        todayCountInHistory >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
-        Boolean(streak[todayShortKey]);
+        todayCountInHistory >= AUTO_COMPLETE_WORKOUT_THRESHOLD);
 
-      setFavorites(fav && typeof fav === "object" ? fav : {});
-      setCustomWorkouts(Array.isArray(custom) ? custom : []);
-      setUserSchedule(schedule);
-      setWorkoutHistory(Array.isArray(history) ? history : []);
-      setHasCheckedInToday(checkedInLocal);
-      setIsTodayCompleted(isLockedDoneToday);
+    setFavorites(fav && typeof fav === "object" ? fav : {});
+    setCustomWorkouts(Array.isArray(custom) ? custom : []);
+    setUserSchedule(schedule);
+    setWorkoutHistory(Array.isArray(history) ? history : []);
+    setHasCheckedInToday(checkedInLocal);
+    setIsTodayCompleted(isLockedDoneToday);
 
-      return { fav, custom, schedule, history, streak };
-    },
-    [todayShortKey],
-  );
+    return { fav, custom, schedule, history, streak };
+  }, []);
 
   const resetTransientUiState = useCallback(() => {
     setShowCompleteTodayModal(false);
+    setAutoCompleteBanner("");
+    setShowHistoryModal(false);
+    setShowScheduleModal(false);
+    setShowCustomModal(false);
+    setIsTypeDropdownOpen(false);
+    setIsCategoryDropdownOpen(false);
+    setIsExerciseDropdownOpen(false);
+    setOpenPhasePicker(null);
+    setSearchQuery("");
+    setIsFavoritesOnly(false);
+    setSelectedTypeFilter("Semua");
+    setCustomTitle("");
+    setCustomTarget(getDefaultTargetByCategory("Chest"));
+    setCustomScheduleDays([]);
+    setAddToScheduleDirect(false);
+    setIsManualExerciseInput(false);
+    setStartingWorkoutId(null);
+    setIsUpdatingTodayStatus(false);
+    setIsSavingSession(false);
+    setIsSavingAndAdvancing(false);
     setSelectedWorkout(null);
     setIsPlayingVideo(false);
     setVideoError(false);
     setScheduleTargetWorkout(null);
     setActiveScheduleDay(null);
     setTimerWarning("");
+    setWorkoutNote("");
+    setSetsData(DEFAULT_SETS_TEMPLATE());
+    setSessionTime(0);
+    setCardioTime(0);
+    setDefaultRestTime(180);
+    setRestTime(180);
+    setLockedCalories(null);
+    setOtherRounds(0);
+    setTwisterReps(0);
     setIsSessionRunning(false);
     setIsCardioRunning(false);
     setIsResting(false);
@@ -1470,7 +1824,14 @@ export default function Training({
     cardioBaseSecondsRef.current = 0;
     cardioStartedAtRef.current = null;
     restEndAtRef.current = null;
+    sessionTimeRef.current = 0;
+    cardioTimeRef.current = 0;
+    restTimeRef.current = 180;
+    isSavingLockRef.current = false;
+    skipDraftPersistRef.current = false;
+    completeWorkflowLockRef.current = { key: "", ts: 0 };
     hasRestoredSessionForKeyRef.current = "";
+    manualUncompletedDateRef.current = "";
   }, []);
 
   const latestLoadHelpersRef = useRef({
@@ -1481,6 +1842,8 @@ export default function Training({
     resetTransientUiState,
     writeSharedLocalJson,
     completeTodayWorkoutWorkflow,
+    getManualUncompletedDate,
+    setManualUncompletedDate,
   });
 
   useEffect(() => {
@@ -1492,6 +1855,8 @@ export default function Training({
       resetTransientUiState,
       writeSharedLocalJson,
       completeTodayWorkoutWorkflow,
+      getManualUncompletedDate,
+      setManualUncompletedDate,
     };
   });
 
@@ -1506,13 +1871,19 @@ export default function Training({
       isFetchingUid = targetKey;
 
       const {
-        todayShortKey: curTodayShortKey,
         checkLocalAttendanceToday: curCheckLocalAtt,
         applyLocalTrainingCache: curApplyCache,
         restoreActiveSessionForKey: curRestoreSession,
+        resetTransientUiState: curResetUi,
         writeSharedLocalJson: curWriteLocal,
         completeTodayWorkoutWorkflow: curCompleteWorkflow,
+        getManualUncompletedDate: curGetManualUncompletedDate,
+        setManualUncompletedDate: curSetManualUncompletedDate,
       } = latestLoadHelpersRef.current;
+
+      if (activeAuthUidRef.current && activeAuthUidRef.current !== uid) {
+        curResetUi();
+      }
 
       if (!uid) {
         setAuthUserId(null);
@@ -1548,7 +1919,7 @@ export default function Training({
               .maybeSingle(),
             supabase
               .from("workout_progress_logs")
-              .select("id, exercise")
+              .select("id, exercise, category, sets")
               .eq("user_id", uid)
               .eq("workout_date", todayStr),
             supabase
@@ -1562,6 +1933,31 @@ export default function Training({
 
         if (!isMounted) return;
 
+        if (trainingRes.error) {
+          console.error(
+            "Gagal memuat user_training_data:",
+            trainingRes.error.message,
+          );
+        }
+        if (homeRes.error) {
+          console.error(
+            "Gagal memuat user_home_states:",
+            homeRes.error.message,
+          );
+        }
+        if (todayProgressRes.error) {
+          console.error(
+            "Gagal memuat workout_progress_logs:",
+            todayProgressRes.error.message,
+          );
+        }
+        if (attendanceRes.error) {
+          console.error(
+            "Gagal memuat gym_attendance_logs:",
+            attendanceRes.error.message,
+          );
+        }
+
         const hasCloudCheckInToday = Boolean(attendanceRes?.data?.id);
         const hasLocalCheckInToday = curCheckLocalAtt(uid);
         setHasCheckedInToday(hasCloudCheckInToday || hasLocalCheckInToday);
@@ -1571,7 +1967,9 @@ export default function Training({
         const todayProgressRows = Array.isArray(todayProgressRes.data)
           ? todayProgressRes.data
           : [];
-        const cloudTodayProgressCount = todayProgressRows.length;
+        const cloudTodayProgressCount = todayProgressRows.filter(
+          isCountableProgressRow,
+        ).length;
         const hasManualSummaryLogToday = todayProgressRows.some(
           (row) => row.exercise === "Sesi Latihan Harian Selesai",
         );
@@ -1587,12 +1985,12 @@ export default function Training({
           localStorage.getItem(`gym_workout_dates_${uidKey}`),
           [],
         );
-        const hasSameDayTrainingStreak =
-          Boolean(data?.week_streak?.[curTodayShortKey]) &&
-          Boolean(data?.updated_at) &&
-          getLocalDateKey(new Date(data.updated_at)) === todayStr;
+        const isManuallyUncompleted =
+          curGetManualUncompletedDate(uid) === todayStr;
 
-        if (data) {
+        if (trainingRes.error) {
+          // Jangan timpa cloud dengan cache lokal jika SELECT gagal
+        } else if (data) {
           const finalFav =
             data.favorites && typeof data.favorites === "object"
               ? data.favorites
@@ -1606,17 +2004,17 @@ export default function Training({
           ).sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0));
 
           const historyTodayCount = finalHistory.filter(
-            (item) => item.isoDate === todayStr,
+            (item) => item.isoDate === todayStr && isCountableWorkoutLog(item),
           ).length;
 
           const isDoneToday =
             cloudWorkoutDates.includes(todayStr) ||
-            localCompletedDates.includes(todayStr) ||
-            localWorkoutDates.includes(todayStr) ||
-            hasManualSummaryLogToday ||
-            hasSameDayTrainingStreak ||
-            cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
-            historyTodayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD;
+            (!isManuallyUncompleted &&
+              (localCompletedDates.includes(todayStr) ||
+                localWorkoutDates.includes(todayStr) ||
+                hasManualSummaryLogToday ||
+                cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
+                historyTodayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD));
 
           const mergedDates = isDoneToday
             ? Array.from(
@@ -1649,38 +2047,66 @@ export default function Training({
           curWriteLocal("gym_custom_workouts", finalCustom, uid);
           curWriteLocal("gym_user_schedule", finalSchedule, uid);
           curWriteLocal("gym_workout_history", finalHistory, uid);
-          curWriteLocal("gym_workout_dates", mergedDates, uid);
-          curWriteLocal("gym_completed_dates", mergedDates, uid);
-          curWriteLocal("gym_week_streak", finalStreak, uid);
 
-          if (isDoneToday && !cloudWorkoutDates.includes(todayStr)) {
-            await curCompleteWorkflow(true, {
-              fromDailyButton: false,
-            });
+          if (!homeRes.error) {
+            if (cloudWorkoutDates.includes(todayStr) && isManuallyUncompleted) {
+              curSetManualUncompletedDate("", uid);
+            }
+            curWriteLocal("gym_workout_dates", mergedDates, uid);
+            curWriteLocal("gym_completed_dates", mergedDates, uid);
+            curWriteLocal("gym_week_streak", finalStreak, uid);
+
+            if (isDoneToday && !cloudWorkoutDates.includes(todayStr)) {
+              await curCompleteWorkflow(true, {
+                fromDailyButton: false,
+              });
+            }
           }
         } else {
           const isDoneToday =
             cloudWorkoutDates.includes(todayStr) ||
-            localCompletedDates.includes(todayStr) ||
-            localWorkoutDates.includes(todayStr) ||
-            hasManualSummaryLogToday ||
-            cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD;
+            (!isManuallyUncompleted &&
+              (localCompletedDates.includes(todayStr) ||
+                localWorkoutDates.includes(todayStr) ||
+                hasManualSummaryLogToday ||
+                cloudTodayProgressCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD));
           setIsTodayCompleted(isDoneToday);
 
-          await supabase.from("user_training_data").upsert(
-            {
-              user_id: uid,
-              favorites: localCache.fav,
-              custom_workouts: localCache.custom,
-              user_schedule: localCache.schedule,
-              workout_history: localCache.history,
-              week_streak: localCache.streak,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: "user_id" },
-          );
+          if (
+            !homeRes.error &&
+            cloudWorkoutDates.includes(todayStr) &&
+            isManuallyUncompleted
+          ) {
+            curSetManualUncompletedDate("", uid);
+          }
 
-          if (isDoneToday && !cloudWorkoutDates.includes(todayStr)) {
+          const { error: initError } = await supabase
+            .from("user_training_data")
+            .upsert(
+              {
+                user_id: uid,
+                favorites: localCache.fav,
+                custom_workouts: localCache.custom,
+                user_schedule: localCache.schedule,
+                workout_history: localCache.history,
+                week_streak: localCache.streak,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: "user_id" },
+            );
+
+          if (initError) {
+            console.error(
+              "Gagal inisialisasi user_training_data:",
+              initError.message,
+            );
+          }
+
+          if (
+            !homeRes.error &&
+            isDoneToday &&
+            !cloudWorkoutDates.includes(todayStr)
+          ) {
             await curCompleteWorkflow(true, {
               fromDailyButton: false,
             });
@@ -1748,35 +2174,36 @@ export default function Training({
 
       const todayStr = getLocalDateKey();
       const keys = getKeyVariants();
-      const isDone = keys.some((k) => {
-        const workoutDates = safeParseJson(
-          localStorage.getItem(`gym_workout_dates_${k}`),
-          [],
-        );
-        const completedDates = safeParseJson(
-          localStorage.getItem(`gym_completed_dates_${k}`),
-          [],
-        );
-        const streak = safeParseJson(
-          localStorage.getItem(`gym_week_streak_${k}`),
-          {},
-        );
-        const history = safeParseJson(
-          localStorage.getItem(`gym_workout_history_${k}`),
-          [],
-        );
-        const todayHistCount = Array.isArray(history)
-          ? history.filter((item) => item.isoDate === todayStr).length
-          : 0;
+      const isManuallyUncompleted = getManualUncompletedDate() === todayStr;
+      const isDone =
+        !isManuallyUncompleted &&
+        keys.some((k) => {
+          const workoutDates = safeParseJson(
+            localStorage.getItem(`gym_workout_dates_${k}`),
+            [],
+          );
+          const completedDates = safeParseJson(
+            localStorage.getItem(`gym_completed_dates_${k}`),
+            [],
+          );
+          const history = safeParseJson(
+            localStorage.getItem(`gym_workout_history_${k}`),
+            [],
+          );
+          const todayHistCount = Array.isArray(history)
+            ? history.filter(
+                (item) =>
+                  item.isoDate === todayStr && isCountableWorkoutLog(item),
+              ).length
+            : 0;
 
-        return (
-          (Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
-          (Array.isArray(completedDates) &&
-            completedDates.includes(todayStr)) ||
-          todayHistCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD ||
-          Boolean(streak[todayShortKey])
-        );
-      });
+          return (
+            (Array.isArray(workoutDates) && workoutDates.includes(todayStr)) ||
+            (Array.isArray(completedDates) &&
+              completedDates.includes(todayStr)) ||
+            todayHistCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD
+          );
+        });
       setIsTodayCompleted(isDone);
     };
     window.addEventListener("storage", syncTodayStatus);
@@ -1791,17 +2218,19 @@ export default function Training({
     };
   }, [
     getKeyVariants,
-    todayShortKey,
+    getManualUncompletedDate,
     checkLocalAttendanceToday,
     verifyCheckedInToday,
   ]);
 
   useEffect(() => {
     const todayStr = getLocalDateKey();
-    if (manualUncompletedDateRef.current === todayStr) return;
+    if (getManualUncompletedDate() === todayStr) return;
 
     const todayCount = Array.isArray(workoutHistory)
-      ? workoutHistory.filter((item) => item.isoDate === todayStr).length
+      ? workoutHistory.filter(
+          (item) => item.isoDate === todayStr && isCountableWorkoutLog(item),
+        ).length
       : 0;
 
     if (todayCount >= AUTO_COMPLETE_WORKOUT_THRESHOLD && !isTodayCompleted) {
@@ -1811,9 +2240,18 @@ export default function Training({
         `🎉 ${todayCount} latihan hari ini selesai! Status latihan otomatis ditandai selesai di Beranda & jam keluar absensi gym tercatat.`,
       );
     }
-  }, [workoutHistory, isTodayCompleted, completeTodayWorkoutWorkflow]);
+  }, [
+    workoutHistory,
+    isTodayCompleted,
+    completeTodayWorkoutWorkflow,
+    getManualUncompletedDate,
+  ]);
 
   const handleConfirmToggleCompleteToday = async () => {
+    if (isSuspended) {
+      if (setActiveMenu) setActiveMenu("Attendance");
+      return;
+    }
     if (!isVip) {
       if (onRestrictedClick) onRestrictedClick();
       return;
@@ -1853,9 +2291,27 @@ export default function Training({
     return "non_cardio";
   };
 
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
+
   const playBeepSound = () => {
     try {
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const audioCtx = audioCtxRef.current;
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+
       const playSingleBeep = (freq, startTime, duration) => {
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
@@ -1965,12 +2421,57 @@ export default function Training({
       .padStart(2, "0")}`;
   };
 
+  const getUserWeightKg = () => {
+    const candidatePrefixes = [
+      "gym_nutrition",
+      "gym_nutrition_profile",
+      "gym_nutrition_data",
+      "gym_user_profile",
+      "gym_body_weight",
+    ];
+    for (const k of getKeyVariants()) {
+      for (const prefix of candidatePrefixes) {
+        try {
+          const raw = localStorage.getItem(`${prefix}_${k}`);
+          if (!raw) continue;
+          const parsed = safeParseJson(raw, null);
+          const rawCandidate =
+            typeof parsed === "number"
+              ? parsed
+              : (parsed?.profile?.weight ??
+                parsed?.profile?.weightKg ??
+                parsed?.weight ??
+                parsed?.weightKg ??
+                parsed?.currentWeight ??
+                parsed?.bodyWeight ??
+                (typeof parsed === "string" ? parsed : raw));
+          const candidate =
+            typeof rawCandidate === "number"
+              ? rawCandidate
+              : typeof rawCandidate === "string"
+                ? Number(rawCandidate.trim().replace(",", "."))
+                : NaN;
+          if (
+            Number.isFinite(candidate) &&
+            candidate >= 25 &&
+            candidate <= 250
+          ) {
+            return candidate;
+          }
+        } catch {
+          // Lanjutkan ke kandidat berikutnya
+        }
+      }
+    }
+    return 60;
+  };
+
   const calculateCalories = (overrideSeconds = null) => {
     if (!selectedWorkout) return 0;
     const effectiveSeconds =
       typeof overrideSeconds === "number" ? overrideSeconds : cardioTime;
     const minutes = effectiveSeconds / 60;
-    const userWeightKg = 60;
+    const userWeightKg = getUserWeightKg();
 
     if (selectedWorkout.id === 1) {
       let met = 3.0;
@@ -2197,10 +2698,11 @@ export default function Training({
       notifySyncEvents();
     }
 
-    syncTrainingDataToCloud({
-      custom_workouts: updatedCustom,
-      user_schedule: nextScheduleForCloud,
-    });
+    const cloudOverrides = { custom_workouts: updatedCustom };
+    if (addToScheduleDirect && customScheduleDays.length > 0) {
+      cloudOverrides.user_schedule = nextScheduleForCloud;
+    }
+    syncTrainingDataToCloud(cloudOverrides);
 
     setCustomTitle("");
     setCustomTarget(getDefaultTargetByCategory("Chest"));
@@ -2251,6 +2753,7 @@ export default function Training({
         : sessionTime;
       sessionBaseSecondsRef.current = elapsed;
       sessionStartedAtRef.current = null;
+      sessionTimeRef.current = elapsed;
       setSessionTime(elapsed);
       setIsSessionRunning(false);
     } else {
@@ -2263,14 +2766,17 @@ export default function Training({
   const handleResetSessionTimer = () => {
     sessionBaseSecondsRef.current = 0;
     sessionStartedAtRef.current = null;
+    sessionTimeRef.current = 0;
     setSessionTime(0);
     setIsSessionRunning(false);
     setTimerWarning("");
     if (!setsData.some((s) => s.completed)) {
       restEndAtRef.current = null;
+      restTimeRef.current = defaultRestTime;
       setIsResting(false);
       setRestTime(defaultRestTime);
     }
+    setDraftRevision((v) => v + 1);
   };
 
   const handleToggleCardio = () => {
@@ -2284,6 +2790,7 @@ export default function Training({
         : cardioTime;
       cardioBaseSecondsRef.current = elapsed;
       cardioStartedAtRef.current = null;
+      cardioTimeRef.current = elapsed;
       setCardioTime(elapsed);
       setLockedCalories(calculateCalories(elapsed));
       setIsCardioRunning(false);
@@ -2298,12 +2805,15 @@ export default function Training({
   const handleResetCardio = () => {
     cardioBaseSecondsRef.current = 0;
     cardioStartedAtRef.current = null;
+    cardioTimeRef.current = 0;
     setCardioTime(0);
     setIsCardioRunning(false);
     setLockedCalories(null);
+    setDraftRevision((v) => v + 1);
   };
 
   const handleSelectRestPreset = (sec) => {
+    restTimeRef.current = sec;
     setDefaultRestTime(sec);
     setRestTime(sec);
     if (isResting) {
@@ -2326,9 +2836,11 @@ export default function Training({
         ? Math.max(0, Math.ceil((restEndAtRef.current - Date.now()) / 1000))
         : restTime;
     const nextSec = currentRemaining + 30;
+    restTimeRef.current = nextSec;
     setRestTime(nextSec);
     restEndAtRef.current = Date.now() + nextSec * 1000;
     setIsResting(true);
+    setDraftRevision((v) => v + 1);
   };
 
   const handleToggleRestTimer = () => {
@@ -2337,6 +2849,7 @@ export default function Training({
         ? Math.max(0, Math.ceil((restEndAtRef.current - Date.now()) / 1000))
         : restTime;
       restEndAtRef.current = null;
+      restTimeRef.current = rem;
       setRestTime(rem);
       setIsResting(false);
       return;
@@ -2351,6 +2864,7 @@ export default function Training({
 
     setTimerWarning("");
     const startSec = restTime > 0 ? restTime : defaultRestTime;
+    restTimeRef.current = startSec;
     setRestTime(startSec);
     restEndAtRef.current = Date.now() + startSec * 1000;
     setIsResting(true);
@@ -2358,8 +2872,10 @@ export default function Training({
 
   const handleResetRestTimer = () => {
     restEndAtRef.current = null;
+    restTimeRef.current = defaultRestTime;
     setIsResting(false);
     setRestTime(defaultRestTime);
+    setDraftRevision((v) => v + 1);
   };
 
   const handleApplyWeightToAllSets = () => {
@@ -2582,9 +3098,16 @@ export default function Training({
 
   // INTI PENYIMPANAN SESI ALAT + AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI KE-4, KE-5, KE-6
   const persistCurrentSession = async () => {
-    if (!selectedWorkout || isSuspended) return;
+    if (!selectedWorkout || isSuspended) return false;
 
     const mode = getWorkoutMode(selectedWorkout);
+    if (mode === "non_cardio" && !setsData.some((s) => s.completed)) {
+      setTimerWarning(
+        "Selesaikan minimal 1 set terlebih dahulu sebelum menyimpan latihan.",
+      );
+      return false;
+    }
+
     const now = new Date();
     const nowMs = now.getTime();
     const isoDate = getLocalDateKey(now);
@@ -2603,6 +3126,7 @@ export default function Training({
         : cardioTime;
 
     const formattedDate = now.toLocaleDateString("id-ID", {
+      timeZone: GYM_TIMEZONE,
       weekday: "long",
       day: "numeric",
       month: "short",
@@ -2625,6 +3149,18 @@ export default function Training({
           : calculateCalories(finalCardioSec);
       durationMinutes = Math.max(1, Math.round(finalCardioSec / 60));
 
+      const cardioMetrics = {};
+      if (selectedWorkout.id === 1 || selectedWorkout.id === 2) {
+        cardioMetrics.speedVal = Number(speedVal);
+        cardioMetrics.inclineVal = Number(inclineVal);
+      } else if (selectedWorkout.id === 20) {
+        const cleanTwisterReps = Math.max(0, Number(twisterReps) || 0);
+        cardioMetrics.twisterReps = cleanTwisterReps;
+        progressReps = Math.max(1, cleanTwisterReps);
+      } else if (selectedWorkout.isCustom) {
+        cardioMetrics.customCardioIntensity = customCardioIntensity;
+      }
+
       recordData = {
         id: nowMs,
         workoutId: selectedWorkout.id,
@@ -2641,6 +3177,7 @@ export default function Training({
         calories: finalCalories,
         setsCompleted: 1,
         totalSets: 1,
+        ...cardioMetrics,
         note: workoutNote || "Sesi kardio selesai.",
       };
     } else if (mode === "other") {
@@ -2744,9 +3281,9 @@ export default function Training({
     const updatedHistory = [
       recordData,
       ...mergedHistoryBase.filter((item) => item.id !== recordData.id),
-    ];
+    ].slice(0, MAX_WORKOUT_HISTORY);
 
-    manualUncompletedDateRef.current = "";
+    setManualUncompletedDate("", activeUid);
     setWorkoutHistory(updatedHistory);
     writeSharedLocalJson("gym_workout_history", updatedHistory, activeUid);
 
@@ -2774,10 +3311,13 @@ export default function Training({
     try {
       getKeyVariants(activeUid).forEach((k) => {
         const progressStorageKey = `gym_progress_logs_${k}`;
-        const existingProgress = safeParseJson(
+        const parsedProgress = safeParseJson(
           localStorage.getItem(progressStorageKey),
           [],
         );
+        const existingProgress = Array.isArray(parsedProgress)
+          ? parsedProgress
+          : [];
         localStorage.setItem(
           progressStorageKey,
           JSON.stringify([progressLogEntry, ...existingProgress]),
@@ -2812,20 +3352,29 @@ export default function Training({
           );
         }
 
-        const { count } = await supabase
+        const { data: todayCloudRows, error: countError } = await supabase
           .from("workout_progress_logs")
-          .select("id", { count: "exact", head: true })
+          .select("id, exercise, category, sets")
           .eq("user_id", activeUid)
           .eq("workout_date", isoDate);
 
-        cloudTodayWorkoutCount = count || 0;
+        if (countError) {
+          console.error(
+            "Gagal menghitung progres hari ini:",
+            countError.message,
+          );
+        } else {
+          cloudTodayWorkoutCount = (
+            Array.isArray(todayCloudRows) ? todayCloudRows : []
+          ).filter(isCountableProgressRow).length;
+        }
       }
     } catch (err) {
       console.error("Gagal sinkronisasi progres ke Supabase:", err);
     }
 
     const localTodayWorkoutCount = updatedHistory.filter(
-      (item) => item.isoDate === isoDate,
+      (item) => item.isoDate === isoDate && isCountableWorkoutLog(item),
     ).length;
     const totalTodayWorkouts = Math.max(
       localTodayWorkoutCount,
@@ -2849,7 +3398,11 @@ export default function Training({
       writeSharedLocalJson("gym_completed_dates", nextDates, activeUid);
 
       try {
-        await completeTodayWorkoutWorkflow(true, { fromDailyButton: false });
+        await completeTodayWorkoutWorkflow(true, {
+          fromDailyButton: false,
+          forceCheckoutUpdate:
+            totalTodayWorkouts > AUTO_COMPLETE_WORKOUT_THRESHOLD,
+        });
       } catch (err) {
         console.error("Gagal update status selesai hari ini:", err);
       }
@@ -2865,6 +3418,8 @@ export default function Training({
         );
       }
     }
+
+    return true;
   };
 
   // SIMPAN & SELESAI LATIHAN
@@ -2872,13 +3427,27 @@ export default function Training({
     if (isSavingLockRef.current || isSavingSession || isSavingAndAdvancing) {
       return;
     }
+    if (
+      getWorkoutMode(selectedWorkout) === "non_cardio" &&
+      !setsData.some((s) => s.completed)
+    ) {
+      setTimerWarning(
+        "Selesaikan minimal 1 set terlebih dahulu sebelum menyimpan latihan.",
+      );
+      return;
+    }
+
     isSavingLockRef.current = true;
     skipDraftPersistRef.current = true;
-    clearActiveSessionStorage();
     setIsSavingSession(true);
 
     try {
-      await withTimeout(persistCurrentSession(), 2500);
+      const saved = await persistCurrentSession();
+      if (!saved) {
+        skipDraftPersistRef.current = false;
+        return;
+      }
+      clearActiveSessionStorage();
 
       sessionBaseSecondsRef.current = 0;
       sessionStartedAtRef.current = null;
@@ -2915,6 +3484,15 @@ export default function Training({
     ) {
       return;
     }
+    if (
+      getWorkoutMode(selectedWorkout) === "non_cardio" &&
+      !setsData.some((s) => s.completed)
+    ) {
+      setTimerWarning(
+        "Selesaikan minimal 1 set terlebih dahulu sebelum lanjut ke gerakan berikutnya.",
+      );
+      return;
+    }
 
     const nextWorkoutData =
       customWorkouts.find(
@@ -2928,11 +3506,15 @@ export default function Training({
 
     isSavingLockRef.current = true;
     skipDraftPersistRef.current = true;
-    clearActiveSessionStorage();
     setIsSavingAndAdvancing(true);
 
     try {
-      await withTimeout(persistCurrentSession(), 2500);
+      const saved = await persistCurrentSession();
+      if (!saved) {
+        skipDraftPersistRef.current = false;
+        return;
+      }
+      clearActiveSessionStorage();
 
       skipDraftPersistRef.current = false;
       await handleStartWorkout(nextWorkoutData, nextDayData, {
@@ -4866,8 +5448,15 @@ export default function Training({
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            disabled={isVip && (!hasCheckedInToday || isUpdatingTodayStatus)}
+            disabled={
+              isVip &&
+              (isSuspended || !hasCheckedInToday || isUpdatingTodayStatus)
+            }
             onClick={() => {
+              if (isSuspended) {
+                if (setActiveMenu) setActiveMenu("Attendance");
+                return;
+              }
               if (!isVip) {
                 if (onRestrictedClick) onRestrictedClick();
                 return;
