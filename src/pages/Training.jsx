@@ -1,4 +1,10 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { supabase } from "../lib/supabaseClient";
 
 const DAYS_OF_WEEK = [
@@ -14,6 +20,8 @@ const SHORT_DAYS_MAP = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const STREAK_SHORT_DAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
 const AUTO_COMPLETE_WORKOUT_THRESHOLD = 3;
 const MAX_WORKOUT_HISTORY = 200;
+const MAX_ALLOWED_MISSED_DAYS = 3;
+const DAYS_PER_FIRE_COLOR = 7;
 const GYM_TIMEZONE = "Asia/Jakarta";
 
 const MUSCLE_CATEGORIES = [
@@ -356,6 +364,77 @@ const parseLocalDateStr = (dateStr) => {
   return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
 };
 
+const normalizeToLocalDateStr = (rawValue) => {
+  if (!rawValue) return null;
+  if (rawValue instanceof Date && !Number.isNaN(rawValue.getTime())) {
+    return getLocalDateKey(rawValue);
+  }
+  const str = String(rawValue).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) return getLocalDateKey(parsed);
+  return null;
+};
+
+const isSundayDateStr = (dateStr) =>
+  parseLocalDateStr(dateStr).getUTCDay() === 0;
+
+const countMissedWorkoutDaysBetween = (earlierDateStr, laterDateStr) => {
+  const cursor = parseLocalDateStr(earlierDateStr);
+  const end = parseLocalDateStr(laterDateStr);
+  cursor.setUTCDate(cursor.getUTCDate() + 1);
+  let missed = 0;
+  while (cursor < end) {
+    if (cursor.getUTCDay() !== 0) missed++;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return missed;
+};
+
+const calculateFireStreak = (
+  workoutDates,
+  todayDate = new Date(),
+  streakFloorDate = null,
+) => {
+  if (!Array.isArray(workoutDates) || workoutDates.length === 0) return 0;
+  const todayStr = getLocalDateKey(todayDate);
+  const normFloor = normalizeToLocalDateStr(streakFloorDate);
+  const uniqueSorted = Array.from(
+    new Set(
+      workoutDates
+        .map(normalizeToLocalDateStr)
+        .filter(
+          (d) =>
+            d &&
+            d <= todayStr &&
+            !isSundayDateStr(d) &&
+            (!normFloor || d >= normFloor),
+        ),
+    ),
+  ).sort();
+
+  if (uniqueSorted.length === 0) return 0;
+
+  const latestDateStr = uniqueSorted[uniqueSorted.length - 1];
+  if (
+    countMissedWorkoutDaysBetween(latestDateStr, todayStr) >=
+    MAX_ALLOWED_MISSED_DAYS
+  ) {
+    return 0;
+  }
+
+  let streak = 1;
+  for (let i = uniqueSorted.length - 1; i > 0; i--) {
+    const gap = countMissedWorkoutDaysBetween(
+      uniqueSorted[i - 1],
+      uniqueSorted[i],
+    );
+    if (gap < MAX_ALLOWED_MISSED_DAYS) streak++;
+    else break;
+  }
+  return streak;
+};
+
 const getMondayWeekId = (date = new Date()) => {
   const { year, month, day, dayIndex } = getWibParts(date);
   const diffToMonday = dayIndex === 0 ? -6 : 1 - dayIndex;
@@ -419,7 +498,6 @@ const mapWorkoutToProgressCategory = (workout) => {
   if (
     workout.id === 1 ||
     workout.id === 2 ||
-    workout.id === 20 ||
     workout.sessionType === "cardio" ||
     workout.category === "Cardio"
   ) {
@@ -517,7 +595,9 @@ export default function Training({
   onRestrictedClick,
   setActiveMenu,
 }) {
-  const dayIdxNow = getWibParts().dayIndex;
+  const [dateTick, setDateTick] = useState(() => getLocalDateKey());
+  const lastDateRef = useRef(getLocalDateKey());
+  const dayIdxNow = useMemo(() => getWibParts().dayIndex, [dateTick]);
   const todayShortKey = SHORT_DAYS_MAP[dayIdxNow];
   const todayIndonesianDay =
     dayIdxNow === 0 ? "Minggu" : DAYS_OF_WEEK[dayIdxNow - 1];
@@ -615,9 +695,15 @@ export default function Training({
       : 0;
     let isManuallyUncompleted = false;
     try {
+      const uncheckedList = safeParseJson(
+        localStorage.getItem(`gym_manual_unchecked_${initialKey}`),
+        [],
+      );
       isManuallyUncompleted =
         localStorage.getItem(`gym_manual_uncompleted_date_${initialKey}`) ===
-        todayStr;
+          todayStr ||
+        (Array.isArray(uncheckedList) &&
+          uncheckedList.map(normalizeToLocalDateStr).includes(todayStr));
     } catch {
       isManuallyUncompleted = false;
     }
@@ -634,29 +720,27 @@ export default function Training({
   const manualUncompletedDateRef = useRef("");
   const completeWorkflowLockRef = useRef({ key: "", ts: 0 });
 
-  const getManualUncompletedDate = useCallback(
-    (explicitUid = null) => {
-      const variants = getKeyVariants(explicitUid);
-      for (const k of variants) {
-        try {
-          const val = localStorage.getItem(`gym_manual_uncompleted_date_${k}`);
-          if (val) return val;
-        } catch {
-          return manualUncompletedDateRef.current || "";
-        }
-      }
-      return manualUncompletedDateRef.current || "";
-    },
-    [getKeyVariants],
-  );
-
-  const setManualUncompletedDate = useCallback(
-    (dateStr, explicitUid = null) => {
-      manualUncompletedDateRef.current = dateStr || "";
+  const syncManualUncheckedCache = useCallback(
+    (dateList, explicitUid = null) => {
+      const todayStr = getLocalDateKey();
+      const cleanList = Array.from(
+        new Set(
+          (Array.isArray(dateList) ? dateList : [])
+            .map(normalizeToLocalDateStr)
+            .filter(Boolean),
+        ),
+      ).sort();
+      manualUncompletedDateRef.current = cleanList.includes(todayStr)
+        ? todayStr
+        : "";
       getKeyVariants(explicitUid).forEach((k) => {
         try {
-          if (dateStr) {
-            localStorage.setItem(`gym_manual_uncompleted_date_${k}`, dateStr);
+          localStorage.setItem(
+            `gym_manual_unchecked_${k}`,
+            JSON.stringify(cleanList),
+          );
+          if (cleanList.includes(todayStr)) {
+            localStorage.setItem(`gym_manual_uncompleted_date_${k}`, todayStr);
           } else {
             localStorage.removeItem(`gym_manual_uncompleted_date_${k}`);
           }
@@ -666,6 +750,81 @@ export default function Training({
       });
     },
     [getKeyVariants],
+  );
+
+  const syncStreakFloorCache = useCallback(
+    (floorDate, explicitUid = null) => {
+      const normalized = normalizeToLocalDateStr(floorDate);
+      getKeyVariants(explicitUid).forEach((k) => {
+        try {
+          if (normalized) {
+            localStorage.setItem(`gym_streak_floor_${k}`, normalized);
+          } else {
+            localStorage.removeItem(`gym_streak_floor_${k}`);
+          }
+        } catch {
+          // Abaikan jika storage penuh
+        }
+      });
+    },
+    [getKeyVariants],
+  );
+
+  const getManualUncompletedDate = useCallback(
+    (explicitUid = null) => {
+      const todayStr = getLocalDateKey();
+      const variants = getKeyVariants(explicitUid);
+      for (const k of variants) {
+        try {
+          const arr = safeParseJson(
+            localStorage.getItem(`gym_manual_unchecked_${k}`),
+            [],
+          );
+          if (
+            Array.isArray(arr) &&
+            arr.map(normalizeToLocalDateStr).includes(todayStr)
+          ) {
+            return todayStr;
+          }
+          const val = localStorage.getItem(`gym_manual_uncompleted_date_${k}`);
+          if (val === todayStr) return val;
+        } catch {
+          return manualUncompletedDateRef.current || "";
+        }
+      }
+      return manualUncompletedDateRef.current === todayStr ? todayStr : "";
+    },
+    [getKeyVariants],
+  );
+
+  const setManualUncompletedDate = useCallback(
+    (dateStr, explicitUid = null) => {
+      const todayStr = getLocalDateKey();
+      const normalized = normalizeToLocalDateStr(dateStr);
+      const variants = getKeyVariants(explicitUid);
+      const merged = new Set();
+      variants.forEach((k) => {
+        const arr = safeParseJson(
+          localStorage.getItem(`gym_manual_unchecked_${k}`),
+          [],
+        );
+        if (Array.isArray(arr)) {
+          arr
+            .map(normalizeToLocalDateStr)
+            .filter(Boolean)
+            .forEach((d) => {
+              merged.add(d);
+            });
+        }
+      });
+      if (normalized) {
+        merged.add(normalized);
+      } else {
+        merged.delete(todayStr);
+      }
+      syncManualUncheckedCache(Array.from(merged), explicitUid);
+    },
+    [getKeyVariants, syncManualUncheckedCache],
   );
 
   // State Latihan Lainnya (Custom Exercises / Variasi Gerakan)
@@ -1155,12 +1314,20 @@ export default function Training({
     };
   }, [isSessionRunning, isCardioRunning, isResting, persistActiveSessionDraft]);
 
-  const notifySyncEvents = () => {
+  const notifySyncEvents = ({ workoutCompleted = false } = {}) => {
     window.dispatchEvent(
       new CustomEvent("storage", { detail: { source: "training" } }),
     );
-    window.dispatchEvent(new Event("gym_home_sync"));
-    window.dispatchEvent(new Event("gym_workout_completed"));
+    window.dispatchEvent(
+      new CustomEvent("gym_home_sync", { detail: { source: "training" } }),
+    );
+    if (workoutCompleted) {
+      window.dispatchEvent(
+        new CustomEvent("gym_workout_completed", {
+          detail: { source: "training" },
+        }),
+      );
+    }
   };
 
   const syncTrainingDataToCloud = useCallback(
@@ -1253,7 +1420,7 @@ export default function Training({
           const { data: existingHomeForSchedule, error: fetchHomeErr } =
             await supabase
               .from("user_home_states")
-              .select("user_id, updated_at")
+              .select("user_id, water_date, updated_at")
               .eq("user_id", targetUserId)
               .maybeSingle();
 
@@ -1263,13 +1430,10 @@ export default function Training({
               fetchHomeErr.message,
             );
           } else if (existingHomeForSchedule) {
-            const existingUpdatedDate = existingHomeForSchedule.updated_at
-              ? new Date(existingHomeForSchedule.updated_at)
-              : null;
-            const isExistingFromPreviousDay =
-              existingUpdatedDate &&
-              !Number.isNaN(existingUpdatedDate.getTime()) &&
-              getLocalDateKey(existingUpdatedDate) !== todayStr;
+            const existingWaterDate = normalizeToLocalDateStr(
+              existingHomeForSchedule.water_date ||
+                existingHomeForSchedule.updated_at,
+            );
             const localWaterDate = localStorage.getItem(
               `gym_water_date_${activeKey}`,
             );
@@ -1278,8 +1442,13 @@ export default function Training({
               user_schedule: cleanOverrides.user_schedule,
               updated_at: nowIso,
             };
-            if (isExistingFromPreviousDay && localWaterDate !== todayStr) {
+            if (
+              existingWaterDate &&
+              existingWaterDate !== todayStr &&
+              localWaterDate !== todayStr
+            ) {
               scheduleUpdatePayload.water_intake = 0;
+              scheduleUpdatePayload.water_date = todayStr;
               localStorage.setItem(`gym_water_intake_${activeKey}`, "0");
               localStorage.setItem(`gym_water_date_${activeKey}`, todayStr);
             }
@@ -1301,6 +1470,24 @@ export default function Training({
               [],
             );
             const safeDates = Array.isArray(localDates) ? localDates : [];
+            const localFloor = normalizeToLocalDateStr(
+              localStorage.getItem(`gym_streak_floor_${activeKey}`),
+            );
+            const localManualRaw = safeParseJson(
+              localStorage.getItem(`gym_manual_unchecked_${activeKey}`),
+              [],
+            );
+            const localManual = Array.isArray(localManualRaw)
+              ? localManualRaw.map(normalizeToLocalDateStr).filter(Boolean)
+              : [];
+            const fireDays = calculateFireStreak(
+              safeDates,
+              new Date(),
+              localFloor,
+            );
+            const nextVipStreak = isVip
+              ? Math.ceil(fireDays / DAYS_PER_FIRE_COLOR)
+              : 0;
 
             const { error: scheduleUpsertError } = await supabase
               .from("user_home_states")
@@ -1308,12 +1495,16 @@ export default function Training({
                 {
                   user_id: targetUserId,
                   water_intake: 0,
+                  water_date: todayStr,
                   target_water: 2500,
                   week_streak: deriveWeekStreakFromDates(safeDates),
                   week_streak_id: getMondayWeekId(),
                   workout_dates: safeDates,
                   user_schedule: cleanOverrides.user_schedule,
-                  vip_streak: 0,
+                  is_vip: Boolean(isVip),
+                  vip_streak: nextVipStreak,
+                  streak_floor_date: localFloor || null,
+                  manual_unchecked_dates: localManual,
                   updated_at: nowIso,
                 },
                 { onConflict: "user_id" },
@@ -1331,7 +1522,7 @@ export default function Training({
         console.error("Gagal sinkronisasi data Training ke Supabase:", err);
       }
     },
-    [authUserId, userId],
+    [authUserId, userId, isVip],
   );
 
   const updateAttendanceCheckoutAfterWorkout = useCallback(
@@ -1499,7 +1690,9 @@ export default function Training({
           const { data: existingHome, error: existingHomeError } =
             await supabase
               .from("user_home_states")
-              .select("user_id, workout_dates, updated_at")
+              .select(
+                "user_id, workout_dates, water_date, is_vip, streak_floor_date, manual_unchecked_dates, updated_at",
+              )
               .eq("user_id", activeUid)
               .maybeSingle();
 
@@ -1532,13 +1725,69 @@ export default function Training({
             );
             writeSharedLocalJson("gym_week_streak", finalWeekStreak, activeUid);
 
-            const existingUpdatedDate = existingHome?.updated_at
-              ? new Date(existingHome.updated_at)
-              : null;
-            const isExistingFromPreviousDay =
-              existingUpdatedDate &&
-              !Number.isNaN(existingUpdatedDate.getTime()) &&
-              getLocalDateKey(existingUpdatedDate) !== todayStr;
+            const localManualRaw = safeParseJson(
+              localStorage.getItem(`gym_manual_unchecked_${activeKey}`),
+              [],
+            );
+            const baseManualSet = new Set(
+              (Array.isArray(existingHome?.manual_unchecked_dates)
+                ? existingHome.manual_unchecked_dates
+                : Array.isArray(localManualRaw)
+                  ? localManualRaw
+                  : []
+              )
+                .map(normalizeToLocalDateStr)
+                .filter(Boolean),
+            );
+            if (shouldComplete) {
+              baseManualSet.delete(todayStr);
+            } else {
+              baseManualSet.add(todayStr);
+            }
+            const nextManualUnchecked = Array.from(baseManualSet).sort();
+            syncManualUncheckedCache(nextManualUnchecked, activeUid);
+
+            const prevFloor = existingHome
+              ? normalizeToLocalDateStr(existingHome.streak_floor_date)
+              : normalizeToLocalDateStr(
+                  localStorage.getItem(`gym_streak_floor_${activeKey}`),
+                );
+            const prevFire = calculateFireStreak(cloudDates, now, prevFloor);
+            const nextFireWithPrevFloor = calculateFireStreak(
+              mergedCloudDates,
+              now,
+              prevFloor,
+            );
+            let nextStreakFloor = prevFloor;
+            if (shouldComplete && prevFire === 0) {
+              nextStreakFloor = todayStr;
+            } else if (!shouldComplete && nextFireWithPrevFloor === 0) {
+              nextStreakFloor = null;
+            }
+            syncStreakFloorCache(nextStreakFloor, activeUid);
+
+            const effectiveVip =
+              existingHome && typeof existingHome.is_vip === "boolean"
+                ? existingHome.is_vip
+                : Boolean(isVip);
+            const nextFireFinal = calculateFireStreak(
+              mergedCloudDates,
+              now,
+              nextStreakFloor,
+            );
+            const nextVipStreak = effectiveVip
+              ? Math.ceil(nextFireFinal / DAYS_PER_FIRE_COLOR)
+              : 0;
+            getKeyVariants(activeUid).forEach((k) => {
+              localStorage.setItem(
+                `gym_vip_streak_${k}`,
+                String(nextVipStreak),
+              );
+            });
+
+            const existingWaterDate = normalizeToLocalDateStr(
+              existingHome?.water_date || existingHome?.updated_at,
+            );
             const localWaterDate = localStorage.getItem(
               `gym_water_date_${activeKey}`,
             );
@@ -1547,10 +1796,19 @@ export default function Training({
               week_streak: finalWeekStreak,
               week_streak_id: currentWeekId,
               workout_dates: mergedCloudDates,
+              is_vip: effectiveVip,
+              vip_streak: nextVipStreak,
+              streak_floor_date: nextStreakFloor || null,
+              manual_unchecked_dates: nextManualUnchecked,
               updated_at: new Date().toISOString(),
             };
-            if (isExistingFromPreviousDay && localWaterDate !== todayStr) {
+            if (
+              existingWaterDate &&
+              existingWaterDate !== todayStr &&
+              localWaterDate !== todayStr
+            ) {
               homeUpdatePayload.water_intake = 0;
+              homeUpdatePayload.water_date = todayStr;
               localStorage.setItem(`gym_water_intake_${activeKey}`, "0");
               localStorage.setItem(`gym_water_date_${activeKey}`, todayStr);
             }
@@ -1564,12 +1822,16 @@ export default function Training({
                   {
                     user_id: activeUid,
                     water_intake: 0,
+                    water_date: todayStr,
                     target_water: 2500,
                     week_streak: finalWeekStreak,
                     week_streak_id: currentWeekId,
                     workout_dates: mergedCloudDates,
                     user_schedule: userSchedule,
-                    vip_streak: 0,
+                    is_vip: effectiveVip,
+                    vip_streak: nextVipStreak,
+                    streak_floor_date: nextStreakFloor || null,
+                    manual_unchecked_dates: nextManualUnchecked,
                     updated_at: new Date().toISOString(),
                   },
                   { onConflict: "user_id" },
@@ -1693,16 +1955,19 @@ export default function Training({
         await syncTrainingDataToCloud({ week_streak: updatedWeekStreak });
       }
 
-      notifySyncEvents();
+      notifySyncEvents({ workoutCompleted: shouldComplete });
     },
     [
       authUserId,
       userId,
       accountKey,
+      isVip,
       userSchedule,
       writeSharedLocalJson,
       getKeyVariants,
       setManualUncompletedDate,
+      syncManualUncheckedCache,
+      syncStreakFloorCache,
       updateAttendanceCheckoutAfterWorkout,
       syncTrainingDataToCloud,
     ],
@@ -1756,9 +2021,15 @@ export default function Training({
 
     let isManuallyUncompleted = false;
     try {
+      const uncheckedList = safeParseJson(
+        localStorage.getItem(`gym_manual_unchecked_${keyToRead}`),
+        [],
+      );
       isManuallyUncompleted =
         localStorage.getItem(`gym_manual_uncompleted_date_${keyToRead}`) ===
-        todayStr;
+          todayStr ||
+        (Array.isArray(uncheckedList) &&
+          uncheckedList.map(normalizeToLocalDateStr).includes(todayStr));
     } catch {
       isManuallyUncompleted = false;
     }
@@ -1844,6 +2115,8 @@ export default function Training({
     completeTodayWorkoutWorkflow,
     getManualUncompletedDate,
     setManualUncompletedDate,
+    syncManualUncheckedCache,
+    syncStreakFloorCache,
   });
 
   useEffect(() => {
@@ -1857,6 +2130,8 @@ export default function Training({
       completeTodayWorkoutWorkflow,
       getManualUncompletedDate,
       setManualUncompletedDate,
+      syncManualUncheckedCache,
+      syncStreakFloorCache,
     };
   });
 
@@ -1876,9 +2151,10 @@ export default function Training({
         restoreActiveSessionForKey: curRestoreSession,
         resetTransientUiState: curResetUi,
         writeSharedLocalJson: curWriteLocal,
-        completeTodayWorkoutWorkflow: curCompleteWorkflow,
         getManualUncompletedDate: curGetManualUncompletedDate,
         setManualUncompletedDate: curSetManualUncompletedDate,
+        syncManualUncheckedCache: curSyncManualUncheckedCache,
+        syncStreakFloorCache: curSyncStreakFloorCache,
       } = latestLoadHelpersRef.current;
 
       if (activeAuthUidRef.current && activeAuthUidRef.current !== uid) {
@@ -1914,7 +2190,9 @@ export default function Training({
               .maybeSingle(),
             supabase
               .from("user_home_states")
-              .select("workout_dates, week_streak")
+              .select(
+                "workout_dates, week_streak, manual_unchecked_dates, streak_floor_date",
+              )
               .eq("user_id", uid)
               .maybeSingle(),
             supabase
@@ -1985,8 +2263,32 @@ export default function Training({
           localStorage.getItem(`gym_workout_dates_${uidKey}`),
           [],
         );
+        const hasCloudHome = !homeRes.error && Boolean(homeData);
+        const cloudManualUnchecked = Array.isArray(
+          homeData?.manual_unchecked_dates,
+        )
+          ? Array.from(
+              new Set(
+                homeData.manual_unchecked_dates
+                  .map(normalizeToLocalDateStr)
+                  .filter(Boolean),
+              ),
+            ).sort()
+          : [];
+        if (hasCloudHome) {
+          if (Array.isArray(homeData?.manual_unchecked_dates)) {
+            curSyncManualUncheckedCache(cloudManualUnchecked, uid);
+          }
+          if (
+            Object.prototype.hasOwnProperty.call(homeData, "streak_floor_date")
+          ) {
+            curSyncStreakFloorCache(homeData.streak_floor_date, uid);
+          }
+        }
         const isManuallyUncompleted =
-          curGetManualUncompletedDate(uid) === todayStr;
+          hasCloudHome && Array.isArray(homeData?.manual_unchecked_dates)
+            ? cloudManualUnchecked.includes(todayStr)
+            : curGetManualUncompletedDate(uid) === todayStr;
 
         if (trainingRes.error) {
           // Jangan timpa cloud dengan cache lokal jika SELECT gagal
@@ -2050,7 +2352,24 @@ export default function Training({
 
           if (!homeRes.error) {
             if (cloudWorkoutDates.includes(todayStr) && isManuallyUncompleted) {
-              curSetManualUncompletedDate("", uid);
+              if (cloudManualUnchecked.includes(todayStr)) {
+                const cleanedManual = cloudManualUnchecked.filter(
+                  (d) => d !== todayStr,
+                );
+                curSyncManualUncheckedCache(cleanedManual, uid);
+                const { error: cleanErr } = await supabase
+                  .from("user_home_states")
+                  .update({ manual_unchecked_dates: cleanedManual })
+                  .eq("user_id", uid);
+                if (cleanErr) {
+                  console.error(
+                    "Gagal membersihkan manual_unchecked_dates:",
+                    cleanErr.message,
+                  );
+                }
+              } else {
+                curSetManualUncompletedDate("", uid);
+              }
             }
             curWriteLocal("gym_workout_dates", mergedDates, uid);
             curWriteLocal("gym_completed_dates", mergedDates, uid);
@@ -2077,7 +2396,24 @@ export default function Training({
             cloudWorkoutDates.includes(todayStr) &&
             isManuallyUncompleted
           ) {
-            curSetManualUncompletedDate("", uid);
+            if (cloudManualUnchecked.includes(todayStr)) {
+              const cleanedManual = cloudManualUnchecked.filter(
+                (d) => d !== todayStr,
+              );
+              curSyncManualUncheckedCache(cleanedManual, uid);
+              const { error: cleanErr } = await supabase
+                .from("user_home_states")
+                .update({ manual_unchecked_dates: cleanedManual })
+                .eq("user_id", uid);
+              if (cleanErr) {
+                console.error(
+                  "Gagal membersihkan manual_unchecked_dates:",
+                  cleanErr.message,
+                );
+              }
+            } else {
+              curSetManualUncompletedDate("", uid);
+            }
           }
 
           const { error: initError } = await supabase
@@ -2210,11 +2546,20 @@ export default function Training({
     window.addEventListener("gym_home_sync", syncTodayStatus);
     window.addEventListener("gym_attendance_updated", syncTodayStatus);
     window.addEventListener("focus", syncTodayStatus);
+    const midnightWatcher = setInterval(() => {
+      const latestDateStr = getLocalDateKey();
+      if (latestDateStr !== lastDateRef.current) {
+        lastDateRef.current = latestDateStr;
+        setDateTick(latestDateStr);
+        syncTodayStatus();
+      }
+    }, 60000);
     return () => {
       window.removeEventListener("storage", syncTodayStatus);
       window.removeEventListener("gym_home_sync", syncTodayStatus);
       window.removeEventListener("gym_attendance_updated", syncTodayStatus);
       window.removeEventListener("focus", syncTodayStatus);
+      clearInterval(midnightWatcher);
     };
   }, [
     getKeyVariants,
@@ -3061,39 +3406,31 @@ export default function Training({
       (item) => String(item.id) === currentIdStr,
     );
 
-    if (currentIndex !== -1 && currentIndex + 1 < dayList.length) {
-      const remainingAfterCurrent = dayList.slice(currentIndex + 1);
-      if (targetDay === todayIndonesianDay) {
-        const nextUncompleted = remainingAfterCurrent.find(
-          (item) => !isWorkoutCompletedToday(item),
-        );
-        if (nextUncompleted) {
-          return { day: targetDay, workout: nextUncompleted };
+    if (targetDay === todayIndonesianDay) {
+      // 1. Cari gerakan berikutnya yang belum selesai setelah posisi saat ini
+      if (currentIndex !== -1 && currentIndex + 1 < dayList.length) {
+        const nextAfterCurrent = dayList
+          .slice(currentIndex + 1)
+          .find((item) => !isWorkoutCompletedToday(item));
+        if (nextAfterCurrent) {
+          return { day: targetDay, workout: nextAfterCurrent };
         }
       }
-      return { day: targetDay, workout: remainingAfterCurrent[0] };
-    }
 
-    if (targetDay === todayIndonesianDay) {
-      const anyOtherUncompleted = dayList.find(
+      // 2. Jika sudah di ujung daftar, putar dari awal untuk mencari gerakan lain yang belum selesai
+      const nextFromStart = dayList.find(
         (item) =>
           String(item.id) !== currentIdStr && !isWorkoutCompletedToday(item),
       );
-      if (anyOtherUncompleted) {
-        return { day: targetDay, workout: anyOtherUncompleted };
-      }
+      return nextFromStart ? { day: targetDay, workout: nextFromStart } : null;
     }
 
-    if (dayList.length > 1) {
-      const firstDifferent = dayList.find(
-        (item) => String(item.id) !== currentIdStr,
-      );
-      if (firstDifferent) {
-        return { day: targetDay, workout: firstDifferent };
-      }
+    // Untuk jadwal di luar hari ini, lanjut berurutan lalu berhenti di gerakan terakhir
+    if (currentIndex !== -1 && currentIndex + 1 < dayList.length) {
+      return { day: targetDay, workout: dayList[currentIndex + 1] };
     }
 
-    return { day: targetDay, workout: dayList[0] };
+    return null;
   };
 
   // INTI PENYIMPANAN SESI ALAT + AUTO SELESAI SETELAH 3 LATIHAN & PEMBARUAN DURASI KE-4, KE-5, KE-6
@@ -3406,7 +3743,7 @@ export default function Training({
       } catch (err) {
         console.error("Gagal update status selesai hari ini:", err);
       }
-      notifySyncEvents();
+      notifySyncEvents({ workoutCompleted: true });
 
       if (totalTodayWorkouts === AUTO_COMPLETE_WORKOUT_THRESHOLD) {
         setAutoCompleteBanner(
@@ -3478,6 +3815,7 @@ export default function Training({
     if (
       !targetNext ||
       !targetNext.workout ||
+      String(targetNext.workout.id) === String(selectedWorkout?.id || "") ||
       isSavingLockRef.current ||
       isSavingAndAdvancing ||
       isSavingSession
@@ -4013,43 +4351,72 @@ export default function Training({
       );
     };
 
-    const renderNextWorkoutFooter = () => (
-      <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-2">
-        {nextScheduled ? (
-          <>
-            <div className="truncate">
-              <span className="text-[10px] text-stone-400 block font-medium">
-                Berikutnya (Jadwal {nextScheduled.day}):
-              </span>
-              <span className="text-xs font-bold text-stone-900 truncate block">
-                {nextScheduled.workout.title}
+    const renderNextWorkoutFooter = () => {
+      const currentIdStr = selectedWorkout ? String(selectedWorkout.id) : "";
+      const effectiveScheduleDay =
+        activeScheduleDay && (userSchedule[activeScheduleDay] || []).length > 0
+          ? activeScheduleDay
+          : (userSchedule[selectedScheduleDay] || []).some(
+                (item) => String(item.id) === currentIdStr,
+              )
+            ? selectedScheduleDay
+            : DAYS_OF_WEEK.find((day) =>
+                (userSchedule[day] || []).some(
+                  (item) => String(item.id) === currentIdStr,
+                ),
+              ) ||
+              selectedScheduleDay ||
+              todayIndonesianDay;
+      const effectiveDayList = userSchedule[effectiveScheduleDay] || [];
+      const isLastScheduledWorkout =
+        effectiveDayList.length > 0 && !nextScheduled;
+
+      return (
+        <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-2">
+          {nextScheduled ? (
+            <>
+              <div className="truncate">
+                <span className="text-[10px] text-stone-400 block font-medium">
+                  Berikutnya (Jadwal {nextScheduled.day}):
+                </span>
+                <span className="text-xs font-bold text-stone-900 truncate block">
+                  {nextScheduled.workout.title}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingAndAdvancing || isSavingSession}
+                onClick={() => handleSaveAndNextWorkout(nextScheduled)}
+                className="bg-[#112217] hover:bg-black disabled:opacity-60 text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all cursor-pointer shrink-0"
+              >
+                {isSavingAndAdvancing ? "Menyimpan..." : "Gerakan berikutnya ➔"}
+              </button>
+            </>
+          ) : isLastScheduledWorkout ? (
+            <div className="w-full bg-emerald-50/70 border border-emerald-200/70 rounded-xl px-3.5 py-2.5">
+              <span className="text-xs text-[#0e4d35] font-semibold">
+                {effectiveScheduleDay === todayIndonesianDay
+                  ? `Ini gerakan terakhir yang tersisa di jadwal ${effectiveScheduleDay}. Klik Simpan & Selesai Latihan.`
+                  : `Ini gerakan terakhir di jadwal ${effectiveScheduleDay}. Klik Simpan & Selesai Latihan.`}
               </span>
             </div>
-            <button
-              type="button"
-              disabled={isSavingAndAdvancing || isSavingSession}
-              onClick={() => handleSaveAndNextWorkout(nextScheduled)}
-              className="bg-[#112217] hover:bg-black disabled:opacity-60 text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all cursor-pointer shrink-0"
-            >
-              {isSavingAndAdvancing ? "Menyimpan..." : "Gerakan berikutnya ➔"}
-            </button>
-          </>
-        ) : (
-          <div className="w-full flex items-center justify-between">
-            <span className="text-xs text-amber-800 font-medium">
-              Belum ada jadwal di hari {selectedScheduleDay}.
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowScheduleModal(true)}
-              className="bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold px-3.5 py-2 rounded-xl transition-all cursor-pointer"
-            >
-              + Buat Jadwal Saya
-            </button>
-          </div>
-        )}
-      </div>
-    );
+          ) : (
+            <div className="w-full flex items-center justify-between">
+              <span className="text-xs text-amber-800 font-medium">
+                Belum ada jadwal di hari {selectedScheduleDay}.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowScheduleModal(true)}
+                className="bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold px-3.5 py-2 rounded-xl transition-all cursor-pointer"
+              >
+                + Buat Jadwal Saya
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    };
 
     return (
       <div className="space-y-6 font-sans text-stone-900 pb-12 max-w-7xl mx-auto">
