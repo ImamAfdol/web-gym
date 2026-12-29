@@ -14,7 +14,30 @@ const VALID_NAV_IDS = [
 const ADMIN_NAV_STORAGE_KEY = "gym_admin_active_nav";
 const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
 const GYM_SETTINGS_COLUMNS =
-  "id, gym_name, gym_address, whatsapp_number, operational_hours, latitude, longitude, radius_meters, auto_checkout_minutes, gps_validation_enabled, updated_at";
+  "id, gym_name, gym_address, whatsapp_number, operational_hours, instagram_url, tiktok_url, latitude, longitude, radius_meters, auto_checkout_minutes, gps_validation_enabled, updated_at";
+
+function normalizeSocialUrl(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    return "";
+  }
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname.includes(".")
+    ) {
+      return "";
+    }
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
 const GYM_SETTINGS_CORE_COLUMNS =
   "id, gym_name, gym_address, latitude, longitude, radius_meters, auto_checkout_minutes, updated_at";
 const PAID_STATUSES = [
@@ -770,6 +793,8 @@ export default function AdminDashboard({
     whatsapp_number: "",
     operational_hours:
       "Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)",
+    instagram_url: "",
+    tiktok_url: "",
     latitude: "",
     longitude: "",
     radius_meters: 80,
@@ -1067,7 +1092,7 @@ export default function AdminDashboard({
         if (!annRes.error) setAnnouncements(annRes.data || []);
 
         const fallbackAddress = localStorage.getItem("gym_saved_address") || "";
-        if (!settingsRes.error && settingsRes.data) {
+        if (!silent && !settingsRes.error && settingsRes.data) {
           setGymSettings({
             gym_name: settingsRes.data.gym_name || "GYM.",
             gym_address:
@@ -1076,6 +1101,8 @@ export default function AdminDashboard({
                 ? settingsRes.data.gym_address
                 : fallbackAddress,
             whatsapp_number: settingsRes.data.whatsapp_number || "",
+            instagram_url: settingsRes.data.instagram_url || "",
+            tiktok_url: settingsRes.data.tiktok_url || "",
             operational_hours:
               settingsRes.data.operational_hours ||
               "Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)",
@@ -2175,6 +2202,22 @@ export default function AdminDashboard({
       return;
     }
 
+    const rawInstagram = (gymSettings.instagram_url || "").trim();
+    const cleanInstagram = normalizeSocialUrl(rawInstagram);
+    if (rawInstagram && !cleanInstagram) {
+      showToast(
+        "Link Instagram tidak valid. Contoh: https://instagram.com/namagym",
+      );
+      return;
+    }
+
+    const rawTiktok = (gymSettings.tiktok_url || "").trim();
+    const cleanTiktok = normalizeSocialUrl(rawTiktok);
+    if (rawTiktok && !cleanTiktok) {
+      showToast("Link TikTok tidak valid. Contoh: https://tiktok.com/@namagym");
+      return;
+    }
+
     setIsSavingSettings(true);
     try {
       await ensureFreshSession();
@@ -2202,6 +2245,8 @@ export default function AdminDashboard({
         ...corePayload,
         whatsapp_number: (gymSettings.whatsapp_number || "").trim(),
         operational_hours: (gymSettings.operational_hours || "").trim(),
+        instagram_url: cleanInstagram,
+        tiktok_url: cleanTiktok,
         gps_validation_enabled: Boolean(gymSettings.gps_validation_enabled),
       };
 
@@ -2235,6 +2280,8 @@ export default function AdminDashboard({
             gym_name: data.gym_name || prev.gym_name,
             gym_address: data.gym_address ?? cleanedAddress,
             whatsapp_number: data.whatsapp_number ?? prev.whatsapp_number,
+            instagram_url: data.instagram_url ?? prev.instagram_url,
+            tiktok_url: data.tiktok_url ?? prev.tiktok_url,
             operational_hours: data.operational_hours ?? prev.operational_hours,
             latitude: data.latitude ?? "",
             longitude: data.longitude ?? "",
@@ -4438,7 +4485,7 @@ export default function AdminDashboard({
 
             <form onSubmit={handleSaveSettings} className="space-y-5">
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-6">
+                <div className="lg:col-span-7">
                   <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     ALAMAT LENGKAP GYM
                   </label>
@@ -4456,7 +4503,7 @@ export default function AdminDashboard({
                   />
                 </div>
 
-                <div className="lg:col-span-3">
+                <div className="lg:col-span-5">
                   <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     WHATSAPP ADMIN / KASIR
                   </label>
@@ -4474,18 +4521,60 @@ export default function AdminDashboard({
                   />
                 </div>
 
-                <div className="lg:col-span-3">
+                <div className="lg:col-span-12">
                   <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
                     JAM OPERASIONAL GYM
                   </label>
-                  <input
-                    type="text"
-                    placeholder="Sen–Kam 08.00–12.00 & 16.00–23.00 · Jum 08.00–11.00 & 16.00–23.00 · Sab 08.00–12.00 & 16.00–18.00 WIB · Minggu: Tutup (Latihan di rumah / gym lain)"
+                  <textarea
+                    rows={3}
+                    placeholder={
+                      "Senin–Jumat: 08.00 – 12.00 & 16.00 – 23.00 WIB\nSabtu: 08.00 – 12.00 & 16.00 – 18.00 WIB\nMinggu: Tutup (Olahraga di rumah / gym lain)"
+                    }
                     value={gymSettings.operational_hours}
                     onChange={(e) =>
                       setGymSettings((p) => ({
                         ...p,
                         operational_hours: e.target.value,
+                      }))
+                    }
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 leading-relaxed focus:outline-none focus:border-[#0e4d35] resize-y"
+                  />
+                  <p className="text-[10px] text-stone-400 font-medium mt-1">
+                    Tekan Enter untuk membuat baris baru agar jadwal di Landing
+                    Page tampil rapi per hari.
+                  </p>
+                </div>
+
+                <div className="lg:col-span-6">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+                    LINK INSTAGRAM
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: https://instagram.com/namagym"
+                    value={gymSettings.instagram_url}
+                    onChange={(e) =>
+                      setGymSettings((p) => ({
+                        ...p,
+                        instagram_url: e.target.value,
+                      }))
+                    }
+                    className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"
+                  />
+                </div>
+
+                <div className="lg:col-span-6">
+                  <label className="text-[10px] font-bold text-stone-500 uppercase block mb-1.5">
+                    LINK TIKTOK
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Contoh: https://tiktok.com/@namagym"
+                    value={gymSettings.tiktok_url}
+                    onChange={(e) =>
+                      setGymSettings((p) => ({
+                        ...p,
+                        tiktok_url: e.target.value,
                       }))
                     }
                     className="w-full bg-[#F4F2EC] border border-stone-200/80 rounded-2xl px-4 py-3 text-xs font-bold text-stone-800 focus:outline-none focus:border-[#0e4d35]"

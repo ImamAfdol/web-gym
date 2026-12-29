@@ -304,6 +304,10 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
   const [selectedAnnouncement, setSelectedAnnouncement] = useState(null);
   const [selectedPhoto, setSelectedPhoto] = useState(null);
   const [adminWa, setAdminWa] = useState("");
+  const [socialLinks, setSocialLinks] = useState({
+    instagram: "",
+    tiktok: "",
+  });
   const [gymLocation, setGymLocation] = useState({
     address: "Jl. A. Yani, Kota Jambi, Provinsi Jambi.",
     latitude: null,
@@ -500,7 +504,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           supabase
             .from("gym_settings")
             .select(
-              "whatsapp_number, gym_address, latitude, longitude, operational_hours",
+              "whatsapp_number, gym_address, latitude, longitude, operational_hours, instagram_url, tiktok_url",
             )
             .eq("id", 1)
             .maybeSingle(),
@@ -526,6 +530,10 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           const s = settingsRes.data;
 
           setAdminWa(normalizeWaNumber(s.whatsapp_number));
+          setSocialLinks({
+            instagram: normalizeSocialUrl(s.instagram_url),
+            tiktok: normalizeSocialUrl(s.tiktok_url),
+          });
 
           const rawLat =
             s.latitude !== null && s.latitude !== undefined
@@ -557,6 +565,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
           });
         } else {
           setAdminWa("");
+          setSocialLinks({ instagram: "", tiktok: "" });
           setGymLocation({
             address: "Jl. A. Yani, Kota Jambi, Provinsi Jambi.",
             latitude: null,
@@ -1830,7 +1839,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
               <div className="flex items-center space-x-3 pt-1">
                 {/* Instagram */}
                 <a
-                  href="https://instagram.com"
+                  href={socialLinks.instagram || "https://instagram.com"}
                   target="_blank"
                   rel="noreferrer"
                   aria-label="Instagram"
@@ -1846,7 +1855,7 @@ export default function LandingPage({ onGoToLogin, onGoToRegister }) {
 
                 {/* TikTok */}
                 <a
-                  href="https://tiktok.com"
+                  href={socialLinks.tiktok || "https://tiktok.com"}
                   target="_blank"
                   rel="noreferrer"
                   aria-label="TikTok"
