@@ -520,15 +520,35 @@ export default function Login({
         // PROSES LOGIN MANUAL
         const rawInput = email.trim();
 
-        if (!EMAIL_REGEX.test(rawInput)) {
-          setErrorMessage(
-            "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
-          );
-          setLoading(false);
-          return;
-        }
+        // Hanya username admin yang boleh login tanpa @domain (tambah entri lain jika perlu)
+        const ADMIN_USERNAME_EMAIL_MAP = new Map([
+          ["adminimam", "adminimam@gmail.com"],
+        ]);
 
-        const loginEmail = rawInput.toLowerCase();
+        const normalizedInput = rawInput.trim().toLowerCase();
+        let loginEmail = "";
+
+        if (!normalizedInput.includes("@")) {
+          const mappedAdminEmail =
+            ADMIN_USERNAME_EMAIL_MAP.get(normalizedInput);
+          if (!mappedAdminEmail) {
+            setErrorMessage(
+              "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
+            );
+            setLoading(false);
+            return;
+          }
+          loginEmail = mappedAdminEmail;
+        } else {
+          if (!EMAIL_REGEX.test(normalizedInput)) {
+            setErrorMessage(
+              "Masukkan alamat email lengkap yang valid (contoh: nama@gmail.com).",
+            );
+            setLoading(false);
+            return;
+          }
+          loginEmail = normalizedInput;
+        }
 
         const { data, error } = await supabase.auth.signInWithPassword({
           email: loginEmail,
@@ -967,7 +987,7 @@ export default function Login({
                 Alamat Email
               </label>
               <input
-                type="email"
+                type={isRegister ? "email" : "text"}
                 required
                 autoCapitalize="none"
                 autoCorrect="off"
