@@ -13,6 +13,10 @@ const VALID_NAV_IDS = [
 
 const ADMIN_NAV_STORAGE_KEY = "gym_admin_active_nav";
 const PERMANENT_QR_TOKEN = "GYM-OFFICIAL-CHECKIN-QR";
+const GYM_SETTINGS_COLUMNS =
+  "id, gym_name, gym_address, whatsapp_number, operational_hours, latitude, longitude, radius_meters, auto_checkout_minutes, gps_validation_enabled, updated_at";
+const GYM_SETTINGS_CORE_COLUMNS =
+  "id, gym_name, gym_address, latitude, longitude, radius_meters, auto_checkout_minutes, updated_at";
 const PAID_STATUSES = [
   "verified",
   "settlement",
@@ -998,7 +1002,11 @@ export default function AdminDashboard({
               .from("gym_announcements")
               .select("*")
               .order("created_at", { ascending: false }),
-            supabase.from("gym_settings").select("*").eq("id", 1).maybeSingle(),
+            supabase
+              .from("gym_settings")
+              .select(GYM_SETTINGS_COLUMNS)
+              .eq("id", 1)
+              .maybeSingle(),
           ]);
 
         let [
@@ -2200,7 +2208,7 @@ export default function AdminDashboard({
       let { data, error } = await supabase
         .from("gym_settings")
         .upsert(extendedPayload, { onConflict: "id" })
-        .select()
+        .select(GYM_SETTINGS_COLUMNS)
         .single();
 
       if (
@@ -2212,7 +2220,7 @@ export default function AdminDashboard({
         const retry = await supabase
           .from("gym_settings")
           .upsert(corePayload, { onConflict: "id" })
-          .select()
+          .select(GYM_SETTINGS_CORE_COLUMNS)
           .single();
         data = retry.data;
         error = retry.error;
@@ -5034,7 +5042,7 @@ export default function AdminDashboard({
                     className={`w-full bg-[#F4F2EC] border rounded-2xl px-3.5 py-2.5 pr-16 text-xs font-semibold text-stone-800 placeholder-stone-400 focus:outline-none ${
                       newPasswordInput
                         ? /^[A-Z]/.test(newPasswordInput) &&
-                          newPasswordInput.length >= 6
+                          newPasswordInput.length >= 8
                           ? "border-[#0e4d35] focus:border-[#0e4d35]"
                           : "border-red-400 focus:border-red-500"
                         : "border-stone-200/80 focus:border-[#0e4d35]"
@@ -5069,17 +5077,17 @@ export default function AdminDashboard({
                     className={
                       !newPasswordInput
                         ? "text-stone-400"
-                        : newPasswordInput.length >= 6
+                        : newPasswordInput.length >= 8
                           ? "text-[#0e4d35]"
                           : "text-red-600"
                     }
                   >
                     {!newPasswordInput
                       ? "•"
-                      : newPasswordInput.length >= 6
+                      : newPasswordInput.length >= 8
                         ? "✓"
                         : "✕"}{" "}
-                    Minimal 6 karakter
+                    Minimal 8 karakter
                   </span>
                 </div>
               </div>

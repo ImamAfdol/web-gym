@@ -921,7 +921,7 @@ export default function Attendance({
 
       const { data: settingsRow, error: settingsErr } = await supabase
         .from("gym_settings")
-        .select("*")
+        .select("latitude, longitude, radius_meters, gps_validation_enabled")
         .eq("id", 1)
         .maybeSingle();
 
@@ -1025,7 +1025,7 @@ export default function Attendance({
       };
     }
   };
-  // Validasi nilai QR yang terbaca kamera
+  // Validasi nilai QR yang terbaca kamera (konsisten dengan trigger database)
   const validateQrPayload = async (rawQrValue) => {
     const cleaned = String(rawQrValue || "").trim();
     if (!cleaned) {
@@ -1033,22 +1033,6 @@ export default function Attendance({
     }
 
     const allowedQr = new Set(["GYM-OFFICIAL-CHECKIN-QR"]);
-
-    try {
-      const { data: settingRow, error: settingErr } = await supabase
-        .from("gym_settings")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle();
-
-      if (!settingErr && settingRow) {
-        [settingRow.qr_scanned_text, settingRow.qr_code, settingRow.official_qr]
-          .filter(Boolean)
-          .forEach((v) => allowedQr.add(String(v).trim().toUpperCase()));
-      }
-    } catch {
-      // Tetap hanya terima token resmi default, jangan terima sembarang GYM-*
-    }
 
     if (!allowedQr.has(cleaned.toUpperCase())) {
       return {
@@ -1060,7 +1044,8 @@ export default function Attendance({
     return { ok: true };
   };
 
-  // Validasi kode harian manual GYM-xxx
+  // Validasi format kode harian manual GYM-xxx di browser;
+  // pencocokan kode dilakukan di server oleh trigger validate_gym_attendance_insert()
   const validateDailyCodeWithAdmin = async (fullCode) => {
     const normalizedInput = fullCode.trim().toUpperCase();
     if (!/^GYM-\d{1,8}$/.test(normalizedInput)) {
@@ -1070,66 +1055,7 @@ export default function Attendance({
       };
     }
 
-    try {
-      const currentTodayWib = getLocalDateKey();
-      const { data: qrSession, error: sessionErr } = await supabase
-        .from("gym_qr_sessions")
-        .select("qr_token")
-        .eq("valid_date", currentTodayWib)
-        .eq("is_active", true)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (sessionErr) {
-        return {
-          ok: false,
-          message: "Gagal memverifikasi kode harian ke server. Coba lagi.",
-        };
-      }
-
-      if (qrSession?.qr_token) {
-        const expectedSession = String(qrSession.qr_token).trim().toUpperCase();
-        if (normalizedInput !== expectedSession) {
-          return {
-            ok: false,
-            message: `Kode ${normalizedInput} tidak cocok dengan kode aktif hari ini.`,
-          };
-        }
-        return { ok: true };
-      }
-
-      const { data: settingRow, error: settingErr } = await supabase
-        .from("gym_settings")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle();
-
-      if (!settingErr && settingRow?.daily_code) {
-        const expected = String(settingRow.daily_code).trim().toUpperCase();
-        const formattedExpected = expected.startsWith("GYM-")
-          ? expected
-          : `GYM-${expected}`;
-        if (normalizedInput !== formattedExpected) {
-          return {
-            ok: false,
-            message: `Kode ${normalizedInput} tidak cocok dengan kode aktif hari ini.`,
-          };
-        }
-        return { ok: true };
-      }
-
-      return {
-        ok: false,
-        message:
-          "Belum ada kode harian aktif hari ini. Hubungi resepsionis atau gunakan scan QR.",
-      };
-    } catch {
-      return {
-        ok: false,
-        message: "Gagal memverifikasi kode harian ke server. Coba lagi.",
-      };
-    }
+    return { ok: true };
   };
 
   // Proses utama Check-In (1x per hari per akun VIP)
